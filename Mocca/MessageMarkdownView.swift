@@ -657,6 +657,8 @@ struct MessageMarkdownView: View {
     var blockSpacingScale: CGFloat = 1
     var isUserMessage = false
     var isStreaming = false
+    var isReasoningText = false
+    var reasoningArrival: ReasoningTextArrival?
     var rendersMarkdown = true
     var htmlRunnerEnabled = false
     var htmlRunnerAllowCurrentChat = false
@@ -684,12 +686,16 @@ struct MessageMarkdownView: View {
     @State private var citationFavicons: [String: UIImage] = [:]
 
     private var blocks: [MarkdownRenderBlock] {
+        blocks(for: text)
+    }
+
+    private func blocks(for source: String) -> [MarkdownRenderBlock] {
         isStreaming
             ? MarkdownRenderParser.parse(
-                text,
+                source,
                 previewsIncompleteEmphasis: rendersMarkdown && !isUserMessage
             )
-            : MarkdownRenderCache.blocks(for: text)
+            : MarkdownRenderCache.blocks(for: source)
     }
 
     private var resolvedBlockSpacingScale: CGFloat {
@@ -779,6 +785,7 @@ struct MessageMarkdownView: View {
                     widthPolicy: resolvedCompactMaximumWidth.map { .fit(maxWidth: $0) } ?? .fill,
                     allowsSelection: allowsTextSelection && !isStreaming,
                     preparesDisclosureContent: preparesDisclosureContent,
+                    reasoningInk: reasoningInk(),
                     usesSharedMeasurementCache: !isStreaming,
                     preparationSource: settledPreparationSource,
                     shortQuotePreparationSource: shortQuotePreparationSource(
@@ -874,7 +881,8 @@ struct MessageMarkdownView: View {
                         selectionTintColor: UIColor(selectionTintColor),
                         widthPolicy: resolvedCompactMaximumWidth.map { .fit(maxWidth: $0) } ?? .fill,
                         allowsSelection: allowsTextSelection && !isStreaming,
-                    preparesDisclosureContent: preparesDisclosureContent,
+                        preparesDisclosureContent: preparesDisclosureContent,
+                        reasoningInk: reasoningInk(mixedSegmentID: segment.id),
                         usesSharedMeasurementCache: !isStreaming,
                         preparationSource: nil,
                         cacheOnlyPreparationSource: mixedProsePreparationSource(proseBlocks),
@@ -1074,6 +1082,7 @@ struct MessageMarkdownView: View {
         to attributedText: NSAttributedString
     ) -> NSAttributedString {
         guard isStreaming,
+              !isReasoningText,
               !isUserMessage,
               !reduceMotion,
               attributedText.length > 0 else {
@@ -1093,7 +1102,6 @@ struct MessageMarkdownView: View {
         // full grapheme traversal for every long streaming revision.
         let boundedCharacterCount = renderedString.prefix(16).count
         let fadeCharacterCount = min(8, max(1, boundedCharacterCount / 2))
-        let minimumOpacity = 0.44
         // Fresh builders may relinquish mutable strings. Cached preparation is
         // immutable, so its tail fade is applied to a private copy instead.
         let mutable = (attributedText as? NSMutableAttributedString)
@@ -1128,8 +1136,7 @@ struct MessageMarkdownView: View {
         let count = max(1, tailRanges.count)
         for (index, range) in tailRanges.enumerated() {
             let progress = Double(index + 1) / Double(count)
-            let opacity = minimumOpacity
-                + (1 - pow(progress, 1.2)) * (1 - minimumOpacity)
+            let opacity = StreamingInk.opacity(at: progress)
             let baseColor = mutable.attribute(
                 .foregroundColor,
                 at: range.location,
@@ -1144,6 +1151,26 @@ struct MessageMarkdownView: View {
             )
         }
         return mutable
+    }
+
+    private func reasoningInk(mixedSegmentID: Int? = nil) -> ReasoningInkUpdate? {
+        guard isStreaming, !reduceMotion, let arrival = reasoningArrival else { return nil }
+        return ReasoningInkUpdate(receivedAt: arrival.receivedAt) {
+            // A newly mounted TextKit host has no last render. Recover the visible
+            // prefix from the preceding source so reopening or changing Markdown
+            // render routes does not replay the entire accumulated segment.
+            guard arrival.previousSourceLength > 0 else { return "" }
+            let source = text as NSString
+            let prefix = source.substring(to: min(source.length, arrival.previousSourceLength))
+            guard rendersMarkdown else { return prefix }
+            let previousBlocks = blocks(for: prefix)
+            if let mixedSegmentID {
+                guard let segment = mixedSegments(from: previousBlocks).first(where: { $0.id == mixedSegmentID }),
+                      case let .prose(prose) = segment.kind else { return "" }
+                return makeUnifiedAttributedText(blocks: prose).string
+            }
+            return makeUnifiedAttributedText(blocks: previousBlocks).string
+        }
     }
 
     private var resolvedLinkColor: Color {
@@ -1470,6 +1497,22 @@ private final class StreamingProseMeasurement {
 }
 #endif
 
+private enum StreamingInk {
+    static func opacity(at position: Double) -> Double { 1 - 0.56 * pow(position, 1.2) }
+
+    static let maximumDuration: TimeInterval = 0.26
+
+    static func duration(forLineWidths lines: CGFloat) -> TimeInterval {
+        let mix = min(1, max(0, (Double(lines) - 0.3) / 1.7))
+        return 0.12 + (maximumDuration - 0.12) * mix * mix * (3 - 2 * mix)
+    }
+}
+
+private struct ReasoningInkUpdate {
+    let receivedAt: TimeInterval
+    let previousRenderedText: () -> String
+}
+
 private struct UnifiedSelectableProseText: UIViewRepresentable {
     let makeAttributedText: () -> NSAttributedString
     let renderSignature: String
@@ -1478,6 +1521,7 @@ private struct UnifiedSelectableProseText: UIViewRepresentable {
     let widthPolicy: UnifiedTextWidthPolicy
     let allowsSelection: Bool
     var preparesDisclosureContent = false
+    var reasoningInk: ReasoningInkUpdate?
     let usesSharedMeasurementCache: Bool
     let preparationSource: String?
     // Mixed prose reuses immutable preparation without changing its initial
@@ -1824,6 +1868,7 @@ private struct UnifiedSelectableProseText: UIViewRepresentable {
         textView.usesSettledDecorationCache = usesSharedMeasurementCache
         textView.isSelectable = allowsSelection
         textView.tintColor = selectionTintColor
+        if reasoningInk == nil { textView.decorationLayoutManager.clearReasoningInk() }
         coordinator.onOpenURL = onOpenURL
         let signatureChanged = coordinator.appliedSignature != renderSignature
         let attributedText: NSAttributedString?
@@ -1862,6 +1907,12 @@ private struct UnifiedSelectableProseText: UIViewRepresentable {
         ]
         if preparesInitialLinkStyle {
             textView.linkTextAttributes = linkAttributes
+        }
+        if let reasoningInk {
+            let previous = coordinator.appliedSignature == nil ? nil : textView.textStorage.string
+            textView.decorationLayoutManager.prepareReasoningInk(
+                for: attributedText.string, previous: previous, update: reasoningInk
+            )
         }
         coordinator.appliedSignature = renderSignature
         coordinator.naturalWidthSignature = nil
@@ -2095,6 +2146,130 @@ private final class SelectableTextBlankOverlayView: UIView, UIGestureRecognizerD
 }
 
 private final class MarkdownDecorationLayoutManager: NSLayoutManager {
+    private struct InkBatch {
+        let characters: NSRange
+        let receivedAt: TimeInterval
+        var startedAt: TimeInterval?
+        var duration = StreamingInk.maximumDuration
+    }
+
+    private var inkBatches: [InkBatch] = []
+    private var inkDisplayLink: CADisplayLink?
+
+    func prepareReasoningInk(for text: String, previous: String?, update: ReasoningInkUpdate) {
+        let now = CACurrentMediaTime()
+        guard now - update.receivedAt <= StreamingInk.maximumDuration else {
+            clearReasoningInk()
+            return
+        }
+        let prefix = previous ?? update.previousRenderedText()
+        let prefixLength = prefix.utf16.count
+        let rendered = text as NSString
+        guard prefixLength <= rendered.length,
+              rendered.compare(prefix, options: .literal, range: NSRange(location: 0, length: prefixLength)) == .orderedSame else {
+            // A Markdown rewrite can invalidate glyph positions from older batches.
+            clearReasoningInk()
+            return
+        }
+        guard rendered.length > prefixLength else { return }
+        if inkDisplayLink == nil {
+            inkBatches.removeAll { now - $0.receivedAt > StreamingInk.maximumDuration }
+        }
+        let suffix = NSRange(location: prefixLength, length: rendered.length - prefixLength)
+        inkBatches.append(InkBatch(characters: suffix, receivedAt: update.receivedAt))
+    }
+
+    func clearReasoningInk() {
+        guard !inkBatches.isEmpty else { return }
+        let dirty = NSUnionRange(inkBatches[0].characters, inkBatches[inkBatches.count - 1].characters)
+        inkBatches.removeAll(keepingCapacity: true)
+        inkDisplayLink?.invalidate()
+        inkDisplayLink = nil
+        invalidateInk(in: dirty)
+    }
+
+    private func invalidateInk(in range: NSRange) {
+        let dirty = NSIntersectionRange(range, NSRange(location: 0, length: textStorage?.length ?? 0))
+        if dirty.length > 0 { invalidateDisplay(forCharacterRange: dirty) }
+    }
+
+    @objc private func advanceReasoningInk() {
+        guard let first = inkBatches.first, let last = inkBatches.last else { return }
+        let now = CACurrentMediaTime()
+        let dirty = NSUnionRange(first.characters, last.characters)
+        inkBatches.removeAll { now - ($0.startedAt ?? $0.receivedAt) >= $0.duration }
+        if inkBatches.isEmpty {
+            inkDisplayLink?.invalidate()
+            inkDisplayLink = nil
+        }
+        // Only redraw glyphs. Markdown preparation, row size and the stored
+        // attributed string do not change on an animation frame.
+        invalidateInk(in: dirty)
+    }
+
+    private func inkDuration(for glyphs: NSRange) -> TimeInterval {
+        guard let container = textContainers.first, container.size.width > 0 else {
+            return StreamingInk.maximumDuration
+        }
+        let width = max(1, container.size.width - 2 * container.lineFragmentPadding)
+        var lineWidths: CGFloat = 0
+        enumerateLineFragments(forGlyphRange: glyphs) { _, used, _, line, stop in
+            let part = NSIntersectionRange(glyphs, line)
+            let extent = part == line ? used.width : self.boundingRect(forGlyphRange: part, in: container).width
+            lineWidths += min(1, extent / width)
+            if lineWidths >= 2 { stop.pointee = true }
+        }
+        return StreamingInk.duration(forLineWidths: lineWidths)
+    }
+
+    private func drawReasoningInk(in visible: NSRange, at origin: CGPoint, context: CGContext) {
+        let now = CACurrentMediaTime()
+        var cursor = visible.location
+        for index in inkBatches.indices {
+            let characters = inkBatches[index].characters
+            guard NSMaxRange(characters) <= (textStorage?.length ?? 0) else { continue }
+            let glyphs = glyphRange(forCharacterRange: characters, actualCharacterRange: nil)
+            let part = NSIntersectionRange(visible, glyphs)
+            guard part.length > 0, NSMaxRange(part) > cursor else { continue }
+            if inkBatches[index].startedAt == nil {
+                guard now - inkBatches[index].receivedAt <= StreamingInk.maximumDuration else { continue }
+                let duration = inkDuration(for: glyphs)
+                inkBatches[index].duration = duration
+                inkBatches[index].startedAt = now
+            }
+            let batch = inkBatches[index]
+            let elapsed = min(1, max(0, (now - (batch.startedAt ?? now)) / batch.duration))
+            if elapsed >= 1 { continue }
+            if inkDisplayLink == nil {
+                let link = CADisplayLink(target: self, selector: #selector(advanceReasoningInk))
+                link.add(to: .main, forMode: .common)
+                inkDisplayLink = link
+            }
+            if cursor < part.location {
+                super.drawGlyphs(forGlyphRange: NSRange(location: cursor, length: part.location - cursor), at: origin)
+                cursor = part.location
+            }
+            // Reading-order bands share one clock, including across wrapped
+            // lines. Drawing at glyph boundaries preserves composed characters.
+            let bandWidth = max(1, (glyphs.length + 19) / 20)
+            let remainingShade = (1 - elapsed) * (1 - elapsed)
+            context.saveGState()
+            while cursor < NSMaxRange(part) {
+                let bandEnd = min(glyphs.length, ((cursor - glyphs.location) / bandWidth + 1) * bandWidth)
+                let end = min(NSMaxRange(part), glyphs.location + bandEnd)
+                let position = Double(bandEnd) / Double(glyphs.length)
+                let opacity = 1 - remainingShade * (1 - StreamingInk.opacity(at: position))
+                context.setAlpha(CGFloat(opacity))
+                super.drawGlyphs(forGlyphRange: NSRange(location: cursor, length: end - cursor), at: origin)
+                cursor = end
+            }
+            context.restoreGState()
+        }
+        if cursor < NSMaxRange(visible) {
+            super.drawGlyphs(forGlyphRange: NSRange(location: cursor, length: NSMaxRange(visible) - cursor), at: origin)
+        }
+    }
+
     var usesDarkAppearance = false
     var permittedDrawingRect: CGRect?
     var usesSettledDecorationCache = false {
@@ -2171,7 +2346,11 @@ private final class MarkdownDecorationLayoutManager: NSLayoutManager {
     override func drawGlyphs(forGlyphRange glyphsToShow: NSRange, at origin: CGPoint) {
         let visibleGlyphs = viewportLimitedGlyphRange(glyphsToShow)
         guard visibleGlyphs.length > 0 else { return }
-        super.drawGlyphs(forGlyphRange: visibleGlyphs, at: origin)
+        if !inkBatches.isEmpty, let context = UIGraphicsGetCurrentContext() {
+            drawReasoningInk(in: visibleGlyphs, at: origin, context: context)
+        } else {
+            super.drawGlyphs(forGlyphRange: visibleGlyphs, at: origin)
+        }
         if let traceContext = versionFlashContext,
            let hostToken = versionFlashHostToken {
             VersionFlashTrace.recordOnce(
@@ -2492,7 +2671,7 @@ private final class GlyphSelectableTextView: UITextView {
     }
 
     private var didTuneInitialSelectionLongPress = false
-    private let decorationLayoutManager: MarkdownDecorationLayoutManager
+    fileprivate let decorationLayoutManager: MarkdownDecorationLayoutManager
     private weak var observedOuterScrollView: UIScrollView?
     private var scrollOffsetObservation: NSKeyValueObservation?
     private var scrollBoundsObservation: NSKeyValueObservation?
@@ -2554,6 +2733,7 @@ private final class GlyphSelectableTextView: UITextView {
             attachOuterScrollViewObservationIfNeeded()
             invalidateViewportDrawingIfNeeded(force: true, reason: "window-attach")
         } else {
+            decorationLayoutManager.clearReasoningInk()
             DrawerViewportRefreshFreeze.remove(self)
             drawerViewportRefreshKey = nil
             DrawerTextSelectionInteractionGate.unregister(self)

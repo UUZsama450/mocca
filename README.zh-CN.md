@@ -46,7 +46,7 @@ Mocca 不附带 API Key 或第三方服务额度。模型能力、服务可用�
 
 ## 下载说明
 
-**1.0.11（5372）** 源码版支持 iPhone 和 iPad。[源码校验清单](docs/SOURCE_5372_SHA256.json) · [编译说明](docs/BUILD_CONFIGURATION.md)。[App Store 版本](https://apps.apple.com/us/app/mocca-ai-chat/id6807043522)单独审核和发布。[1.0.5（5237）](docs/RELEASE_1.0.5_5237.md) 提供需要自行签名的旧版 IPA 预览包。
+`main` 分支的源码对应 **1.0.11（5396）**，支持 iPhone 和 iPad。[源码校验清单](docs/SOURCE_5396_SHA256.json) · [编译说明](docs/BUILD_CONFIGURATION.md)。[App Store 版本](https://apps.apple.com/us/app/mocca-ai-chat/id6807043522)单独审核和发布。[1.0.5（5237）](docs/RELEASE_1.0.5_5237.md) 提供需要自行签名的旧版 IPA 预览包。
 
 
 ## 本地构建

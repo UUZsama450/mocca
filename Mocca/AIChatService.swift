@@ -86,6 +86,16 @@ struct ChatRequestOptions: @unchecked Sendable {
     /// Stable conversation identity for provider-side sticky routing and prompt caching.
     var sessionID: String?
 
+    // Claude requires an output allowance above the thinking budget.
+    var claudeTokenLimits: (budget: Int, output: Int) {
+        let headroom = 1024
+        let ceiling = ProviderConfiguration.defaultAssistantOutputTokenMaximum
+        let configured = thinkingBudget ?? 0
+        let budget = min(configured > 0 ? configured : 4096, ceiling - headroom)
+        let output = min(maxTokens ?? 4096, ceiling)
+        return (budget, configured == 0 ? output : max(output, budget + headroom))
+    }
+
     init(
         systemPrompt: String? = nil,
         temperature: Double? = nil,
@@ -101,7 +111,8 @@ struct ChatRequestOptions: @unchecked Sendable {
         self.systemPrompt = systemPrompt
         self.temperature = temperature
         self.topP = topP
-        self.maxTokens = maxTokens
+        // Older assistant profiles can persist a disabled output limit as zero.
+        self.maxTokens = maxTokens.flatMap { $0 > 0 ? $0 : nil }
         self.thinkingBudget = thinkingBudget
         self.tools = tools
         self.builtInSearch = builtInSearch
@@ -1512,12 +1523,7 @@ enum AIChatService {
                 let thinkingBudget = options.thinkingBudget ?? 0
                 let thinkingEnabled = thinkingBudget != 0
                 // Claude 需要明确的 budget_tokens；“自动”(-1) 时用一个合理默认。
-                let claudeBudget = thinkingBudget > 0 ? thinkingBudget : 4096
-                var maxTokens = options.maxTokens ?? 4096
-                if thinkingEnabled {
-                    // max_tokens 必须大于思考预算。
-                    maxTokens = max(maxTokens, claudeBudget + 1024)
-                }
+                let (claudeBudget, maxTokens) = options.claudeTokenLimits
                 var body: [String: Any] = [
                     "model": modelID,
                     "messages": messages.map { message -> [String: Any] in
@@ -1950,9 +1956,7 @@ enum AIChatService {
 
                     let thinkingBudget = options.thinkingBudget ?? 0
                     let thinkingEnabled = thinkingBudget != 0
-                    let claudeBudget = thinkingBudget > 0 ? thinkingBudget : 4096
-                    var maxTokens = options.maxTokens ?? 4096
-                    if thinkingEnabled { maxTokens = max(maxTokens, claudeBudget + 1024) }
+                    let (claudeBudget, maxTokens) = options.claudeTokenLimits
 
                     let wireMessages: [[String: Any]] = messages.map { message in
                         let role = message.role == "assistant" ? "assistant" : "user"

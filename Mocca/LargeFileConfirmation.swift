@@ -19,6 +19,58 @@ import SwiftUI
     func disable() { setEnabled(false) }
 }
 
+/// Each presentation owns its file decisions so an editor can present above its sheet.
+@MainActor @Observable final class DuplicateFileConfirmation {
+    private(set) var current: DuplicateFileDecisionRequest?
+    @ObservationIgnored private var continuation: CheckedContinuation<Bool, Never>?
+
+    func useExisting(fileName: String) async -> Bool {
+        let id = UUID()
+        return await withTaskCancellationHandler {
+            await withCheckedContinuation { continuation in
+                guard !Task.isCancelled else { continuation.resume(returning: false); return }
+                self.continuation = continuation
+                current = DuplicateFileDecisionRequest(id: id, fileName: fileName)
+            }
+        } onCancel: {
+            Task { @MainActor [weak self] in self?.resolve(id: id, useExisting: false) }
+        }
+    }
+
+    func resolve(id: UUID, useExisting: Bool) {
+        guard current?.id == id else { return }
+        current = nil
+        continuation?.resume(returning: useExisting)
+        continuation = nil
+    }
+}
+
+struct DuplicateFileConfirmationModifier: ViewModifier {
+    let confirmation: DuplicateFileConfirmation
+
+    func body(content: Content) -> some View {
+        let request = confirmation.current
+        return content.alert(L10n.lookup("文件已存在"), isPresented: Binding(
+            get: { request != nil },
+            set: { presented in
+                guard !presented, let request else { return }
+                // UIKit can dismiss an alert without selecting a row. An explicit
+                // choice gets the first opportunity to resolve the same request.
+                DispatchQueue.main.async { confirmation.resolve(id: request.id, useExisting: false) }
+            }
+        ), presenting: request) { request in
+            Button(L10n.lookup("使用现有文件")) {
+                confirmation.resolve(id: request.id, useExisting: true)
+            }
+            Button(L10n.lookup("再保存一份")) {
+                confirmation.resolve(id: request.id, useExisting: false)
+            }
+        } message: { request in
+            Text(L10n.format("Mocca 中已有相同文件“%@”。请选择发送方式。", [request.fileName]))
+        }
+    }
+}
+
 @MainActor @Observable final class LargeFileConfirmation {
     struct Request: Identifiable {
         let id: UUID

@@ -717,12 +717,14 @@ struct VoicePlaybackOverlay: View {
                         }
                         .disabled(!controller.canSeek)
 
-                        Button {
-                            controller.cyclePlaybackRate()
-                        } label: {
-                            Text(String(format: "%.2gx", controller.playbackRate))
-                                .font(.caption.monospacedDigit().weight(.semibold))
-                                .frame(minWidth: 40)
+                        if controller.canSeek {
+                            Button {
+                                controller.cyclePlaybackRate()
+                            } label: {
+                                Text(verbatim: controller.playbackRate.formatted() + "x")
+                                    .font(.caption.monospacedDigit().weight(.semibold))
+                                    .frame(minWidth: 40)
+                            }
                         }
                     }
                     .buttonStyle(.plain)

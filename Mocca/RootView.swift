@@ -1,6 +1,8 @@
+import CoreTransferable
 import Observation
 import PhotosUI
 import QuartzCore
+import QuickLook
 import SwiftUI
 import Combine
 import UIKit
@@ -2882,8 +2884,6 @@ struct RootView: View {
     @State private var drawerPresentationProgressTracker = DrawerPresentationProgressTracker()
     @State private var detachedMainPanelProgress = DrawerDetachedMainPanelProgress()
     @State private var drawerListTopReturnCoordinator = DrawerListTopReturnCoordinator()
-    @State private var bottomToolPhotoSelection: [PhotosPickerItem] = []
-    @State private var bottomToolAttachmentDestinationConversationID: UUID?
     @State private var didScheduleDrawerTrackedLayerAutoOpen = false
     @State private var adaptiveSidebarIsWide = false
     @State private var pinnedSidebarVisible = true
@@ -2978,6 +2978,7 @@ struct RootView: View {
             VoicePlaybackOverlay()
                 .zIndex(30)
         }
+        .messageImagePreview($model.messageImagePreview)
         .sheet(isPresented: $model.isProviderSettingsPresented) {
             ProviderSettingsView()
         }
@@ -3000,8 +3001,8 @@ struct RootView: View {
         .sheet(isPresented: $model.isAssistantSelectorPresented) {
             AssistantSelectorView()
         }
-        .sheet(isPresented: $model.isSettingsPresented) {
-            SettingsView()
+        .sheet(item: $model.settingsEntryPoint) { entryPoint in
+            SettingsView(entryPoint: entryPoint)
         }
         .sheet(isPresented: $model.isFavoritesPresented) {
             FavoriteMessagesView()
@@ -3090,17 +3091,7 @@ struct RootView: View {
                 model.setDrawerStreamingTextDisplaySuspended(true)
             }
         }
-        .sheet(isPresented: $model.isBottomToolsPresented, onDismiss: model.bottomToolsDidDismiss) {
-            BottomToolsPresentationHost(
-                toolsModel: model.bottomTools,
-                photoSelection: $bottomToolPhotoSelection,
-                attachmentDestinationConversationID:
-                    $bottomToolAttachmentDestinationConversationID
-            )
-        }
-        .onChange(of: bottomToolPhotoSelection) { _, items in
-            consumeBottomToolPhotoSelection(items)
-        }
+        .modifier(BottomToolsPresentationModifier(toolsModel: model.bottomTools))
         .alert(L10n.lookup(model.pendingCacheRecovery == nil ? "请求失败" : "缓存设置不兼容"), isPresented: $model.isErrorPresented) {
             if model.pendingCacheRecovery != nil {
                 Button(L10n.lookup("改用官方默认并重试")) { model.resolveCacheRecovery(useOfficialDefault: true) }
@@ -3111,25 +3102,7 @@ struct RootView: View {
         } message: {
             Text(model.errorMessage)
         }
-        .alert(L10n.lookup("文件已存在"), isPresented: Binding(
-            get: { model.pendingDuplicateFileDecision != nil },
-            set: {
-                if !$0, model.pendingDuplicateFileDecision != nil {
-                    model.resolveDuplicateFileDecision(useExisting: false)
-                }
-            }
-        )) {
-            Button(L10n.lookup("使用现有文件")) {
-                model.resolveDuplicateFileDecision(useExisting: true)
-            }
-            Button(L10n.lookup("再保存一份")) {
-                model.resolveDuplicateFileDecision(useExisting: false)
-            }
-        } message: {
-            if let request = model.pendingDuplicateFileDecision {
-                Text(L10n.format("Mocca 中已有相同文件“%@”。请选择发送方式。", [String(describing: request.fileName)]))
-            }
-        }
+        .modifier(DuplicateFileConfirmationModifier(confirmation: model.duplicateFiles))
         .modifier(ToolApprovalAlertModifier(model: model, request: model.pendingToolApproval))
         .modifier(LargeFileConfirmationModifier(confirmation: model.largeFileConfirmation))
         .environment(layoutMetrics)
@@ -3195,31 +3168,6 @@ struct RootView: View {
         }
         DrawerInlineActionTapGate.reset()
         DrawerHighRefreshLease.stop()
-    }
-
-    private func consumeBottomToolPhotoSelection(
-        _ items: [PhotosPickerItem]
-    ) {
-        guard !items.isEmpty else { return }
-        let conversationID = bottomToolAttachmentDestinationConversationID
-            ?? model.selectedConversationID
-        bottomToolPhotoSelection = []
-        let ids = model.beginPendingImages(count: items.count, for: conversationID)
-        Task { @MainActor in
-            for (item, id) in zip(items, ids) {
-                // Removing an unstarted card also skips its transfer and encoding.
-                guard model.canPreparePendingImage(id, for: conversationID) else { continue }
-                if !Task.isCancelled,
-                   let data = try? await item.loadTransferable(type: Data.self) {
-                    await model.preparePendingImage(data, id: id, for: conversationID)
-                } else {
-                    model.finishPendingImageFailure(id, for: conversationID)
-                }
-            }
-            if bottomToolAttachmentDestinationConversationID == conversationID {
-                bottomToolAttachmentDestinationConversationID = nil
-            }
-        }
     }
 
     private func cancelDrawerSettleWork(releasingViewportFreeze: Bool = true) {
@@ -3943,72 +3891,231 @@ private final class DrawerPanelShadowBackingView: UIView {
     }
 }
 
-private struct BottomToolsPresentationHost: View {
+/// A zero-duration animator avoids the stock sheet's deferred closing phase.
+/// Only the outgoing tools sheet uses this delegate; system pickers keep theirs.
+@MainActor
+private final class ImmediateSheetDismissalTransition: NSObject,
+    UIViewControllerTransitioningDelegate, UIViewControllerAnimatedTransitioning {
+    static let shared = ImmediateSheetDismissalTransition()
+
+    func animationController(forDismissed dismissed: UIViewController)
+        -> (any UIViewControllerAnimatedTransitioning)? {
+        self
+    }
+
+    func transitionDuration(using transitionContext: (any UIViewControllerContextTransitioning)?)
+        -> TimeInterval {
+        0
+    }
+
+    func animateTransition(using transitionContext: any UIViewControllerContextTransitioning) {
+        transitionContext.completeTransition(!transitionContext.transitionWasCancelled)
+    }
+}
+
+/// Dismisses only the sheet containing this anchor. Its native presenter owns
+/// the teardown, so there is no hidden parent or delayed cleanup after a picker.
+@MainActor
+private final class ImmediateSheetDismissal {
+    weak var anchor: UIViewController?
+
+    func dismiss(completion: @escaping () -> Void) -> Bool {
+        var current = anchor
+        while let controller = current {
+            if let presenter = controller.presentingViewController,
+               presenter.presentedViewController === controller,
+               !controller.isBeingDismissed {
+                // UIKit can still animate the sheet's decoration during teardown.
+                // Remove its isolated rendering now, and restore the container
+                // after dismissal so a later presentation cannot inherit it.
+                let container = controller.presentationController?.containerView
+                let canHideContainer = container.map {
+                    !($0 is UIWindow)
+                        && presenter.viewIfLoaded?.isDescendant(of: $0) != true
+                        && controller.presentedViewController == nil
+                } ?? false
+                let wasHidden = container?.isHidden ?? false
+                if canHideContainer { container?.isHidden = true }
+                let previousDelegate = controller.transitioningDelegate
+                controller.transitioningDelegate = ImmediateSheetDismissalTransition.shared
+                controller.dismiss(animated: true) {
+                    controller.transitioningDelegate = previousDelegate
+                    if canHideContainer { container?.isHidden = wasHidden }
+                    completion()
+                }
+                return true
+            }
+            current = controller.parent
+        }
+        return false
+    }
+}
+
+private struct ImmediateSheetDismissalAnchor: UIViewControllerRepresentable {
+    let dismissal: ImmediateSheetDismissal
+
+    func makeUIViewController(context: Context) -> UIViewController {
+        let controller = UIViewController()
+        controller.view.backgroundColor = .clear
+        controller.view.isUserInteractionEnabled = false
+        dismissal.anchor = controller
+        return controller
+    }
+
+    func updateUIViewController(_ controller: UIViewController, context: Context) {
+        dismissal.anchor = controller
+    }
+}
+
+private struct ComposerPhotoPicker: UIViewControllerRepresentable {
+    let onFinish: ([PHPickerResult]) -> Void
+
+    func makeCoordinator() -> Coordinator { Coordinator(onFinish: onFinish) }
+
+    func makeUIViewController(context: Context) -> PHPickerViewController {
+        var configuration = PHPickerConfiguration(photoLibrary: .shared())
+        configuration.filter = .images
+        configuration.selectionLimit = 10
+        let picker = PHPickerViewController(configuration: configuration)
+        picker.delegate = context.coordinator
+        return picker
+    }
+
+    func updateUIViewController(_ picker: PHPickerViewController, context: Context) {}
+
+    final class Coordinator: NSObject, PHPickerViewControllerDelegate {
+        let onFinish: ([PHPickerResult]) -> Void
+        init(onFinish: @escaping ([PHPickerResult]) -> Void) { self.onFinish = onFinish }
+
+        func picker(_ picker: PHPickerViewController, didFinishPicking results: [PHPickerResult]) {
+            onFinish(results)
+        }
+    }
+}
+
+private struct BottomToolsPresentationModifier: ViewModifier {
     @Environment(AppModel.self) private var model
     @Bindable var toolsModel: BottomToolsModel
+    @State private var pendingAttachmentAction: BottomToolAction?
+    @State private var toolsDismissal = ImmediateSheetDismissal()
     @State private var isPhotosPickerPresented = false
     @State private var isCameraPresented = false
     @State private var isFileImporterPresented = false
-    @State private var isAttachmentHandoffActive = false
-    @Binding var photoSelection: [PhotosPickerItem]
-    @Binding var attachmentDestinationConversationID: UUID?
+    @State private var photoSelection: [PHPickerResult] = []
+    @State private var attachmentDestinationConversationID: UUID?
 
-    var body: some View {
-        BottomToolsSheet(
-            model: toolsModel,
-            onInstructionToggle: model.toggleInstructionActive,
-            onWorldBookToggle: model.toggleWorldBookActive,
-            onAction: handleAction,
-            isAttachmentHandoffActive: isAttachmentHandoffActive
-        )
-        // These presenters live inside the already-visible tools sheet. This
-        // lets iOS begin presenting immediately instead of waiting for the
-        // parent sheet's dismissal animation to finish first.
-        .photosPicker(
-            isPresented: $isPhotosPickerPresented,
-            selection: $photoSelection,
-            maxSelectionCount: 10,
-            matching: .images
-        )
-        .onChange(of: isPhotosPickerPresented) { wasPresented, isPresented in
-            guard wasPresented, !isPresented else { return }
-            // PhotosPicker publishes its selection into RootView-owned state.
-            // Remove the parent sheet while the system picker still covers it
-            // so the adapted sheet cannot flash back before dismissing.
-            dismissBottomTools()
-        }
-        .fullScreenCover(isPresented: $isCameraPresented) {
-            CameraPicker(onWillDismiss: dismissBottomTools) { image in
-                let conversationID = attachmentDestinationConversationID
-                    ?? model.selectedConversationID
-                model.addPendingImage(image, for: conversationID)
-                attachmentDestinationConversationID = nil
+    func body(content: Content) -> some View {
+        @Bindable var model = model
+        content
+            // Prevent another tools request while handing off to a system picker.
+            .allowsHitTesting(
+                pendingAttachmentAction == nil
+                    && !isPhotosPickerPresented
+                    && !isCameraPresented
+                    && !isFileImporterPresented
+            )
+            .sheet(
+                isPresented: $model.isBottomToolsPresented,
+                onDismiss: presentPendingAttachmentPicker
+            ) {
+                BottomToolsSheet(
+                    model: toolsModel,
+                    onInstructionToggle: model.toggleInstructionActive,
+                    onWorldBookToggle: model.toggleWorldBookActive,
+                    onAction: handleAction
+                )
+                .background(ImmediateSheetDismissalAnchor(dismissal: toolsDismissal))
             }
-            .ignoresSafeArea()
-        }
-        .fileImporter(
-            isPresented: $isFileImporterPresented,
-            allowedContentTypes: [.item],
-            allowsMultipleSelection: true,
-            onCompletion: { result in
-                let conversationID = attachmentDestinationConversationID
-                    ?? model.selectedConversationID
-                attachmentDestinationConversationID = nil
-                if case .success(let urls) = result {
-                    model.addPendingFiles(urls, for: conversationID)
+            // The chat owns these presenters, so no tools sheet needs to stay
+            // alive underneath a system picker or dismiss after it returns.
+            .sheet(isPresented: $isPhotosPickerPresented, onDismiss: importSelectedPhotos) {
+                ComposerPhotoPicker { results in
+                    photoSelection = results
+                    isPhotosPickerPresented = false
                 }
-                dismissBottomTools()
-            },
-            // The older overload never calls onCompletion for a user cancel,
-            // which left the one-point parent sheet (and its backdrop) alive.
-            onCancellation: dismissBottomTools
-        )
+                .ignoresSafeArea()
+            }
+            .fullScreenCover(isPresented: $isCameraPresented) {
+                CameraPicker { image in
+                    let conversationID = attachmentDestinationConversationID
+                        ?? model.selectedConversationID
+                    model.addPendingImage(image, for: conversationID)
+                    attachmentDestinationConversationID = nil
+                }
+                .ignoresSafeArea()
+            }
+            .fileImporter(
+                isPresented: $isFileImporterPresented,
+                allowedContentTypes: [.item],
+                allowsMultipleSelection: true,
+                onCompletion: { result in
+                    let conversationID = attachmentDestinationConversationID
+                        ?? model.selectedConversationID
+                    attachmentDestinationConversationID = nil
+                    if case .success(let urls) = result {
+                        model.addPendingFiles(urls, for: conversationID)
+                    }
+                },
+                onCancellation: { attachmentDestinationConversationID = nil }
+            )
+    }
+
+    private func importSelectedPhotos() {
+        let items = photoSelection
+        let conversationID = attachmentDestinationConversationID
+        photoSelection = []
+        attachmentDestinationConversationID = nil
+        guard let conversationID, !items.isEmpty else { return }
+
+        // The system sheet has closed. Publish the strip while the chat is visible,
+        // then fill its placeholders in selection order.
+        let ids = model.beginPendingImages(count: items.count, for: conversationID)
+        Task { @MainActor in
+            for (item, id) in zip(items, ids) {
+                guard model.canPreparePendingImage(id, for: conversationID) else { continue }
+                let data: Data? = await withCheckedContinuation { continuation in
+                    _ = item.itemProvider.loadTransferable(type: Data.self) { result in
+                        continuation.resume(returning: try? result.get())
+                    }
+                }
+                if let data {
+                    await model.preparePendingImage(data, id: id, for: conversationID)
+                } else {
+                    model.finishPendingImageFailure(id, for: conversationID)
+                }
+            }
+        }
     }
 
     private func handleAction(_ action: BottomToolAction) {
         switch action {
         case .camera, .photos, .uploadFile:
+            guard pendingAttachmentAction == nil,
+                  !isPhotosPickerPresented, !isCameraPresented,
+                  !isFileImporterPresented else { return }
             attachmentDestinationConversationID = model.selectedConversationID
+            pendingAttachmentAction = action
+            let finishDismissal = {
+                var transaction = Transaction()
+                transaction.disablesAnimations = true
+                withTransaction(transaction) {
+                    model.isBottomToolsPresented = false
+                }
+            }
+            if !toolsDismissal.dismiss(completion: finishDismissal) {
+                finishDismissal()
+            }
+        default:
+            model.routeBottomToolAction(action)
+        }
+    }
+
+    private func presentPendingAttachmentPicker() {
+        guard let action = pendingAttachmentAction else { return }
+        // Only the old tools menu skips its exit animation. Give the new
+        // system picker a fresh transaction so its native animation remains.
+        withTransaction(Transaction(animation: .default)) {
+            pendingAttachmentAction = nil
             switch action {
             case .camera:
                 isCameraPresented = true
@@ -4019,23 +4126,6 @@ private struct BottomToolsPresentationHost: View {
             default:
                 break
             }
-            collapseBottomToolsBehindSystemPicker()
-        default:
-            model.routeBottomToolAction(action)
-        }
-    }
-
-    private func dismissBottomTools() {
-        model.dismissBottomToolsAfterPicker()
-    }
-
-    private func collapseBottomToolsBehindSystemPicker() {
-        Task { @MainActor in
-            // Give the direct picker presenter one run-loop handoff to begin
-            // first. Collapsing the still-live parent after that does not add
-            // the old sheet-dismissal delay to camera/photos/files.
-            await Task.yield()
-            isAttachmentHandoffActive = true
         }
     }
 }
@@ -4176,6 +4266,7 @@ private struct ConversationSwitchFadeModifier: ViewModifier {
 /// Input geometry changes have their own observation scope. Message content
 /// remains owned by ChatView and does not depend on these changing heights.
 @MainActor @Observable private final class ComposerGeometryState {
+    @ObservationIgnored var lastMeasurement: ComposerShellMeasurement?
     var shellHeight: CGFloat = 110
     var inputHeight: (identity: ComposerInputIdentity, height: CGFloat)?
     var inputEdit: ComposerInputHeightEdit?
@@ -4185,7 +4276,7 @@ private struct ComposerGeometryInput: View {
     let geometry: ComposerGeometryState
     let onInputHeightChange: (CGFloat) -> Void
     let onShellHeightChange: (CGFloat) -> Void
-    let onMeasuredHeight: (CGFloat) -> Void
+    let onMeasuredHeight: (ComposerShellMeasurement, Bool) -> Void
 
     var body: some View {
         ComposerView(
@@ -4387,7 +4478,7 @@ private struct ChatView: View {
     @State private var reactionMoreMenuAnchor = NativeMessageMenuAnchor()
     @State private var messageSheetPresentation: MessageSheetPresentation?
     @State private var messageDeletionConfirmation: MessageDeletionConfirmation?
-    @State private var directEditText = ""
+    @State private var directEditDraft: MessageEditDraft?
     @State private var regenerationConfirmationMessage: ChatMessage?
     @State private var messageReplacementLandingTask: Task<Void, Never>?
     @State private var messageReplacementRequest: MessageReplacementViewportRequest?
@@ -4581,7 +4672,7 @@ private struct ChatView: View {
             onEdit: { message in
                 if message.isPendingUserSend == true { model.pauseUserBatch(for: message.conversationID) }
                 dismissKeyboard()
-                directEditText = message.text
+                directEditDraft = model.beginMessageEdit(message)
                 messageSheetPresentation = MessageSheetPresentation(
                     message: message,
                     kind: .edit
@@ -4847,6 +4938,9 @@ private struct ChatView: View {
                     nativeTranscriptRegistration.release()
                 }
             },
+            onStatusBarScrollToTop: { scrollView in
+                nativeTranscriptRegistration.requestStatusBarScrollToTop(from: scrollView)
+            },
             onPageEarlier: {
                 guard bottomAnchorID.positionRequest == currentConversationPositionRequest,
                       canLoadMessageWindow else { return false }
@@ -4866,7 +4960,7 @@ private struct ChatView: View {
             input.configuration.bottom = composerBottomClearance
             input.configuration.bottomFollowClearance = max(0, composerOverlayBottomClearance - composerHeight)
             input.configuration.viewportInsets = UIEdgeInsets(
-                top: viewport.safeAreaInsets.top, left: 0,
+                top: usesLegacyTopSafeArea ? 0 : viewport.safeAreaInsets.top, left: 0,
                 bottom: viewport.safeAreaInsets.bottom, right: 0
             )
             return input
@@ -4876,8 +4970,16 @@ private struct ChatView: View {
                 }
                 // The full viewport uses insets for container and keyboard
                 // avoidance. Its outer surface still positions the composer.
-                .ignoresSafeArea(.all, edges: .vertical)
+                .ignoresSafeArea(.all, edges: usesLegacyTopSafeArea ? .bottom : .vertical)
         }
+    }
+
+    private var usesLegacyTopSafeArea: Bool {
+        if #available(iOS 26.0, *) { return false }
+        // Older phone layouts have no system scroll-edge effect. Keep the
+        // collection itself below the status bar; its inset must not count
+        // that same safe-area clearance a second time.
+        return !usesSystemChatNavigation
     }
 
     private func nativeMutationLanding(
@@ -6173,7 +6275,11 @@ private struct ChatView: View {
             cancelConversationReturnPositioning()
             navigationHideTask?.cancel()
         }
-        .sheet(item: $messageSheetPresentation, onDismiss: { layoutMetrics.messageEditorOwnsKeyboard = false }) { presentation in
+        .sheet(item: $messageSheetPresentation, onDismiss: {
+            layoutMetrics.messageEditorOwnsKeyboard = false
+            if let draft = directEditDraft, !draft.isSending { model.endMessageEdit(draft) }
+            directEditDraft = nil
+        }) { presentation in
             messageSheetContent(presentation)
         }
         .alert(
@@ -6263,26 +6369,20 @@ private struct ChatView: View {
             ActivityShareSheet(items: [presentation.message.text])
                 .ignoresSafeArea()
         case .edit:
-            MessageEditSheet(
-                text: $directEditText,
-                roleTitle: presentation.message.role == .user
-                    ? L10n.lookup("编辑用户消息")
-                    : L10n.lookup("编辑助手消息"),
-                allowsSaveAndSend: true
-            ) { shouldSend in
-                if shouldSend {
-                    let text = directEditText
-                    ChatBottomTrace.log("EDIT_SEND_TAPPED")
-                    // Dismissal starts in this button action. Start the edit on the
-                    // next main turn while the system animates the sheet away.
-                    DispatchQueue.main.async {
-                        submitMessageEdit(presentation.message, text: text)
+            if let draft = directEditDraft {
+                MessageEditSheet(draft: draft) { shouldSend in
+                    if shouldSend {
+                        draft.isSending = true
+                        ChatBottomTrace.log("EDIT_SEND_TAPPED")
+                        DispatchQueue.main.async { submitMessageEdit(draft) }
+                        return true
                     }
-                } else {
-                    model.editMessage(presentation.message.id, text: directEditText)
+                    let saved = model.editMessage(draft.original.id, text: draft.text, attachments: draft.attachments) != nil
+                    if saved { model.endMessageEdit(draft, saved: true) }
+                    return saved
                 }
+                .onAppear { layoutMetrics.messageEditorOwnsKeyboard = true }
             }
-            .onAppear { layoutMetrics.messageEditorOwnsKeyboard = true }
         }
     }
 
@@ -6315,7 +6415,7 @@ private struct ChatView: View {
                 model.branchConversation(at: message.id)
             case .edit:
                 if message.isPendingUserSend == true { model.pauseUserBatch(for: message.conversationID) }
-                directEditText = message.text
+                directEditDraft = model.beginMessageEdit(message)
                 messageSheetPresentation = MessageSheetPresentation(message: message, kind: .edit)
             case .regenerate:
                 requestRegeneration(for: message)
@@ -7331,11 +7431,21 @@ private struct ChatView: View {
             #endif
     }
 
-    private func updateComposerHeight(_ height: CGFloat) {
-        guard height > 0,
-              abs(composerHeight - height) > 0.5 else { return }
+    private func updateComposerHeight(_ measurement: ComposerShellMeasurement, allowsMotion: Bool) {
+        let height = measurement.height
+        guard height > 0 else { return }
+        let previous = composerGeometry.lastMeasurement
+        composerGeometry.lastMeasurement = measurement
         let previousHeight = composerHeight
-        composerHeight = height
+        guard abs(previousHeight - height) > 0.5 else { return }
+        if allowsMotion, measurement.attachmentStripResized(from: previous) {
+            withTransaction(Transaction(composerTranscriptLift: true)) {
+                composerGeometry.inputEdit = ComposerInputHeightEdit(targetShellHeight: height)
+                composerHeight = height
+            }
+        } else {
+            composerHeight = height
+        }
         ChatBottomTrace.log(
             "COMPOSER_HEIGHT old=\(String(format: "%.1f", previousHeight))"
                 + " new=\(String(format: "%.1f", height)) "
@@ -7409,21 +7519,29 @@ private struct ChatView: View {
         }
     }
 
-    private func submitMessageEdit(_ original: ChatMessage, text: String) {
-        guard original.conversationID == model.selectedConversationID else { return }
+    private func submitMessageEdit(_ draft: MessageEditDraft) {
+        let original = draft.original
+        guard original.conversationID == model.selectedConversationID else {
+            model.endMessageEdit(draft)
+            return
+        }
         ChatBottomTrace.log("EDIT_SEND_STARTED")
         if original.isPendingUserSend == true {
-            model.editMessage(original.id, text: text, sendAfterSave: true)
+            let saved = model.editMessage(original.id, text: draft.text, attachments: draft.attachments, sendAfterSave: true) != nil
+            model.endMessageEdit(draft, saved: saved)
             return
         }
         cancelCodeDisclosure(reason: "editSend")
         messageViewportTransitionCoordinator.coverTranscript(nativeTranscriptDriver.generationTransitionView,
             compositedIn: nativeTranscriptDriver.generationTransitionSurface) { token in
             guard original.conversationID == model.selectedConversationID,
-                  let editedID = model.editMessage(original.id, text: text, keepUnchangedUserVersion: true) else {
+                  let editedID = model.editMessage(original.id, text: draft.text, attachments: draft.attachments,
+                                                   keepUnchangedUserVersion: true) else {
+                model.endMessageEdit(draft)
                 messageViewportTransitionCoordinator.cancelAll(reason: "editNotApplied")
                 return
             }
+            model.endMessageEdit(draft, saved: true)
             beginMessageGenerationNavigation(messageID: editedID, conversationID: original.conversationID,
                                              sendsEditedMessage: true, transitionToken: token)
         }
@@ -13292,7 +13410,8 @@ private struct NewChatHeaderButton: View {
     @Environment(AppModel.self) private var model
 
     var body: some View {
-        NewChatHeaderSymbol()
+        Button(action: primaryAction) {
+            NewChatHeaderSymbol()
             .stroke(style: StrokeStyle(lineWidth: ChatHeaderMetrics.iconLineWidth, lineCap: .round, lineJoin: .round))
             .frame(width: 24, height: 24)
             .frame(width: 44, height: 44)
@@ -13303,7 +13422,8 @@ private struct NewChatHeaderButton: View {
             // only the rendered circle and symbol become smaller.
             .frame(width: 50, height: 50)
             .contentShape(.interaction, Circle())
-            .onTapGesture(perform: primaryAction)
+        }
+            .buttonStyle(.plain)
             .contextMenu {
                 Button(L10n.lookup("新聊天"), systemImage: "plus.bubble") {
                     openNewConversation()
@@ -13318,8 +13438,6 @@ private struct NewChatHeaderButton: View {
                 }
             }
             .accessibilityLabel(model.selectedConversationIsGroupChat ? L10n.lookup("创建群聊") : L10n.lookup("新聊天"))
-            .accessibilityAddTraits(.isButton)
-            .accessibilityAction { primaryAction() }
     }
 
     private func primaryAction() {
@@ -13378,7 +13496,7 @@ private struct ConversationBottomAnchorFramePreferenceKey: PreferenceKey {
     }
 }
 
-/// Owns the box, native gate and delegate as one registration. A new host can
+/// Owns the box and native scroll gate as one registration. A new host can
 /// replace an older registration without briefly releasing the shared host.
 @MainActor
 private final class ChatScrollViewRegistration {
@@ -13386,19 +13504,12 @@ private final class ChatScrollViewRegistration {
     private let order: UInt64
     private(set) weak var scrollView: UIScrollView?
     private weak var box: WeakChatScrollViewBox?
-    let delegateBridge = ChatStatusBarScrollDelegateBridge()
     var onStatusBarScrollToTop: () -> Void = {}
     var onRelease: () -> Void = {}
 
     init() {
         Self.nextOrder &+= 1
         order = Self.nextOrder
-        delegateBridge.onRequest = { [weak self] in
-            guard let self, let scrollView = self.scrollView,
-                  self.box?.registration === self,
-                  DrawerNativeScrollGate.owner(for: scrollView, role: .chat) === self else { return }
-            self.onStatusBarScrollToTop()
-        }
     }
 
     func canAttach(to scrollView: UIScrollView, box: WeakChatScrollViewBox) -> Bool {
@@ -13425,14 +13536,23 @@ private final class ChatScrollViewRegistration {
         self.box = box
         box.registration = self
         DrawerNativeScrollGate.register(scrollView, role: .chat, owner: self)
-        // Adopt the real delegate before the previous registration releases
-        // its bridge. Its owner-checked cleanup cannot unlock this new binding.
-        delegateBridge.installIfNeeded(on: scrollView)
         if previousBoxOwner !== self { previousBoxOwner?.release() }
         if previousHostOwner !== self, previousHostOwner !== previousBoxOwner {
             previousHostOwner?.release()
         }
         return true
+    }
+
+    func requestStatusBarScrollToTop(from scrollView: UIScrollView) {
+        guard self.scrollView === scrollView,
+              box?.registration === self,
+              DrawerNativeScrollGate.owner(for: scrollView, role: .chat) === self else { return }
+        ChatBottomTrace.log(
+            "STATUS_TOP_DELEGATE_REQUEST"
+                + " offsetY=\(String(format: "%.2f", scrollView.contentOffset.y))"
+                + " topY=\(String(format: "%.2f", -scrollView.adjustedContentInset.top))"
+        )
+        onStatusBarScrollToTop()
     }
 
     func release() {
@@ -13441,91 +13561,8 @@ private final class ChatScrollViewRegistration {
         if let scrollView {
             DrawerNativeScrollGate.unregister(scrollView, role: .chat, owner: self)
         }
-        delegateBridge.uninstall()
         scrollView = nil
         box = nil
-    }
-}
-
-/// Adds one status-bar request hook to the registered native transcript without
-/// replacing its other delegate behavior. The registration owns this bridge
-/// and restores the original delegate when it releases the scroll view.
-private final class ChatStatusBarScrollDelegateBridge: NSObject, UIScrollViewDelegate {
-    weak var scrollView: UIScrollView?
-    // NSObject's selector forwarding hooks are imported as nonisolated even
-    // though UIScrollView invokes its delegate on the main thread. Keep only
-    // this weak Objective-C forwarding reference nonisolated so Swift 6 does
-    // not invent a cross-actor hop inside synchronous message forwarding.
-    nonisolated(unsafe) weak var forwardedDelegate: UIScrollViewDelegate?
-    var onRequest: () -> Void = {}
-
-    func installIfNeeded(on scrollView: UIScrollView) {
-        if self.scrollView === scrollView,
-           scrollView.delegate === self {
-            return
-        }
-
-        uninstall()
-        self.scrollView = scrollView
-        if let previousBridge = scrollView.delegate
-            as? ChatStatusBarScrollDelegateBridge {
-            // A newer registration can attach before the old one releases.
-            // Adopt the real delegate directly so a temporary bridge chain
-            // cannot lose it when the old registration is released.
-            forwardedDelegate = previousBridge.forwardedDelegate
-            previousBridge.scrollView = nil
-            previousBridge.forwardedDelegate = nil
-        } else {
-            forwardedDelegate = scrollView.delegate
-        }
-        scrollView.delegate = self
-        ChatBottomTrace.log(
-            "STATUS_TOP_DELEGATE_INSTALL"
-                + " scroll=\(ObjectIdentifier(scrollView))"
-                + " forwarded=\(String(describing: forwardedDelegate.map(ObjectIdentifier.init)))"
-        )
-    }
-
-    func uninstall() {
-        guard let scrollView else {
-            forwardedDelegate = nil
-            return
-        }
-        if scrollView.delegate === self {
-            scrollView.delegate = forwardedDelegate
-        }
-        self.scrollView = nil
-        forwardedDelegate = nil
-    }
-
-    func scrollViewShouldScrollToTop(_ scrollView: UIScrollView) -> Bool {
-        let restingTopY = -scrollView.adjustedContentInset.top
-        ChatBottomTrace.log(
-            "STATUS_TOP_DELEGATE_REQUEST"
-                + " offsetY=\(String(format: "%.2f", scrollView.contentOffset.y))"
-                + " topY=\(String(format: "%.2f", restingTopY))"
-        )
-        onRequest()
-        // The established top-navigation owner performs the real start-window
-        // load and animation. Suppress UIKit's simultaneous local-window move.
-        return false
-    }
-
-    override func responds(to aSelector: Selector!) -> Bool {
-        if aSelector == #selector(scrollViewShouldScrollToTop(_:)) {
-            return true
-        }
-        return super.responds(to: aSelector)
-            || (forwardedDelegate?.responds(to: aSelector) ?? false)
-    }
-
-    override func forwardingTarget(for aSelector: Selector!) -> Any? {
-        if aSelector != #selector(scrollViewShouldScrollToTop(_:)),
-           let forwardedDelegate,
-           forwardedDelegate.responds(to: aSelector) {
-            return forwardedDelegate
-        }
-        return super.forwardingTarget(for: aSelector)
     }
 }
 
@@ -16453,6 +16490,7 @@ private struct MessageRow: View {
     let layoutMetrics: ChatLayoutMetrics
     @Environment(AppModel.self) private var model
     @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var assistantEditorProfile: AssistantProfile? = nil
     @State private var assistantAttachmentsExpanded = false
     let message: ChatMessage
@@ -16769,26 +16807,28 @@ private struct MessageRow: View {
                 .zIndex(1)
             }
 
-            if shouldShowInlineActions {
-                HStack(spacing: 6) {
-                    if message.role == .user { Spacer(minLength: 40) }
-                    MessageInlineActionsBar(
-                        message: message,
-                        onReaction: onReaction,
-                        onMenuAction: onMenuAction,
-                        onEdit: onEdit,
-                        onRegenerate: onRegenerate,
-                        onSelectVersion: onSelectVersion
-                    )
-                    if message.role != .user {
-                        Spacer(minLength: max(0, 40 - assistantContentLeadingInset))
+            if message.role == .assistant {
+                VStack(spacing: 0) {
+                    if shouldShowInlineActions {
+                        HStack(spacing: 6) {
+                            MessageInlineActionsBar(
+                                message: message,
+                                onReaction: onReaction,
+                                onMenuAction: onMenuAction,
+                                onEdit: onEdit,
+                                onRegenerate: onRegenerate,
+                                onSelectVersion: onSelectVersion
+                            )
+                            Spacer(minLength: max(0, 40 - assistantContentLeadingInset))
+                        }
+                        .padding(.leading, assistantTextLeadingInset)
+                        .padding(.top, hasVisibleReaction ? 8 : 6)
                     }
                 }
-                .padding(
-                    .leading,
-                    message.role == .assistant ? assistantTextLeadingInset : 0
-                )
-                .padding(.top, hasVisibleReaction ? 8 : 6)
+                // Keep the opacity host across the last stream update. History starts at full opacity.
+                .animation(message.status == .complete && !reduceMotion ? .easeOut(duration: 0.18) : nil) { footer in
+                    footer.opacity(message.isStreaming ? 0.24 : 1)
+                }
             }
             if message.role == .user { userReactionFooter }
         }
@@ -16964,8 +17004,13 @@ private struct MessageRow: View {
             .padding(.top, ConversationMessageLayout.reactionTopInset)
             .frame(minHeight: ConversationMessageLayout.reactionFooterHeight, alignment: .top)
         } else if !hasFollowingUserBatch {
-            Color.clear.frame(height: ConversationMessageLayout.reactionFooterHeight)
+            // Measure the same chip before a reaction arrives. Its emoji follows
+            // Dynamic Type, so the original fixed 32-point slot can be too short.
+            MessageReactionChips(message: message, isLayoutPlaceholder: true)
+                .padding(.top, ConversationMessageLayout.reactionTopInset)
+                .frame(minHeight: ConversationMessageLayout.reactionFooterHeight, alignment: .top)
                 .accessibilityHidden(true)
+                .allowsHitTesting(false)
         }
     }
 
@@ -17465,11 +17510,17 @@ private struct UserMessageNativeContextMenuItems: View {
 private struct MessageReactionChips: View {
     @Environment(AppModel.self) private var model
     let message: ChatMessage
+    var isLayoutPlaceholder = false
 
     @ScaledMetric(relativeTo: .body) private var emojiSize: CGFloat = 16
 
     @ViewBuilder var body: some View {
-        if model.preferences.aiMessageReactionsEnabled,
+        if isLayoutPlaceholder {
+            reactionChip("👍") {
+                Color.clear.frame(width: 20, height: 20)
+            }
+            .hidden()
+        } else if model.preferences.aiMessageReactionsEnabled,
            let reaction = message.reactions.assistantReaction {
             reactionChip(reaction) {
                 AssistantAvatarView(profile: model.assistantReactionAuthor(for: message), size: 20)
@@ -18047,7 +18098,7 @@ private final class NativeMessageMenuAnchor {
     }
 }
 
-private struct NativeMessageMenuButton: UIViewRepresentable {
+private struct NativeMessageMenuButton: View {
     @Environment(\.colorScheme) private var colorScheme
     let items: () -> [MessageMenuItem]
     let allowsPresentation: () -> Bool
@@ -18059,24 +18110,11 @@ private struct NativeMessageMenuButton: UIViewRepresentable {
     var presentationAnchor: NativeMessageMenuAnchor?
     var onDismiss: (() -> Void)? = nil
 
-    func makeUIView(context: Context) -> MenuButton {
-        let button = MenuButton(type: .system)
-        button.showsMenuAsPrimaryAction = true
-        button.preferredMenuElementOrder = .fixed
-        button.backgroundColor = .clear
-        return button
-    }
-
-    func updateUIView(_ button: MenuButton, context: Context) {
-        button.tintColor = tintColor
-        button.setImage(showsGlyph ? UIImage(systemName: "ellipsis", withConfiguration:
-            UIImage.SymbolConfiguration(pointSize: pointSize, weight: .medium)) : nil, for: .normal)
-        button.accessibilityLabel = accessibilityLabel
-        button.isAccessibilityElement = showsGlyph
-        button.accessibilityElementsHidden = !showsGlyph
-        button.allowsPresentation = allowsPresentation
-        button.onDismiss = onDismiss
-        button.makeMenu = {
+    var body: some View {
+        NativeSymbolMenuButton(symbol: showsGlyph ? "ellipsis" : nil, pointSize: pointSize,
+                               tintColor: tintColor, accessibilityLabel: accessibilityLabel,
+                               allowsPresentation: allowsPresentation, presentationAnchor: presentationAnchor,
+                               onDismiss: onDismiss) {
             UIMenu(children: items().map { item in
                 var attributes: UIMenuElement.Attributes = []
                 if item.isDestructive { attributes.insert(.destructive) }
@@ -18089,9 +18127,42 @@ private struct NativeMessageMenuButton: UIViewRepresentable {
                 }
             })
         }
-        // Keep the currently displayed native menu intact during row updates.
-        // The latest factory is read again on the next presentation.
-        if button.menu == nil { button.menu = button.makeMenu?() }
+    }
+}
+
+/// The message actions and attachment picker use the same UIKit interaction and animation.
+private struct NativeSymbolMenuButton: UIViewRepresentable {
+    @Environment(\.isEnabled) private var isEnabled
+    let symbol: String?
+    let pointSize: CGFloat
+    let tintColor: UIColor
+    let accessibilityLabel: String
+    var allowsPresentation: () -> Bool = { true }
+    var presentationAnchor: NativeMessageMenuAnchor?
+    var onDismiss: (() -> Void)?
+    let makeMenu: () -> UIMenu
+
+    func makeUIView(context: Context) -> MenuButton {
+        let button = MenuButton(type: .system)
+        button.showsMenuAsPrimaryAction = true
+        button.preferredMenuElementOrder = .fixed
+        button.backgroundColor = .clear
+        return button
+    }
+
+    func updateUIView(_ button: MenuButton, context: Context) {
+        button.tintColor = tintColor
+        button.isEnabled = isEnabled
+        let image = symbol.flatMap { UIImage(systemName: $0, withConfiguration:
+            UIImage.SymbolConfiguration(pointSize: pointSize, weight: .medium)) }
+        button.setImage(image, for: .normal)
+        button.accessibilityLabel = accessibilityLabel
+        button.isAccessibilityElement = symbol != nil
+        button.accessibilityElementsHidden = symbol == nil
+        button.allowsPresentation = allowsPresentation
+        button.onDismiss = onDismiss
+        button.makeMenu = makeMenu
+        if button.menu == nil { button.menu = makeMenu() }
         presentationAnchor?.button = button
     }
 
@@ -18652,6 +18723,7 @@ private struct ReasoningCard: View {
     @Environment(AppModel.self) private var model
     @Environment(\.nativeChatRowDisclosureMotion) private var nativeMotion
     @State private var isLocallyCollapsed: Bool
+    @State private var lastManualOpen: TimeInterval = 0
     let message: ChatMessage
     let segment: ReasoningSegment
     var allowsTextSelection = true
@@ -18688,6 +18760,12 @@ private struct ReasoningCard: View {
         return L10n.format("%@ 秒", [String(describing: seconds)])
     }
 
+    private var visibleArrival: ReasoningTextArrival? {
+        guard isThinking, isExpanded, let arrival = model.reasoningArrivals[message.id],
+              arrival.segmentID == segment.id, arrival.receivedAt > lastManualOpen else { return nil }
+        return arrival
+    }
+
     private var plainDurationText: String? {
         guard let start = segment.startedAt, let end = segment.finishedAt else { return nil }
         let seconds = max(1, Int(end.timeIntervalSince(start).rounded()))
@@ -18718,6 +18796,7 @@ private struct ReasoningCard: View {
                 nativeMotion?.beginManualMeasuredDisclosure()
                 if model.preferences.fullyCollapseThinking || isThinking {
                     let nextCollapsed = !isLocallyCollapsed
+                    if !nextCollapsed { lastManualOpen = CACurrentMediaTime() }
                     isLocallyCollapsed = nextCollapsed
                     if isThinking {
                         onStreamingCollapseChanged(
@@ -18782,6 +18861,8 @@ private struct ReasoningCard: View {
                     fontSize: 14,
                     lineSpacing: 3,
                     isStreaming: isThinking,
+                    isReasoningText: true,
+                    reasoningArrival: visibleArrival,
                     rendersMarkdown: model.preferences.enableReasoningMarkdown,
                     htmlRunnerEnabled: model.preferences.htmlRunnerEnabled,
                     htmlRunnerAllowCurrentChat: model.preferences.htmlRunnerAllowCurrentChat,
@@ -19456,45 +19537,190 @@ private struct ToolEventRow: View {
 }
 
 private struct MessageEditSheet: View {
-    @Binding var text: String
-    let roleTitle: String
-    let allowsSaveAndSend: Bool
-    let onSave: (Bool) -> Void
+    @Bindable var draft: MessageEditDraft
+    let onSave: (Bool) -> Bool
     @Environment(AppModel.self) private var model
     @Environment(\.dismiss) private var dismiss
+    @State private var showsPhotos = false
+    @State private var showsCamera = false
+    @State private var showsFiles = false
+    @State private var photos: [PhotosPickerItem] = []
+    @State private var imagePreview: MessageImagePreviewPresentation?
+    @State private var filePreview: URL?
 
     private var canSave: Bool {
-        !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        draft.importTask == nil && (!draft.attachments.isEmpty || !draft.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
     }
 
     var body: some View {
         MessageEditKeyboardLayout(
-            text: $text,
-            roleTitle: roleTitle,
+            text: $draft.text,
+            roleTitle: L10n.lookup(draft.original.role == .user ? "编辑用户消息" : "编辑助手消息"),
             selectionTint: model.themeTextSelectionUIColor,
+            strip: MessageEditAttachmentStrip(draft: draft, onPreview: preview,
+                                             onRemove: { model.removeAttachment($0, from: draft) }),
+            showsStrip: !draft.attachments.isEmpty || draft.importTask != nil,
             actions: actions
         )
-            .ignoresSafeArea(.all, edges: .bottom)
-            .presentationDetents([.medium, .large])
-            .presentationDragIndicator(.visible)
+        .ignoresSafeArea(.all, edges: .bottom)
+        .presentationDetents([.medium, .large])
+        .presentationDragIndicator(.visible)
+        .messageImagePreview($imagePreview)
+        .quickLookPreview($filePreview)
+        .photosPicker(isPresented: $showsPhotos, selection: $photos, maxSelectionCount: 10,
+                      selectionBehavior: .ordered, matching: .images)
+        .onChange(of: photos) { _, selection in
+            guard !selection.isEmpty else { return }
+            photos = []
+            let quality = model.preferences.userImageCompressionQuality
+            startImport {
+                for item in selection {
+                    guard !Task.isCancelled else { break }
+                    let data = try? await item.loadTransferable(type: Data.self)
+                    guard !Task.isCancelled else { break }
+                    let attachment: MessageAttachment?
+                    if let data {
+                        attachment = await AttachmentStore.prepareImage(data: data, id: UUID(), quality: quality)
+                    } else { attachment = nil }
+                    finishImage(attachment)
+                }
+            }
+        }
+        .fullScreenCover(isPresented: $showsCamera) {
+            CameraPicker { image in
+                let quality = model.preferences.userImageCompressionQuality
+                startImport { finishImage(await AttachmentStore.prepareImage(image, id: UUID(), quality: quality)) }
+            }
+            .ignoresSafeArea()
+        }
+        .fileImporter(isPresented: $showsFiles, allowedContentTypes: [.item], allowsMultipleSelection: true) { result in
+            switch result {
+            case .success(let urls):
+                guard !urls.isEmpty else { return }
+                startImport { await model.importFiles(urls, into: draft) }
+            case .failure(let error):
+                if (error as NSError).code != NSUserCancelledError { draft.errorMessage = error.localizedDescription }
+            }
+        }
+        .modifier(DuplicateFileConfirmationModifier(confirmation: draft.duplicateFiles))
+        .modifier(LargeFileConfirmationModifier(confirmation: draft.largeFiles))
+        .alert(L10n.lookup("附件"), isPresented: Binding(
+            get: { draft.errorMessage != nil }, set: { if !$0 { draft.errorMessage = nil } }
+        )) { Button(L10n.lookup("好"), role: .cancel) {} } message: {
+            Text(draft.errorMessage ?? "")
+        }
+    }
+
+    private func preview(_ attachment: MessageAttachment) {
+        guard imagePreview == nil, filePreview == nil else { return }
+        if attachment.kind == .image {
+            let images = draft.attachments.filter { $0.kind == .image }
+            guard let index = images.firstIndex(where: { $0.id == attachment.id }) else { return }
+            imagePreview = MessageImagePreviewPresentation(
+                images: images, initialIndex: index, thumbnailSize: MessageEditAttachmentStrip.thumbnailSize
+            )
+        } else if let url = attachment.localURL, url.isFileURL, FileManager.default.isReadableFile(atPath: url.path) {
+            if QLPreviewController.canPreview(url as NSURL) {
+                filePreview = url
+            } else {
+                draft.errorMessage = L10n.lookup("暂不支持预览此文件。")
+            }
+        } else {
+            draft.errorMessage = L10n.format("无法读取文件“%@”", [attachment.fileName ?? L10n.lookup("文件")])
+        }
+    }
+
+    private func startImport(_ work: @escaping @MainActor () async -> Void) {
+        guard draft.importTask == nil else { return }
+        draft.importTask = Task { @MainActor in
+            defer { draft.importTask = nil }
+            if !Task.isCancelled { await work() }
+        }
+    }
+
+    private func finishImage(_ attachment: MessageAttachment?) {
+        if Task.isCancelled {
+            if let attachment { AttachmentStore.delete(attachment) }
+        } else if let attachment {
+            draft.attachments.append(attachment)
+        } else {
+            draft.errorMessage = L10n.lookup("无法添加这张图片，请重新选择。")
+        }
     }
 
     private var actions: some View {
-        HStack(spacing: 12) {
-            Button(L10n.lookup(allowsSaveAndSend ? "保存" : "取消")) {
-                if allowsSaveAndSend { onSave(false) }
-                dismiss()
+        HStack(spacing: 10) {
+            NativeSymbolMenuButton(symbol: "plus", pointSize: 21, tintColor: .label,
+                                   accessibilityLabel: L10n.lookup("添加附件")) {
+                UIMenu(children: [
+                    UIAction(title: L10n.lookup("文件"), image: UIImage(systemName: "folder")) { _ in showsFiles = true },
+                    UIAction(title: L10n.lookup("拍照"), image: UIImage(systemName: "camera"),
+                             attributes: UIImagePickerController.isSourceTypeAvailable(.camera) ? [] : .disabled) { _ in showsCamera = true },
+                    UIAction(title: L10n.lookup("照片"), image: UIImage(systemName: "photo.on.rectangle")) { _ in showsPhotos = true }
+                ])
+            }
+            .frame(width: 46, height: 46)
+            .disabled(draft.importTask != nil)
+            .accessibilityIdentifier("messageEditor.addAttachment")
+
+            Button(L10n.lookup("保存")) {
+                if onSave(false) { dismiss() }
+                else { draft.errorMessage = L10n.lookup("未能保存这次编辑，请重试。") }
             }
             .buttonStyle(MessageEditButtonStyle(isPrimary: false))
-            .disabled(allowsSaveAndSend && !canSave)
+            .disabled(!canSave)
 
-            Button(L10n.lookup(allowsSaveAndSend ? "发送" : "保存")) {
-                dismiss()
-                onSave(allowsSaveAndSend)
+            Button(L10n.lookup("发送")) {
+                if onSave(true) { dismiss() }
             }
             .buttonStyle(MessageEditButtonStyle(isPrimary: true))
             .disabled(!canSave)
         }
+    }
+}
+
+private struct MessageEditAttachmentStrip: View {
+    static let thumbnailSize: CGFloat = 80
+    static let cornerPadding: CGFloat = 12
+    static let height = thumbnailSize + cornerPadding + 8
+
+    let draft: MessageEditDraft
+    let onPreview: (MessageAttachment) -> Void
+    let onRemove: (MessageAttachment) -> Void
+
+    var body: some View {
+        ScrollView(.horizontal, showsIndicators: false) {
+            LazyHStack(spacing: 6) {
+                ForEach(draft.attachments) { attachment in
+                    Button { onPreview(attachment) } label: {
+                        AttachmentThumbnail(attachment: attachment, size: Self.thumbnailSize, fileWidth: 120)
+                            .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel(L10n.lookup(attachment.kind == .image ? "预览图片" : "预览文件"))
+                    .accessibilityValue(attachment.fileName ?? L10n.lookup("附件"))
+                    .padding([.top, .trailing], Self.cornerPadding)
+                    .overlay(alignment: .topTrailing) {
+                        Button { onRemove(attachment) } label: {
+                            Image(systemName: "xmark.circle.fill")
+                                .font(.system(size: 24, weight: .semibold))
+                                .foregroundStyle(.white, Color.black.opacity(0.65))
+                                .frame(width: 48, height: 48)
+                                .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityLabel(L10n.lookup("移除附件"))
+                        .accessibilityValue(attachment.fileName ?? L10n.lookup("附件"))
+                    }
+                }
+                if draft.importTask != nil {
+                    ProgressView().frame(width: Self.thumbnailSize, height: Self.thumbnailSize)
+                        .accessibilityLabel(L10n.lookup("正在添加附件"))
+                }
+            }
+            .padding(.horizontal, 12)
+        }
+        .accessibilityIdentifier("messageEditor.attachments")
     }
 }
 
@@ -19504,14 +19730,16 @@ private struct MessageEditKeyboardLayout<Actions: View>: UIViewControllerReprese
     @Binding var text: String
     let roleTitle: String
     let selectionTint: UIColor
+    let strip: MessageEditAttachmentStrip
+    let showsStrip: Bool
     let actions: Actions
 
     func makeUIViewController(context: Context) -> MessageEditKeyboardLayoutController<Actions> {
-        MessageEditKeyboardLayoutController(text: $text, roleTitle: roleTitle, selectionTint: selectionTint, actions: actions)
+        MessageEditKeyboardLayoutController(text: $text, roleTitle: roleTitle, selectionTint: selectionTint, strip: strip, showsStrip: showsStrip, actions: actions)
     }
 
     func updateUIViewController(_ controller: MessageEditKeyboardLayoutController<Actions>, context: Context) {
-        controller.update(text: $text, roleTitle: roleTitle, selectionTint: selectionTint, actions: actions)
+        controller.update(text: $text, roleTitle: roleTitle, selectionTint: selectionTint, showsStrip: showsStrip, actions: actions)
     }
 }
 
@@ -19519,9 +19747,17 @@ private final class MessageEditKeyboardLayoutController<Actions: View>: UIViewCo
     private let textBinding: MultilineTextViewBinding
     private let titleLabel = UILabel()
     private let textView = UITextView()
+    private let editorSurface = UIView()
+    private let stripHost: UIHostingController<MessageEditAttachmentStrip>
+    private var showsStrip: Bool
+    private var stripHeight: NSLayoutConstraint?
     private let actionsHost: UIHostingController<Actions>
 
-    init(text: Binding<String>, roleTitle: String, selectionTint: UIColor, actions: Actions) {
+    init(text: Binding<String>, roleTitle: String, selectionTint: UIColor,
+         strip: MessageEditAttachmentStrip, showsStrip: Bool, actions: Actions) {
+        self.showsStrip = showsStrip
+        stripHost = UIHostingController(rootView: strip)
+        stripHost.safeAreaRegions = []
         textBinding = MultilineTextViewBinding(text)
         actionsHost = UIHostingController(rootView: actions)
         super.init(nibName: nil, bundle: nil)
@@ -19562,24 +19798,36 @@ private final class MessageEditKeyboardLayoutController<Actions: View>: UIViewCo
 
         textView.font = .systemFont(ofSize: 17)
         textView.textColor = .label
-        textView.backgroundColor = UIColor { traits in
+        textView.backgroundColor = .clear
+        editorSurface.backgroundColor = UIColor { traits in
             // Keep the editor surface consistent in the floating and expanded sheet.
             UIColor.secondarySystemBackground.resolvedColor(
                 with: UITraitCollection(userInterfaceStyle: traits.userInterfaceStyle)
             )
         }
-        textView.layer.cornerRadius = 18
-        textView.layer.cornerCurve = .continuous
-        textView.clipsToBounds = true
+        editorSurface.layer.cornerRadius = 18
+        editorSurface.layer.cornerCurve = .continuous
+        editorSurface.clipsToBounds = true
         textView.textContainerInset = UIEdgeInsets(top: 22, left: 14, bottom: 22, right: 14)
         textView.contentInsetAdjustmentBehavior = .never
         textView.keyboardDismissMode = .interactive
         textView.setContentCompressionResistancePriority(.defaultLow, for: .vertical)
 
-        for child in [titleLabel, textView] {
+        for child in [titleLabel, editorSurface] {
             child.translatesAutoresizingMaskIntoConstraints = false
             view.addSubview(child)
         }
+        textView.translatesAutoresizingMaskIntoConstraints = false
+        editorSurface.addSubview(textView)
+        addChild(stripHost)
+        stripHost.view.translatesAutoresizingMaskIntoConstraints = false
+        stripHost.view.backgroundColor = .clear
+        editorSurface.addSubview(stripHost.view)
+        stripHost.didMove(toParent: self)
+        stripHost.view.isHidden = !showsStrip
+        stripHeight = stripHost.view.heightAnchor.constraint(equalToConstant: showsStrip ? MessageEditAttachmentStrip.height : 0)
+        stripHeight?.isActive = true
+
         addChild(actionsHost)
         actionsHost.view.backgroundColor = .clear
         actionsHost.view.translatesAutoresizingMaskIntoConstraints = false
@@ -19592,10 +19840,17 @@ private final class MessageEditKeyboardLayoutController<Actions: View>: UIViewCo
             // Match the text container's 14 pt inset plus 5 pt line padding.
             titleLabel.leadingAnchor.constraint(equalTo: view.leadingAnchor, constant: 39),
             titleLabel.trailingAnchor.constraint(equalTo: view.trailingAnchor, constant: -39),
-            textView.topAnchor.constraint(equalTo: titleLabel.bottomAnchor, constant: 12),
-            textView.leadingAnchor.constraint(equalTo: view.leadingAnchor, constant: 20),
-            textView.trailingAnchor.constraint(equalTo: view.trailingAnchor, constant: -20),
-            textView.bottomAnchor.constraint(equalTo: actionsHost.view.topAnchor, constant: -12),
+            editorSurface.topAnchor.constraint(equalTo: titleLabel.bottomAnchor, constant: 12),
+            editorSurface.leadingAnchor.constraint(equalTo: view.leadingAnchor, constant: 20),
+            editorSurface.trailingAnchor.constraint(equalTo: view.trailingAnchor, constant: -20),
+            editorSurface.bottomAnchor.constraint(equalTo: actionsHost.view.topAnchor, constant: -12),
+            textView.topAnchor.constraint(equalTo: editorSurface.topAnchor),
+            textView.leadingAnchor.constraint(equalTo: editorSurface.leadingAnchor),
+            textView.trailingAnchor.constraint(equalTo: editorSurface.trailingAnchor),
+            textView.bottomAnchor.constraint(equalTo: stripHost.view.topAnchor),
+            stripHost.view.leadingAnchor.constraint(equalTo: editorSurface.leadingAnchor),
+            stripHost.view.trailingAnchor.constraint(equalTo: editorSurface.trailingAnchor),
+            stripHost.view.bottomAnchor.constraint(equalTo: editorSurface.bottomAnchor),
             actionsHost.view.leadingAnchor.constraint(equalTo: view.leadingAnchor, constant: 20),
             actionsHost.view.trailingAnchor.constraint(equalTo: view.trailingAnchor, constant: -20),
             actionsHost.view.heightAnchor.constraint(greaterThanOrEqualToConstant: 46),
@@ -19603,7 +19858,12 @@ private final class MessageEditKeyboardLayoutController<Actions: View>: UIViewCo
         ])
     }
 
-    func update(text: Binding<String>, roleTitle: String, selectionTint: UIColor, actions: Actions) {
+    func update(text: Binding<String>, roleTitle: String, selectionTint: UIColor, showsStrip: Bool, actions: Actions) {
+        if self.showsStrip != showsStrip {
+            self.showsStrip = showsStrip
+            stripHost.view.isHidden = !showsStrip
+            stripHeight?.constant = showsStrip ? MessageEditAttachmentStrip.height : 0
+        }
         titleLabel.text = roleTitle
         textView.tintColor = selectionTint
         textBinding.update(text, in: textView)
@@ -20742,7 +21002,7 @@ private struct ConversationDrawerContent: View, @preconcurrency Equatable {
                     }
                 }
             }
-            .scrollBounceBehavior(.basedOnSize)
+            .scrollBounceBehavior(.always, axes: .vertical)
             .scrollDismissesKeyboard(.interactively)
             .accessibilityIdentifier("drawer.assistants.list")
             .onAppear {
@@ -20940,7 +21200,7 @@ private struct ConversationDrawerContent: View, @preconcurrency Equatable {
         .accessibilityIdentifier("drawer.assistant.\(assistant.id.uuidString)")
         .contextMenu {
             Button {
-                model.isSettingsPresented = true
+                model.settingsEntryPoint = .assistantManagement
             } label: {
                 Label(L10n.lookup("管理助手"), systemImage: "slider.horizontal.3")
             }

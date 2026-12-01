@@ -9,7 +9,6 @@ import EventKit
 import UserNotifications
 
 private enum PreferencesSheetRoute: String, Identifiable, Hashable {
-    case chatFont
     case assistantLineSpacing
     case assistantMarkdownListItemSpacing
     case assistantMarkdownBlockSpacing
@@ -44,6 +43,7 @@ private enum SettingsSearchDestination: Hashable {
     case chatSegmentation
     case chatItemDisplay
     case rendering
+    case chatText
     case chatBubbles
     case behavior
     case haptics
@@ -93,7 +93,7 @@ private struct SettingsSearchItem: Identifiable {
         .init(title: "偏好设置", context: "外观与应用", keywords: "外观 字体 渲染 交互", systemImage: "display", destination: .preferences),
         .init(title: "主题设置", context: "偏好设置", keywords: "主题 颜色 原生绿色", systemImage: "paintpalette", destination: .theme),
         .init(title: "应用字体", context: "偏好设置", keywords: "字体 font", systemImage: "textformat", destination: .appFont),
-        .init(title: "聊天字体大小", context: "偏好设置", keywords: "字号", systemImage: "textformat.size", destination: .preferenceSheet(.chatFont)),
+        .init(title: "聊天文字", context: "偏好设置", keywords: "聊天字体大小 聊天字号 字体颜色 文字颜色 字色 大标题颜色 小标题颜色 chat font size chat text size text color font color heading color", systemImage: "textformat.size", destination: .chatText),
         .init(title: "聊天分段", context: "偏好设置 · 聊天内容", keywords: "回复 分段 流式 段数 上限 气泡 间距 连续 发送 等待", systemImage: "text.bubble", destination: .chatSegmentation),
         .init(title: "消息操作大小", context: "偏好设置 · 消息显示", keywords: "版本 数字 箭头 操作 图标 大小", systemImage: "textformat.size", destination: .chatItemDisplay),
         .init(title: "消息显示", context: "偏好设置", keywords: "聊天项目 显示 头像 名称 时间 操作", systemImage: "message", destination: .chatItemDisplay),
@@ -105,7 +105,7 @@ private struct SettingsSearchItem: Identifiable {
         .init(title: "模型入口样式", context: "偏好设置 · 输入框", keywords: "模型 名称 气泡 图标 选择", systemImage: "sparkles", destination: .preferenceSheet(.modelEntryStyle)),
         .init(title: "输入框背景透明度", context: "偏好设置", keywords: "输入 透明度 亮 暗", systemImage: "circle.lefthalf.filled", destination: .preferenceSheet(.inputOpacity)),
         .init(title: "图片压缩质量", context: "偏好设置", keywords: "JPEG 图片 质量", systemImage: "photo.on.rectangle", destination: .preferenceSheet(.imageQuality)),
-        .init(title: "聊天气泡", context: "偏好设置", keywords: "气泡 样式 颜色 透明度 发送动画 上浮", systemImage: "message.fill", destination: .chatBubbles),
+        .init(title: "聊天气泡", context: "偏好设置", keywords: "气泡样式 气泡颜色 背景色 背景颜色 气泡透明度 发送动画 上浮 bubble style bubble color background color opacity glass send animation", systemImage: "message.fill", destination: .chatBubbles),
         .init(title: "行为与启动", context: "偏好设置", keywords: "导航 侧栏 回车发送 自动标题", systemImage: "sparkles", destination: .behavior),
         .init(title: "震动反馈", context: "偏好设置", keywords: "触觉 haptic", systemImage: "iphone.radiowaves.left.and.right", destination: .haptics),
         .init(title: "iOS 后台生成", context: "外观与应用", keywords: "后台 生成 通知 实时活动", systemImage: "waveform.path.ecg", destination: .backgroundGeneration),
@@ -124,11 +124,20 @@ private struct SettingsSearchItem: Identifiable {
 struct SettingsView: View {
     @Environment(AppModel.self) private var model
     @Environment(\.dismiss) private var dismiss
+    @State private var path: NavigationPath
     @State private var searchText = ""
     @FocusState private var isSearchFocused: Bool
 
+    init(entryPoint: SettingsEntryPoint = .overview) {
+        var path = NavigationPath()
+        if entryPoint == .assistantManagement {
+            path.append(SettingsSearchDestination.assistantManagement)
+        }
+        _path = State(initialValue: path)
+    }
+
     var body: some View {
-        NavigationStack {
+        NavigationStack(path: $path) {
             List {
                 if normalizedSearchText.isEmpty {
                     Section {
@@ -603,6 +612,8 @@ struct SettingsView: View {
             ChatItemDisplayPreferencesPage()
         case .rendering:
             RenderingPreferencesPage()
+        case .chatText:
+            ChatTextPreferencesPage()
         case .chatBubbles:
             ChatBubblePreferencesPage()
         case .behavior:
@@ -2631,30 +2642,108 @@ private struct StorageSpacePage: View {
     private func refresh() { refreshID = UUID() }
 }
 
+private enum StoredChatOwner: Hashable {
+    case assistant(String)
+    case group
+    case unassigned
+
+    init(_ conversation: Conversation, knownAssistants: Set<String>) {
+        if conversation.groupAssistantIDs.count >= 2 {
+            self = .group
+        } else if let id = conversation.assistantID, knownAssistants.contains(id) {
+            self = .assistant(id)
+        } else {
+            self = .unassigned
+        }
+    }
+}
+
 private struct StoredConversationsPage: View {
     @Environment(AppModel.self) private var model
     let onChanged: () -> Void
-    @State private var selection = Set<UUID>()
-    @State private var confirmsDeleteSelection = false
-    @State private var confirmsDeleteAll = false
 
     var body: some View {
+        let knownAssistants = Set(model.assistants.map { $0.id.uuidString })
+        let counts = model.conversations.reduce(into: [StoredChatOwner: Int]()) { result, chat in
+            result[StoredChatOwner(chat, knownAssistants: knownAssistants), default: 0] += 1
+        }
         List {
-            if model.conversations.isEmpty {
+            ForEach(model.assistants) { assistant in
+                let id = assistant.id.uuidString
+                ownerLink(.assistant(id), title: assistant.name, count: counts[.assistant(id), default: 0]) {
+                    AssistantAvatarView(profile: assistant, size: 32)
+                }
+                .accessibilityIdentifier("storage.chat.owner." + id)
+            }
+            if let count = counts[.group] {
+                ownerLink(.group, title: L10n.lookup("群聊"), count: count) {
+                    Image(systemName: "person.2.fill").foregroundStyle(.secondary)
+                }
+                .accessibilityIdentifier("storage.chat.owner.groups")
+            }
+            if let count = counts[.unassigned] {
+                ownerLink(.unassigned, title: L10n.lookup("无归属的聊天"), count: count) {
+                    Image(systemName: "tray").foregroundStyle(.secondary)
+                }
+                .accessibilityIdentifier("storage.chat.owner.unassigned")
+            }
+        }
+        .settingsGroupedPageStyle()
+        .navigationTitle(L10n.lookup("聊天记录"))
+        .navigationBarTitleDisplayMode(.inline)
+    }
+
+    private func ownerLink<Icon: View>(
+        _ owner: StoredChatOwner, title: String, count: Int, @ViewBuilder icon: () -> Icon
+    ) -> some View {
+        NavigationLink {
+            StoredChatSelectionPage(owner: owner, title: title, onChanged: onChanged)
+        } label: {
+            HStack(spacing: 12) {
+                icon().frame(width: 32, height: 32)
+                Text(verbatim: title).foregroundStyle(.primary).lineLimit(1)
+                Spacer()
+                Text(count == 1 ? L10n.lookup("1 个聊天") : L10n.format("%@ 个聊天", [String(count)]))
+                    .font(.subheadline).foregroundStyle(.secondary).monospacedDigit()
+            }
+        }
+    }
+}
+
+private struct StoredChatSelectionPage: View {
+    @Environment(AppModel.self) private var model
+    let owner: StoredChatOwner
+    let title: String
+    let onChanged: () -> Void
+    @State private var selection = Set<UUID>()
+    @State private var pendingDeletion: Set<UUID>?
+
+    private var conversations: [Conversation] {
+        let knownAssistants = Set(model.assistants.map { $0.id.uuidString })
+        return model.conversations.filter { StoredChatOwner($0, knownAssistants: knownAssistants) == owner }
+    }
+
+    var body: some View {
+        let chats = conversations
+        let ids = Set(chats.map(\.id))
+        let selectedIDs = selection.intersection(ids)
+        let allSelected = !ids.isEmpty && selectedIDs == ids
+        List {
+            if chats.isEmpty {
                 ContentUnavailableView(L10n.lookup("暂无聊天记录"), systemImage: "bubble.left.and.bubble.right")
                     .listRowBackground(Color.clear)
             } else {
-                ForEach(model.conversations) { conversation in
+                ForEach(chats) { conversation in
                     Button {
-                        if selection.contains(conversation.id) {
+                        if selectedIDs.contains(conversation.id) {
                             selection.remove(conversation.id)
                         } else {
                             selection.insert(conversation.id)
                         }
                     } label: {
                         HStack(spacing: 12) {
-                            Image(systemName: selection.contains(conversation.id) ? "checkmark.circle.fill" : "circle")
-                                .foregroundStyle(selection.contains(conversation.id) ? Color.accentColor : Color.secondary)
+                            Image(systemName: selectedIDs.contains(conversation.id) ? "checkmark.circle.fill" : "circle")
+                                .foregroundStyle(selectedIDs.contains(conversation.id) ? Color.accentColor : Color.secondary)
                             VStack(alignment: .leading, spacing: 3) {
                                 Text(conversation.title.isEmpty ? L10n.lookup(Conversation.defaultTitle) : conversation.localizedDisplayTitle)
                                     .foregroundStyle(.primary)
@@ -2671,52 +2760,50 @@ private struct StoredConversationsPage: View {
                         .contentShape(Rectangle())
                     }
                     .buttonStyle(.plain)
+                    .accessibilityAddTraits(selectedIDs.contains(conversation.id) ? .isSelected : [])
+                    .accessibilityIdentifier("storage.chat.item." + conversation.id.uuidString)
                 }
             }
         }
         .settingsGroupedPageStyle()
-        .navigationTitle(L10n.lookup("聊天记录"))
+        .navigationTitle(Text(verbatim: title))
         .navigationBarTitleDisplayMode(.inline)
         .toolbar {
             ToolbarItem(placement: .primaryAction) {
-                Button(selection.count == model.conversations.count && !model.conversations.isEmpty ? L10n.lookup("取消全选") : L10n.lookup("全选")) {
-                    selection = selection.count == model.conversations.count
-                        ? []
-                        : Set(model.conversations.map(\.id))
+                Button(allSelected ? L10n.lookup("取消全选") : L10n.lookup("全选")) {
+                    selection = allSelected ? [] : ids
                 }
-                .disabled(model.conversations.isEmpty)
+                .disabled(chats.isEmpty)
+                .accessibilityIdentifier("storage.chat.selectAll")
             }
             ToolbarItemGroup(placement: .bottomBar) {
-                Button(L10n.lookup("删除全部"), role: .destructive) {
-                    confirmsDeleteAll = true
-                }
-                .disabled(model.conversations.isEmpty)
+                Button(L10n.lookup("删除本组全部"), role: .destructive) { pendingDeletion = ids }
+                    .disabled(chats.isEmpty)
+                    .accessibilityIdentifier("storage.chat.deleteGroup")
                 Spacer()
-                Button(L10n.format("删除 %@ 项", [String(describing: selection.count)]), role: .destructive) {
-                    confirmsDeleteSelection = true
+                Button(L10n.format("删除 %@ 项", [String(selectedIDs.count)]), role: .destructive) {
+                    pendingDeletion = selectedIDs
                 }
-                .disabled(selection.isEmpty)
+                .disabled(selectedIDs.isEmpty)
+                .accessibilityIdentifier("storage.chat.deleteSelection")
             }
         }
-        .alert(L10n.lookup("删除所选聊天？"), isPresented: $confirmsDeleteSelection) {
+        .alert(
+            L10n.lookup("删除所选聊天？"),
+            isPresented: Binding(get: { pendingDeletion != nil }, set: { if !$0 { pendingDeletion = nil } }),
+            presenting: pendingDeletion
+        ) { requestedIDs in
             Button(L10n.lookup("取消"), role: .cancel) {}
             Button(L10n.lookup("删除"), role: .destructive) {
-                model.deleteConversations(selection)
-                selection.removeAll()
+                // A chat may have moved or arrived since the confirmation opened.
+                let confirmed = requestedIDs.intersection(conversations.map(\.id))
+                guard !confirmed.isEmpty else { return }
+                model.deleteConversations(confirmed)
+                selection.subtract(confirmed)
                 onChanged()
             }
-        } message: {
-            Text(L10n.format("将删除所选 %@ 个聊天窗口及其中的全部消息。", [String(describing: selection.count)]))
-        }
-        .alert(L10n.lookup("删除全部聊天？"), isPresented: $confirmsDeleteAll) {
-            Button(L10n.lookup("取消"), role: .cancel) {}
-            Button(L10n.lookup("全部删除"), role: .destructive) {
-                model.deleteAllConversations()
-                selection.removeAll()
-                onChanged()
-            }
-        } message: {
-            Text(L10n.format("将删除全部 %@ 个聊天窗口及其中的全部消息。", [String(describing: model.conversations.count)]))
+        } message: { requestedIDs in
+            Text(L10n.format("将删除「%@」中的 %@ 个聊天及其中的全部消息。", [title, String(requestedIDs.count)]))
         }
     }
 }
@@ -3605,18 +3692,24 @@ struct PreferencesPage: View {
                     }
                 }
 
-                PreferenceDetailButton(
-                    title: L10n.lookup("聊天字体大小"),
-                    systemImage: "textformat.size",
-                    detail: "\(Int((model.preferences.chatFontScale * 100).rounded()))%"
-                ) {
-                    activeSheet = .chatFont
+                NavigationLink {
+                    ChatTextPreferencesPage()
+                } label: {
+                    PreferenceNavigationRowLabel(
+                        title: L10n.lookup("聊天文字"),
+                        subtitle: L10n.lookup("字号、文字颜色"),
+                        systemImage: "textformat.size"
+                    )
                 }
 
                 NavigationLink {
                     ChatBubblePreferencesPage()
                 } label: {
-                    SettingsRowLabel(title: L10n.lookup("聊天气泡"), systemImage: "message.fill")
+                    PreferenceNavigationRowLabel(
+                        title: L10n.lookup("聊天气泡"),
+                        subtitle: L10n.lookup("样式、背景色与动画"),
+                        systemImage: "message.fill"
+                    )
                 }
             }
 
@@ -3810,20 +3903,6 @@ struct PreferencesPage: View {
         .navigationBarTitleDisplayMode(.inline)
         .sheet(item: $activeSheet) { sheet in
             switch sheet {
-            case .chatFont:
-                PreferenceSliderSheet(
-                    title: L10n.lookup("聊天字体大小"),
-                    subtitle: L10n.lookup("调整消息正文和代码块字号。"),
-                    range: 0.5...1.5,
-                    step: 0.05,
-                    value: Binding(
-                        get: { model.preferences.chatFontScale },
-                        set: { value in model.updatePreferences { $0.chatFontScale = UserPreferences.clamp(value, min: 0.5, max: 1.5) } }
-                    ),
-                    valueText: { "\(Int(($0 * 100).rounded()))%" },
-                    leadingText: "50%",
-                    trailingText: "150%"
-                )
             case .assistantLineSpacing:
                 PreferenceSliderSheet(
                     title: L10n.lookup("助手消息行间距"),
@@ -4698,7 +4777,7 @@ private struct AssistantMessageActionsPreferencesPage: View {
             } header: {
                 Text(L10n.lookup("回答下方按钮"))
             } footer: {
-                Text(L10n.lookup("保持 4479 的默认排列；关闭的动作不会显示在助手回答下方。“更多”按钮也可以像其他按钮一样移动或隐藏。"))
+                Text(L10n.lookup("关闭的动作不会显示在助手回答下方。“更多”按钮也可以像其他按钮一样移动或隐藏。"))
             }
 
             Section {
@@ -5113,7 +5192,7 @@ private struct HapticsPreferencesPage: View {
     }
 }
 
-private enum ChatBubbleTarget: String, CaseIterable, Identifiable {
+private enum ChatAppearanceTarget: String, CaseIterable, Identifiable {
     case user
     case assistant
     case thinking
@@ -5128,6 +5207,14 @@ private enum ChatBubbleTarget: String, CaseIterable, Identifiable {
         }
     }
 
+    @MainActor var textSectionTitle: String {
+        switch self {
+        case .user: L10n.lookup("我的消息")
+        case .assistant: L10n.lookup("助手回复")
+        case .thinking: L10n.lookup("思考内容")
+        }
+    }
+
     var icon: String {
         switch self {
         case .user: "person"
@@ -5137,13 +5224,11 @@ private enum ChatBubbleTarget: String, CaseIterable, Identifiable {
     }
 }
 
-private enum ChatBubbleColorKind: String, Identifiable {
+private enum ChatColorKind {
     case bubble
     case text
     case largeHeading
     case smallHeading
-
-    var id: String { rawValue }
 
     @MainActor var title: String {
         switch self {
@@ -5163,11 +5248,43 @@ private enum ChatBubbleColorKind: String, Identifiable {
     }
 }
 
-private struct ChatBubbleColorSelection: Identifiable {
-    let target: ChatBubbleTarget
-    let kind: ChatBubbleColorKind
+private struct ChatColorSelection {
+    let target: ChatAppearanceTarget
+    let kind: ChatColorKind
 
-    var id: String { "\(target.rawValue)-\(kind.rawValue)" }
+    var keyPath: WritableKeyPath<UserPreferences, Int?> {
+        switch kind {
+        case .bubble:
+            switch target {
+            case .user: \.userChatBubbleColorARGB
+            case .assistant: \.assistantChatBubbleColorARGB
+            case .thinking: \.thinkingChatBubbleColorARGB
+            }
+        case .text:
+            switch target {
+            case .user: \.userChatTextColorARGB
+            case .assistant: \.assistantChatTextColorARGB
+            case .thinking: \.thinkingChatTextColorARGB
+            }
+        case .largeHeading: \.assistantLargeHeadingColorARGB
+        case .smallHeading: \.assistantSmallHeadingColorARGB
+        }
+    }
+
+    @MainActor func fallback(in model: AppModel) -> Color {
+        switch kind {
+        case .bubble:
+            switch target {
+            case .user: Color(uiColor: model.themeUserBubbleUIColor)
+            case .assistant, .thinking: Color(uiColor: .tertiarySystemBackground)
+            }
+        case .text:
+            Color(uiColor: .label)
+        case .largeHeading, .smallHeading:
+            Color(argb: model.preferences.assistantChatTextColorARGB)
+                ?? Color(uiColor: .label)
+        }
+    }
 }
 
 private struct ThemePaletteSwatch: View {
@@ -5391,9 +5508,60 @@ private struct ChatSegmentationPreferencesPage: View {
 
 }
 
+private struct ChatTextPreferencesPage: View {
+    @Environment(AppModel.self) private var model
+
+    var body: some View {
+        Form {
+            Section {
+                VStack(alignment: .leading, spacing: 8) {
+                    HStack {
+                        SettingsRowLabel(title: L10n.lookup("聊天字体大小"), systemImage: "textformat.size")
+                        Spacer()
+                        Text("\(Int((model.preferences.chatFontScale * 100).rounded()))%")
+                            .monospacedDigit()
+                            .foregroundStyle(.secondary)
+                    }
+                    Slider(
+                        value: Binding(
+                            get: { model.preferences.chatFontScale },
+                            set: { value in model.updatePreferences { $0.chatFontScale = UserPreferences.clamp(value, min: 0.5, max: 1.5) } }
+                        ),
+                        in: 0.5...1.5,
+                        step: 0.05
+                    )
+                    .tint(Color(uiColor: model.themeSliderUIColor))
+                    .accessibilityLabel(L10n.lookup("聊天字体大小"))
+                    .accessibilityValue("\(Int((model.preferences.chatFontScale * 100).rounded()))%")
+                }
+            } footer: {
+                Text(L10n.lookup("调整消息正文和代码块字号。"))
+            }
+
+            ForEach(ChatAppearanceTarget.allCases) { target in
+                Section {
+                    ChatColorPreferenceRow(target: target, kind: .text)
+                    if target == .assistant {
+                        ChatColorPreferenceRow(target: target, kind: .largeHeading)
+                        ChatColorPreferenceRow(target: target, kind: .smallHeading)
+                    }
+                } header: {
+                    Text(target.textSectionTitle)
+                } footer: {
+                    if target == .assistant {
+                        Text(L10n.lookup("大标题对应 H1–H2，小标题对应 H3–H6；默认均跟随助手文字颜色。"))
+                    }
+                }
+            }
+        }
+        .settingsGroupedPageStyle()
+        .navigationTitle(L10n.lookup("聊天文字"))
+        .navigationBarTitleDisplayMode(.inline)
+    }
+}
+
 private struct ChatBubblePreferencesPage: View {
     @Environment(AppModel.self) private var model
-    @State private var activeColorEditor: ChatBubbleColorSelection?
 
     private var usesCrystalGlass: Bool {
         model.preferences.userChatBubbleStyle == .liquidGlass
@@ -5409,13 +5577,8 @@ private struct ChatBubblePreferencesPage: View {
 
     var body: some View {
         Form {
-            ForEach(ChatBubbleTarget.allCases) { target in
-                ChatBubbleRoleSection(target: target) { target, kind in
-                    activeColorEditor = ChatBubbleColorSelection(
-                        target: target,
-                        kind: kind
-                    )
-                }
+            ForEach(ChatAppearanceTarget.allCases) { target in
+                ChatBubbleRoleSection(target: target)
             }
 
             if usesCrystalGlass || usesSystemLiquidGlass {
@@ -5448,9 +5611,6 @@ private struct ChatBubblePreferencesPage: View {
         .settingsGroupedPageStyle()
         .navigationTitle(L10n.lookup("聊天气泡"))
         .navigationBarTitleDisplayMode(.inline)
-        .sheet(item: $activeColorEditor) { selection in
-            OptionalColorEditorSheet(selection: selection)
-        }
     }
 
     private var glassEffectDescription: String {
@@ -5482,8 +5642,7 @@ private struct ChatBubblePreferencesPage: View {
 
 private struct ChatBubbleRoleSection: View {
     @Environment(AppModel.self) private var model
-    let target: ChatBubbleTarget
-    let onEditColor: (ChatBubbleTarget, ChatBubbleColorKind) -> Void
+    let target: ChatAppearanceTarget
 
     var body: some View {
         Section(target.title) {
@@ -5548,35 +5707,7 @@ private struct ChatBubbleRoleSection: View {
                 }
             }
 
-            colorEditorRow(
-                kind: .bubble,
-                value: bubbleColorBinding,
-                fallback: fallbackBubbleColor
-            )
-
-            colorEditorRow(
-                kind: .text,
-                value: textColorBinding,
-                fallback: Color(uiColor: .label)
-            )
-
-            if target == .assistant {
-                colorEditorRow(
-                    kind: .largeHeading,
-                    value: assistantLargeHeadingColorBinding,
-                    fallback: assistantHeadingFallbackColor
-                )
-
-                colorEditorRow(
-                    kind: .smallHeading,
-                    value: assistantSmallHeadingColorBinding,
-                    fallback: assistantHeadingFallbackColor
-                )
-
-                Text(L10n.lookup("大标题对应 H1–H2，小标题对应 H3–H6；默认均跟随助手文字颜色。"))
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-            }
+            ChatColorPreferenceRow(target: target, kind: .bubble)
 
             VStack(alignment: .leading, spacing: 8) {
                 HStack {
@@ -5643,66 +5774,6 @@ private struct ChatBubbleRoleSection: View {
         )
     }
 
-    private var bubbleColorBinding: Binding<Int?> {
-        Binding(
-            get: {
-                switch target {
-                case .user: model.preferences.userChatBubbleColorARGB
-                case .assistant: model.preferences.assistantChatBubbleColorARGB
-                case .thinking: model.preferences.thinkingChatBubbleColorARGB
-                }
-            },
-            set: { value in
-                model.updatePreferences {
-                    switch target {
-                    case .user: $0.userChatBubbleColorARGB = value
-                    case .assistant: $0.assistantChatBubbleColorARGB = value
-                    case .thinking: $0.thinkingChatBubbleColorARGB = value
-                    }
-                }
-            }
-        )
-    }
-
-    private var textColorBinding: Binding<Int?> {
-        Binding(
-            get: {
-                switch target {
-                case .user: model.preferences.userChatTextColorARGB
-                case .assistant: model.preferences.assistantChatTextColorARGB
-                case .thinking: model.preferences.thinkingChatTextColorARGB
-                }
-            },
-            set: { value in
-                model.updatePreferences {
-                    switch target {
-                    case .user: $0.userChatTextColorARGB = value
-                    case .assistant: $0.assistantChatTextColorARGB = value
-                    case .thinking: $0.thinkingChatTextColorARGB = value
-                    }
-                }
-            }
-        )
-    }
-
-    private var assistantLargeHeadingColorBinding: Binding<Int?> {
-        Binding(
-            get: { model.preferences.assistantLargeHeadingColorARGB },
-            set: { value in
-                model.updatePreferences { $0.assistantLargeHeadingColorARGB = value }
-            }
-        )
-    }
-
-    private var assistantSmallHeadingColorBinding: Binding<Int?> {
-        Binding(
-            get: { model.preferences.assistantSmallHeadingColorARGB },
-            set: { value in
-                model.updatePreferences { $0.assistantSmallHeadingColorARGB = value }
-            }
-        )
-    }
-
     private var opacityBinding: Binding<Double> {
         Binding(
             get: {
@@ -5724,37 +5795,30 @@ private struct ChatBubbleRoleSection: View {
             }
         )
     }
+}
 
-    private var fallbackBubbleColor: Color {
-        switch target {
-        case .user: Color(uiColor: model.themeUserBubbleUIColor)
-        case .assistant, .thinking: Color(uiColor: .tertiarySystemBackground)
-        }
-    }
+private struct ChatColorPreferenceRow: View {
+    @Environment(AppModel.self) private var model
+    @State private var isEditing = false
+    let target: ChatAppearanceTarget
+    let kind: ChatColorKind
 
-    private var assistantHeadingFallbackColor: Color {
-        Color(argb: model.preferences.assistantChatTextColorARGB)
-            ?? Color(uiColor: .label)
-    }
-
-    private func colorEditorRow(
-        kind: ChatBubbleColorKind,
-        value: Binding<Int?>,
-        fallback: Color
-    ) -> some View {
+    var body: some View {
+        let selection = ChatColorSelection(target: target, kind: kind)
+        let value = model.preferences[keyPath: selection.keyPath]
         Button {
             model.performListItemHaptic()
-            onEditColor(target, kind)
+            isEditing = true
         } label: {
             HStack(spacing: 12) {
-                SettingsRowLabel(title: L10n.lookup(kind.title), systemImage: kind.systemImage)
+                SettingsRowLabel(title: kind.title, systemImage: kind.systemImage)
                 Spacer(minLength: 12)
-                if value.wrappedValue == nil {
+                if value == nil {
                     Text(L10n.lookup("默认"))
                         .foregroundStyle(.secondary)
                 }
                 Circle()
-                    .fill(Color(argb: value.wrappedValue) ?? fallback)
+                    .fill(Color(argb: value) ?? selection.fallback(in: model))
                     .frame(width: 26, height: 26)
                     .overlay {
                         Circle()
@@ -5764,76 +5828,25 @@ private struct ChatBubbleRoleSection: View {
                     .font(.caption.weight(.semibold))
                     .foregroundStyle(.tertiary)
             }
+            .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
+        .sheet(isPresented: $isEditing) {
+            OptionalColorEditorSheet(selection: selection)
+        }
     }
 }
 
 private struct OptionalColorEditorSheet: View {
     @Environment(AppModel.self) private var model
     @Environment(\.dismiss) private var dismiss
-    let selection: ChatBubbleColorSelection
+    let selection: ChatColorSelection
 
     private var value: Binding<Int?> {
         Binding(
-            get: {
-                switch selection.kind {
-                case .bubble:
-                    switch selection.target {
-                    case .user: model.preferences.userChatBubbleColorARGB
-                    case .assistant: model.preferences.assistantChatBubbleColorARGB
-                    case .thinking: model.preferences.thinkingChatBubbleColorARGB
-                    }
-                case .text:
-                    switch selection.target {
-                    case .user: model.preferences.userChatTextColorARGB
-                    case .assistant: model.preferences.assistantChatTextColorARGB
-                    case .thinking: model.preferences.thinkingChatTextColorARGB
-                    }
-                case .largeHeading:
-                    model.preferences.assistantLargeHeadingColorARGB
-                case .smallHeading:
-                    model.preferences.assistantSmallHeadingColorARGB
-                }
-            },
-            set: { newValue in
-                model.updatePreferences { preferences in
-                    switch selection.kind {
-                    case .bubble:
-                        switch selection.target {
-                        case .user: preferences.userChatBubbleColorARGB = newValue
-                        case .assistant: preferences.assistantChatBubbleColorARGB = newValue
-                        case .thinking: preferences.thinkingChatBubbleColorARGB = newValue
-                        }
-                    case .text:
-                        switch selection.target {
-                        case .user: preferences.userChatTextColorARGB = newValue
-                        case .assistant: preferences.assistantChatTextColorARGB = newValue
-                        case .thinking: preferences.thinkingChatTextColorARGB = newValue
-                        }
-                    case .largeHeading:
-                        preferences.assistantLargeHeadingColorARGB = newValue
-                    case .smallHeading:
-                        preferences.assistantSmallHeadingColorARGB = newValue
-                    }
-                }
-            }
+            get: { model.preferences[keyPath: selection.keyPath] },
+            set: { newValue in model.updatePreferences { $0[keyPath: selection.keyPath] = newValue } }
         )
-    }
-
-    private var fallback: Color {
-        switch selection.kind {
-        case .bubble:
-            switch selection.target {
-            case .user: Color(uiColor: model.themeUserBubbleUIColor)
-            case .assistant, .thinking: Color(uiColor: .tertiarySystemBackground)
-            }
-        case .text:
-            Color(uiColor: .label)
-        case .largeHeading, .smallHeading:
-            Color(argb: model.preferences.assistantChatTextColorARGB)
-                ?? Color(uiColor: .label)
-        }
     }
 
     var body: some View {
@@ -5842,7 +5855,7 @@ private struct OptionalColorEditorSheet: View {
                 Section {
                     ColorPicker(
                         selection: Binding(
-                            get: { Color(argb: value.wrappedValue) ?? fallback },
+                            get: { Color(argb: value.wrappedValue) ?? selection.fallback(in: model) },
                             set: { color in value.wrappedValue = color.argbValue }
                         ),
                         supportsOpacity: true
@@ -6118,6 +6131,77 @@ private enum BackupImportActivity {
     }
 }
 
+/// Inspection and mode selection share one navigation destination. Advancing
+/// the review never presents a second modal while the first is dismissing.
+private struct BackupRestoreReviewPage: View {
+    let inspection: BackupInspection
+    let summary: String
+    let activity: BackupImportActivity?
+    let errorMessage: String?
+    let onCancel: () -> Void
+    let onRestore: (BackupRestoreMode) -> Void
+    @State private var choosesMode = false
+
+    var body: some View {
+        List {
+            Section {
+                Text(summary)
+                    .textSelection(.enabled)
+                    .accessibilityIdentifier("backup.review.summary")
+            }
+            if let activity {
+                Section {
+                    HStack(spacing: 12) {
+                        ProgressView()
+                        Text(activity.title)
+                    }
+                    Text(activity.detail)
+                } footer: {
+                    Text(L10n.lookup("大备份可能需要较长时间，请保持 App 打开并耐心等待。"))
+                }
+            } else {
+                if let errorMessage {
+                    Section {
+                        Label(errorMessage, systemImage: "exclamationmark.triangle")
+                            .foregroundStyle(.red)
+                            .accessibilityIdentifier("backup-error")
+                    }
+                }
+                if !inspection.blocksRestore {
+                    Section {
+                        if choosesMode {
+                            ForEach(BackupRestoreMode.allCases) { mode in
+                                Button(L10n.lookup(mode.title), role: mode == .overwrite ? .destructive : nil) {
+                                    onRestore(mode)
+                                }
+                                .accessibilityIdentifier("backup.restore." + mode.rawValue)
+                            }
+                        } else {
+                            Button(
+                                inspection.requiresMissingImageAcknowledgement
+                                    ? L10n.lookup("我知道，仍然继续") : L10n.lookup("继续"),
+                                role: inspection.requiresMissingImageAcknowledgement ? .destructive : nil
+                            ) { choosesMode = true }
+                        }
+                    } footer: {
+                        if choosesMode {
+                            Text(L10n.lookup("完全覆盖会先保留当前数据的安全备份，再用所选备份替换。智能合并会保留当前数据并补入未重复的内容。"))
+                        }
+                    }
+                }
+                Section {
+                    Button(L10n.lookup("取消"), role: .cancel, action: onCancel)
+                }
+            }
+        }
+        .settingsGroupedPageStyle()
+        .navigationTitle(L10n.lookup(choosesMode ? "选择导入模式" : "备份体检"))
+        .navigationBarTitleDisplayMode(.inline)
+        .navigationBarBackButtonHidden(activity != nil)
+        .interactiveDismissDisabled(activity != nil)
+    }
+}
+
 private struct BackupPage: View {
     @Environment(AppModel.self) private var model
     var showsStoredBackups = false
@@ -6137,8 +6221,7 @@ private struct BackupPage: View {
     @State private var importActivity: BackupImportActivity?
     @State private var pendingImportURL: URL?
     @State private var backupInspection: BackupInspection?
-    @State private var isInspectionAlertPresented = false
-    @State private var isImportModeDialogPresented = false
+    @State private var isRestoreReviewPresented = false
     @State private var isFileImporterPresented = false
 
     private var isImportBusy: Bool { importActivity != nil }
@@ -6300,40 +6383,25 @@ private struct BackupPage: View {
         .sheet(item: $shareItem) { item in
             ActivityShareSheet(items: [item.url])
         }
-        .alert(
-            L10n.lookup("备份体检"),
-            isPresented: $isInspectionAlertPresented
-        ) {
-            if let inspection = backupInspection, !inspection.blocksRestore {
-                Button(
-                    inspection.requiresMissingImageAcknowledgement
-                        ? L10n.lookup("我知道，仍然继续")
-                        : L10n.lookup("继续"),
-                    role: inspection.requiresMissingImageAcknowledgement ? .destructive : nil
-                ) {
-                    DispatchQueue.main.async {
-                        isImportModeDialogPresented = true
+        .navigationDestination(isPresented: $isRestoreReviewPresented) {
+            if let inspection = backupInspection {
+                BackupRestoreReviewPage(
+                    inspection: inspection,
+                    summary: inspectionAlertMessage,
+                    activity: importActivity,
+                    errorMessage: errorMessage,
+                    onCancel: { isRestoreReviewPresented = false },
+                    onRestore: { mode in
+                        guard !isImportBusy, let url = pendingImportURL else { return }
+                        importBackup(from: url, mode: mode)
                     }
-                }
+                )
             }
-            Button(L10n.lookup("取消"), role: .cancel) {}
-        } message: {
-            Text(inspectionAlertMessage)
         }
-        .confirmationDialog(
-            L10n.lookup("选择导入模式"),
-            isPresented: $isImportModeDialogPresented,
-            titleVisibility: .visible
-        ) {
-            ForEach(BackupRestoreMode.allCases) { mode in
-                Button(L10n.lookup(mode.title), role: mode == .overwrite ? .destructive : nil) {
-                    guard let url = pendingImportURL else { return }
-                    importBackup(from: url, mode: mode)
-                }
-            }
-            Button(L10n.lookup("取消"), role: .cancel) {}
-        } message: {
-            Text(L10n.lookup("完全覆盖会先保留当前数据的安全备份，再用所选备份替换。智能合并会保留当前数据并补入未重复的内容。"))
+        .onChange(of: isRestoreReviewPresented) { _, presented in
+            guard !presented, !isImportBusy else { return }
+            pendingImportURL = nil
+            backupInspection = nil
         }
         .fileImporter(
             isPresented: $isFileImporterPresented,
@@ -6482,11 +6550,12 @@ private struct BackupPage: View {
                     pendingImportURL = url
                     backupInspection = inspection
                     importActivity = nil
-                    isInspectionAlertPresented = true
+                    isRestoreReviewPresented = true
                 }
             } catch {
                 await MainActor.run {
                     pendingImportURL = nil
+                    isRestoreReviewPresented = false
                     backupInspection = nil
                     errorMessage = error.localizedDescription
                     importActivity = nil
@@ -6552,6 +6621,7 @@ private struct BackupPage: View {
                         statusMessage = summary.message
                     }
                     pendingImportURL = nil
+                    isRestoreReviewPresented = false
                     backupInspection = nil
                     importActivity = nil
                 }

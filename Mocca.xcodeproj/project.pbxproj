@@ -827,7 +827,7 @@
 				<key>CODE_SIGN_STYLE</key>
 				<string>Automatic</string>
 				<key>CURRENT_PROJECT_VERSION</key>
-				<string>5372</string>
+				<string>5396</string>
 				<key>DEVELOPMENT_TEAM</key>
 				<string>$(MOCCA_DEVELOPMENT_TEAM)</string>
 				<key>GENERATE_INFOPLIST_FILE</key>
@@ -1026,7 +1026,7 @@
 				<key>CODE_SIGN_STYLE</key>
 				<string>Automatic</string>
 				<key>CURRENT_PROJECT_VERSION</key>
-				<string>5372</string>
+				<string>5396</string>
 				<key>DEVELOPMENT_TEAM</key>
 				<string>$(MOCCA_DEVELOPMENT_TEAM)</string>
 				<key>GENERATE_INFOPLIST_FILE</key>
@@ -1649,7 +1649,7 @@
 				<key>CODE_SIGN_STYLE</key>
 				<string>Automatic</string>
 				<key>CURRENT_PROJECT_VERSION</key>
-				<string>5372</string>
+				<string>5396</string>
 				<key>DEVELOPMENT_TEAM</key>
 				<string>$(MOCCA_DEVELOPMENT_TEAM)</string>
 				<key>GENERATE_INFOPLIST_FILE</key>
@@ -1701,7 +1701,7 @@
 				<key>CODE_SIGN_STYLE</key>
 				<string>Automatic</string>
 				<key>CURRENT_PROJECT_VERSION</key>
-				<string>5372</string>
+				<string>5396</string>
 				<key>DEVELOPMENT_TEAM</key>
 				<string>$(MOCCA_DEVELOPMENT_TEAM)</string>
 				<key>GENERATE_INFOPLIST_FILE</key>

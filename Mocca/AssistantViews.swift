@@ -395,6 +395,15 @@ private enum AssistantBasicDetail: String, Identifiable {
     }
 }
 
+private func samplingParameterText(_ value: Double) -> String {
+    let twoDecimals = String(format: "%.2f", value)
+    // A slider step can land one floating-point unit away from its decimal value.
+    if let rounded = Double(twoDecimals), rounded == value || (rounded != 0 && abs(value - rounded) <= value.ulp) {
+        return twoDecimals
+    }
+    return String(value)
+}
+
 struct AssistantEditorView: View {
     @Environment(AppModel.self) private var model
     @Environment(\.dismiss) private var dismiss
@@ -547,7 +556,8 @@ struct AssistantEditorView: View {
                 thinkingEnabled: $thinkingEnabled,
                 thinkingBudgetValue: $thinkingBudgetValue,
                 maxTokensEnabled: $maxTokensEnabled,
-                maxTokensValue: $maxTokensValue,
+                maxTokensValue: Binding(get: { effectiveMaxTokens }, set: { maxTokensValue = $0 }),
+                maximumOutputTokens: maximumOutputTokens,
                 officialReasoningModelID: officialReasoningModelID
             )
         }
@@ -771,13 +781,13 @@ struct AssistantEditorView: View {
                 detailButton(
                     .temperature,
                     title: L10n.lookup("温度"),
-                    value: temperatureEnabled ? String(format: "%.2f", temperatureValue) : L10n.lookup("已关闭（使用默认）"),
+                    value: temperatureEnabled ? samplingParameterText(temperatureValue) : L10n.lookup("已关闭（使用默认）"),
                     systemImage: "thermometer.medium"
                 )
                 detailButton(
                     .topP,
                     title: "Top P",
-                    value: topPEnabled ? String(format: "%.2f", topPValue) : L10n.lookup("已关闭（使用默认）"),
+                    value: topPEnabled ? samplingParameterText(topPValue) : L10n.lookup("已关闭（使用默认）"),
                     systemImage: "wand.and.stars"
                 )
                 detailButton(
@@ -795,7 +805,7 @@ struct AssistantEditorView: View {
                 detailButton(
                     .maxTokens,
                     title: L10n.lookup("最大 Token 数"),
-                    value: maxTokensEnabled ? "\(maxTokensValue)" : L10n.lookup("已关闭（使用默认）"),
+                    value: maxTokensEnabled ? effectiveMaxTokens.formatted() : L10n.lookup("已关闭（使用默认）"),
                     systemImage: "number"
                 )
             }
@@ -908,8 +918,17 @@ struct AssistantEditorView: View {
         if let modelID = officialReasoningModelID {
             return L10n.lookup(OpenAIReasoningPresentation.title(model: modelID, budget: thinkingBudgetValue))
         }
-        return thinkingBudgetValue < 0 ? L10n.lookup("自动") : "\(thinkingBudgetValue) tokens"
+        return thinkingBudgetValue < 0 ? L10n.lookup("自动") : "\(thinkingBudgetValue.formatted()) tokens"
     }
+
+    private var maximumOutputTokens: Int {
+        guard let context = model.modelContext(for: profile) else {
+            return ProviderConfiguration.defaultAssistantOutputTokenMaximum
+        }
+        return context.provider.maximumAssistantOutputTokens(for: context.selection.modelID)
+    }
+
+    private var effectiveMaxTokens: Int { min(maxTokensValue, maximumOutputTokens) }
 
     private var chatModelSummary: String {
         guard let selection = profile.chatModel else {
@@ -999,7 +1018,7 @@ struct AssistantEditorView: View {
             ? thinkingBudgetValue
             : (originalProfile.thinkingBudget == 0 && thinkingBudgetValue == 0 ? 0 : nil)
         profile.maxTokens = maxTokensEnabled
-            ? maxTokensValue
+            ? effectiveMaxTokens
             : (originalProfile.maxTokens == 0 && maxTokensValue == 0 ? 0 : nil)
         profile.schemaVersion = AssistantProfile.currentSchemaVersion
         if profile.background != originalBackground {
@@ -1256,15 +1275,36 @@ private struct AssistantEditorValueRow: View {
     let value: String
     let systemImage: String
 
+    private var rowTitle: some View {
+        Text(title)
+            .font(.body.weight(.regular))
+            .foregroundStyle(.primary)
+    }
+
+    private var rowValue: some View {
+        Text(value)
+            .font(.system(size: 15))
+            .foregroundStyle(.secondary)
+    }
+
     var body: some View {
         HStack(spacing: 12) {
-            AssistantEditorIconLabel(title: title, systemImage: systemImage)
-            Spacer(minLength: 8)
-            Text(value)
-                .font(.system(size: 15))
-                .foregroundStyle(.secondary)
-                .lineLimit(1)
-                .minimumScaleFactor(0.72)
+            AppSymbolImage(systemName: systemImage)
+                .font(.system(size: 19, weight: .medium))
+                .foregroundStyle(.primary)
+                .frame(width: 30)
+            ViewThatFits(in: .horizontal) {
+                HStack(spacing: 8) {
+                    rowTitle.fixedSize()
+                    Spacer(minLength: 0)
+                    rowValue.fixedSize()
+                }
+                VStack(alignment: .leading, spacing: 3) {
+                    rowTitle
+                    rowValue.fixedSize(horizontal: false, vertical: true)
+                }
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
             Image(systemName: "chevron.right")
                 .font(.caption.weight(.semibold))
                 .foregroundStyle(.tertiary)
@@ -1287,9 +1327,11 @@ private struct AssistantBasicDetailSheet: View {
     @Binding var thinkingBudgetValue: Int
     @Binding var maxTokensEnabled: Bool
     @Binding var maxTokensValue: Int
+    let maximumOutputTokens: Int
     var officialReasoningModelID: String? = nil
 
     @State private var customInputText = ""
+    @State private var lastCustomTokenStop: Int?
     @State private var isCustomInputPresented = false
 
     private static let thinkingBudgetStops = [1024, 2048, 4096, 8192, 16_384, 32_768]
@@ -1423,10 +1465,11 @@ private struct AssistantBasicDetailSheet: View {
         switch detail {
         case .temperature:
             AssistantParameterSlider(
+                title: detail.title,
                 value: temperatureSliderBinding,
                 range: 0...2,
                 step: 0.05,
-                valueText: String(format: "%.2f", temperatureValue),
+                valueText: samplingParameterText(temperatureValue),
                 marks: [
                     .init(value: 0, label: "0"),
                     .init(value: 0.5, label: "0.5"),
@@ -1438,10 +1481,11 @@ private struct AssistantBasicDetailSheet: View {
             )
         case .topP:
             AssistantParameterSlider(
+                title: detail.title,
                 value: topPSliderBinding,
                 range: 0...1,
                 step: 0.05,
-                valueText: String(format: "%.2f", topPValue),
+                valueText: samplingParameterText(topPValue),
                 marks: [
                     .init(value: 0, label: "0"),
                     .init(value: 0.25, label: "0.25"),
@@ -1453,16 +1497,16 @@ private struct AssistantBasicDetailSheet: View {
             )
         case .context:
             AssistantParameterSlider(
+                title: detail.title,
                 value: contextSliderBinding,
                 range: 1...1024,
                 step: 1,
                 valueText: "\(contextMessageSize)",
                 marks: [
                     .init(value: 1, label: "1"),
-                    .init(value: 64, label: "64"),
-                    .init(value: 128, label: "128"),
                     .init(value: 256, label: "256"),
                     .init(value: 512, label: "512"),
+                    .init(value: 768, label: "768"),
                     .init(value: 1024, label: "1024")
                 ],
                 onValueTap: beginCustomInput
@@ -1507,35 +1551,13 @@ private struct AssistantBasicDetailSheet: View {
                             .fill(themeAccent.opacity(0.09))
                     )
                 } else {
-                    AssistantParameterSlider(
-                        value: thinkingSliderBinding,
-                        range: 0...Double(Self.thinkingBudgetStops.count - 1),
-                        step: 1,
-                        valueText: formatInteger(thinkingBudgetValue),
-                        marks: Self.thinkingBudgetStops.enumerated().map {
-                            AssistantParameterSliderMark(value: Double($0.offset), label: compactTokenLabel($0.element))
-                        },
-                        onValueTap: beginCustomInput
-                    )
+                    tokenSlider(value: $thinkingBudgetValue, presets: Self.thinkingBudgetStops, minimum: 1024)
                 }
             }
             }
         case .maxTokens:
-            AssistantParameterSlider(
-                value: maxTokensSliderBinding,
-                range: 0...Double(Self.maxTokenStops.count - 1),
-                step: 1,
-                valueText: formatInteger(maxTokensValue),
-                marks: [
-                    .init(value: 0, label: "256"),
-                    .init(value: 2, label: "1K"),
-                    .init(value: 4, label: "4K"),
-                    .init(value: 6, label: "16K"),
-                    .init(value: 8, label: "64K"),
-                    .init(value: 9, label: "131K")
-                ],
-                onValueTap: beginCustomInput
-            )
+            let stops = Self.maxTokenStops.filter { $0 < maximumOutputTokens } + [maximumOutputTokens]
+            tokenSlider(value: $maxTokensValue, presets: stops, minimum: 1)
         }
     }
 
@@ -1574,40 +1596,43 @@ private struct AssistantBasicDetailSheet: View {
         )
     }
 
-    private var thinkingSliderBinding: Binding<Double> {
-        presetIndexBinding(
-            value: $thinkingBudgetValue,
-            stops: Self.thinkingBudgetStops,
-            minimumCustomValue: 1024
-        )
-    }
-
-    private var maxTokensSliderBinding: Binding<Double> {
-        presetIndexBinding(
-            value: $maxTokensValue,
-            stops: Self.maxTokenStops,
-            minimumCustomValue: 1
-        )
-    }
-
-    private func presetIndexBinding(
-        value: Binding<Int>,
-        stops: [Int],
-        minimumCustomValue: Int
-    ) -> Binding<Double> {
-        Binding(
-            get: { Double(nearestStopIndex(to: max(minimumCustomValue, value.wrappedValue), in: stops)) },
-            set: { rawIndex in
-                let index = min(max(Int(rawIndex.rounded()), 0), stops.count - 1)
-                value.wrappedValue = stops[index]
+    private func tokenSlider(value: Binding<Int>, presets: [Int], minimum: Int) -> some View {
+        let current = max(minimum, value.wrappedValue)
+        let customStop = presets.contains(current) ? lastCustomTokenStop : current
+        let stops = customStop.map { (presets + [$0]).sorted() } ?? presets
+        let marks = stops.enumerated().compactMap { index, tokens -> AssistantParameterSliderMark? in
+            if detail == .maxTokens, !index.isMultiple(of: 2),
+               index != stops.count - 1, tokens != customStop {
+                return nil
             }
-        )
-    }
+            let label: String
+            if detail == .maxTokens, tokens == maximumOutputTokens {
+                label = tokens.formatted()
+            } else if tokens < presets[0] || tokens > presets[presets.count - 1] {
+                label = "自定义"
+            } else {
+                label = tokens.isMultiple(of: 1024) ? "\(tokens / 1024)K" : tokens.formatted()
+            }
+            return AssistantParameterSliderMark(value: Double(index), label: label)
+        }
 
-    private func nearestStopIndex(to value: Int, in stops: [Int]) -> Int {
-        stops.enumerated().min {
-            abs($0.element - value) < abs($1.element - value)
-        }?.offset ?? 0
+        return AssistantParameterSlider(
+            title: detail.title,
+            value: Binding(
+                get: { Double(stops.firstIndex(of: max(minimum, value.wrappedValue)) ?? 0) },
+                set: { position in
+                    // The available stops must stay in place while the thumb crosses a preset.
+                    lastCustomTokenStop = customStop
+                    let index = min(max(Int(position.rounded()), 0), stops.count - 1)
+                    value.wrappedValue = stops[index]
+                }
+            ),
+            range: 0...Double(stops.count - 1),
+            step: 1,
+            valueText: value.wrappedValue.formatted(),
+            marks: marks,
+            onValueTap: beginCustomInput
+        )
     }
 
     private func beginCustomInput() {
@@ -1646,7 +1671,7 @@ private struct AssistantBasicDetailSheet: View {
                 thinkingBudgetValue = value
             }
         case .maxTokens:
-            if let value = Int(cleaned), value > 0 {
+            if let value = Int(cleaned), (1...maximumOutputTokens).contains(value) {
                 maxTokensValue = value
             }
         }
@@ -1667,7 +1692,7 @@ private struct AssistantBasicDetailSheet: View {
         case .thinking:
             return (Int(cleaned) ?? 0) >= 1024
         case .maxTokens:
-            return (Int(cleaned) ?? 0) > 0
+            return (1...maximumOutputTokens).contains(Int(cleaned) ?? 0)
         }
     }
 
@@ -1704,7 +1729,7 @@ private struct AssistantBasicDetailSheet: View {
         case .thinking:
             L10n.lookup("并非所有模型都支持思考预算；自动会交给支持动态预算的模型决定，其他服务商可能使用兼容默认值。")
         case .maxTokens:
-            L10n.lookup("限制单次回答的最大输出 Token 数；点按右侧数值可以输入任意正整数。")
+            L10n.format("每次回复最多可设置 %@ 个输出 Token，实际可用上限取决于模型。", [maximumOutputTokens.formatted()])
         }
     }
 
@@ -1723,7 +1748,7 @@ private struct AssistantBasicDetailSheet: View {
         case .topP: L10n.lookup("请输入 0 到 1 之间的数值。")
         case .context: L10n.lookup("请输入 1 到 1024 之间的整数。")
         case .thinking: L10n.lookup("请输入不小于 1024 的整数；自动模式请在上一页选择。")
-        case .maxTokens: L10n.lookup("请输入任意正整数。")
+        case .maxTokens: L10n.format("请输入 1 到 %@ 之间的整数。", [maximumOutputTokens.formatted()])
         }
     }
 
@@ -1740,15 +1765,6 @@ private struct AssistantBasicDetailSheet: View {
         case .context, .maxTokens: 350
         case .temperature, .topP: 330
         }
-    }
-
-    private func formatInteger(_ value: Int) -> String {
-        value.formatted()
-    }
-
-    private func compactTokenLabel(_ value: Int) -> String {
-        guard value >= 1024 else { return "\(value)" }
-        return "\(value / 1024)K"
     }
 }
 
@@ -1772,8 +1788,45 @@ private struct AssistantParameterSliderMark: Identifiable {
     var id: String { "\(value)-\(label)" }
 }
 
+private struct AssistantParameterMarkLayout: Layout {
+    let marks: [AssistantParameterSliderMark]
+    let range: ClosedRange<Double>
+    private let gap: CGFloat = 5
+
+    private func minimumWidth(of sizes: [CGSize]) -> CGFloat {
+        sizes.reduce(0) { $0 + $1.width } + CGFloat(max(0, sizes.count - 1)) * gap
+    }
+
+    func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
+        let sizes = subviews.map { $0.sizeThatFits(.unspecified) }
+        return CGSize(
+            width: max(proposal.width ?? 0, minimumWidth(of: sizes)),
+            height: sizes.map(\.height).max() ?? 0
+        )
+    }
+
+    func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) {
+        let sizes = subviews.map { $0.sizeThatFits(.unspecified) }
+        let inset = max(sizes.first?.width ?? 0, sizes.last?.width ?? 0) / 2
+        let trackWidth = max(0, bounds.width - 2 * inset)
+        var left = bounds.minX
+        var remaining = minimumWidth(of: sizes)
+        for index in subviews.indices {
+            let size = sizes[index]
+            let fraction = (marks[index].value - range.lowerBound) / (range.upperBound - range.lowerBound)
+            let center = bounds.minX + inset + CGFloat(fraction) * trackWidth
+            // Reserve room for the remaining labels before moving a close pair apart.
+            let x = max(left, min(center - size.width / 2, bounds.maxX - remaining))
+            subviews[index].place(at: CGPoint(x: x, y: bounds.midY), anchor: .leading, proposal: .unspecified)
+            left = x + size.width + gap
+            remaining -= size.width + gap
+        }
+    }
+}
+
 private struct AssistantParameterSlider: View {
     @Environment(AppModel.self) private var appModel
+    let title: String
     @Binding var value: Double
     let range: ClosedRange<Double>
     let step: Double
@@ -1786,50 +1839,59 @@ private struct AssistantParameterSlider: View {
     }
 
     var body: some View {
-        VStack(spacing: 4) {
-            HStack(spacing: 12) {
-                Slider(value: $value, in: range, step: step)
-                    .controlSize(.large)
-                    .tint(Color(uiColor: appModel.themeSliderUIColor))
-
-                Button(action: onValueTap) {
-                    Text(valueText)
-                        .font(.system(size: 16, weight: .semibold, design: .rounded))
+        VStack(alignment: .leading, spacing: 8) {
+            Button(action: onValueTap) {
+                HStack(spacing: 10) {
+                    Text(verbatim: valueText)
+                        .font(.system(size: 17, weight: .semibold, design: .rounded))
                         .monospacedDigit()
                         .foregroundStyle(.primary)
                         .lineLimit(1)
-                        .minimumScaleFactor(0.72)
-                        .padding(.horizontal, 12)
-                        .frame(minWidth: 70, minHeight: 42)
-                        .background(
-                            RoundedRectangle(cornerRadius: 14, style: .continuous)
-                                .fill(themeAccent.opacity(0.10))
-                        )
-                        .overlay(
-                            RoundedRectangle(cornerRadius: 14, style: .continuous)
-                                .stroke(themeAccent.opacity(0.22), lineWidth: 0.8)
-                        )
+                        .minimumScaleFactor(0.7)
+                    Spacer(minLength: 0)
+                    Image(systemName: "pencil")
+                        .font(.system(size: 14, weight: .medium))
+                        .foregroundStyle(.secondary)
+                        .accessibilityHidden(true)
                 }
-                .buttonStyle(.plain)
-                .accessibilityLabel(L10n.lookup("自定义当前值"))
-                .accessibilityValue(valueText)
+                .padding(.horizontal, 14)
+                .frame(maxWidth: .infinity, minHeight: 42)
+                .background(themeAccent.opacity(0.08), in: RoundedRectangle(cornerRadius: 12))
             }
+            .buttonStyle(.plain)
+            .accessibilityLabel(L10n.lookup("自定义当前值"))
+            .accessibilityValue(valueText)
 
-            GeometryReader { proxy in
-                let span = max(range.upperBound - range.lowerBound, Double.leastNonzeroMagnitude)
-                ZStack {
-                    ForEach(marks) { mark in
-                        let fraction = min(max((mark.value - range.lowerBound) / span, 0), 1)
-                        let x = min(max(proxy.size.width * fraction, 13), proxy.size.width - 13)
-                        Text(L10n.lookup(mark.label))
-                            .font(.system(size: 11, weight: .medium, design: .rounded))
-                            .foregroundStyle(.secondary)
-                            .position(x: x, y: 10)
+            VStack(spacing: 2) {
+                Slider(value: $value, in: range, step: step)
+                    .accessibilityLabel(title)
+                    .accessibilityValue(valueText)
+                    .controlSize(.large)
+                    .tint(Color(uiColor: appModel.themeSliderUIColor))
+                ViewThatFits(in: .horizontal) {
+                    markLabels(marks)
+                    if marks.count > 4 {
+                        markLabels(marks.enumerated().compactMap { index, mark in
+                            index.isMultiple(of: 2) || index == marks.count - 1 ? mark : nil
+                        })
+                    }
+                    if let first = marks.first, let last = marks.last {
+                        markLabels([first, last])
                     }
                 }
+                .frame(height: 20)
             }
-            .frame(height: 22)
-            .padding(.trailing, 82)
+        }
+    }
+
+    private func markLabels(_ visibleMarks: [AssistantParameterSliderMark]) -> some View {
+        AssistantParameterMarkLayout(marks: visibleMarks, range: range) {
+            ForEach(visibleMarks) { mark in
+                Text(L10n.lookup(mark.label))
+                    .font(.system(size: 11, weight: .medium, design: .rounded))
+                    .foregroundStyle(.secondary)
+                    .fixedSize()
+            }
         }
     }
 }

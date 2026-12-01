@@ -1,6 +1,7 @@
 import CryptoKit
 import Foundation
 import SQLite3
+import os
 
 struct Conversation: Codable, Identifiable, Hashable {
     static let defaultTitle = "新聊天"
@@ -468,6 +469,10 @@ struct ConversationSnapshot: Codable, Hashable {
 // group. Only those immediate answers are alternatives to the same question.
 // A later, independently written follow-up keeps its own group and identity.
 extension ConversationSnapshot {
+    var messageIDSet: Set<UUID> {
+        Set(messagesByConversation.values.joined().lazy.map(\.id))
+    }
+
     @discardableResult
     mutating func detachLegacyUserReplies() -> Bool {
         var changed = false
@@ -1140,6 +1145,7 @@ enum PendingGenerationCompletionJournal {
 enum ConversationStoreError: LocalizedError {
     case missingApplicationSupport
     case missingAfterFailedLoad
+    case storedGenerationChanged
     case unsupportedSchemaVersion(Int)
     case persistenceBlocked
     case stagedWriteMismatch
@@ -1149,6 +1155,7 @@ enum ConversationStoreError: LocalizedError {
         switch self {
         case .missingApplicationSupport: ErrorLocalization.lookup("无法打开本地聊天记录目录")
         case .missingAfterFailedLoad: ErrorLocalization.lookup("先前读取失败后找不到聊天记录文件，已停止创建空存档")
+        case .storedGenerationChanged: ErrorLocalization.lookup("聊天存档已被另一实例更新，请重新载入")
         case let .unsupportedSchemaVersion(version):
             ErrorLocalization.format("聊天记录来自更高版本（schema %@），已停止用当前版本覆盖", [String(describing: version)])
         case .persistenceBlocked:
@@ -1277,8 +1284,44 @@ final class ConversationSnapshotEncoder {
 struct LegacyConversationStore {
     static let currentSchemaVersion = 1
 
-    private struct SchemaVersionEnvelope: Decodable {
+    fileprivate struct SchemaVersionEnvelope: Decodable {
         let schemaVersion: Int
+    }
+
+    /// A legacy JSON file may have a known outer version and a newer nested
+    /// message. Inspect just version numbers if decoding the actual model fails.
+    private struct LegacySchemaHints: Decodable {
+        private enum Keys: String, CodingKey { case schemaVersion, conversations, messagesByConversation }
+        private struct Rows: Decodable {
+            var highest = 0
+            init(from decoder: Decoder) throws {
+                guard var rows = try? decoder.unkeyedContainer() else { return }
+                while !rows.isAtEnd {
+                    let row = try rows.superDecoder()
+                    if let header = try? SchemaVersionEnvelope(from: row) {
+                        highest = max(highest, header.schemaVersion)
+                    }
+                }
+            }
+        }
+        let highest: Int
+        init(from decoder: Decoder) throws {
+            let fields = try decoder.container(keyedBy: Keys.self)
+            var version = max((try? fields.decode(Int.self, forKey: .schemaVersion)) ?? 0,
+                              (try? fields.decode(Rows.self, forKey: .conversations).highest) ?? 0)
+            if let groups = try? fields.superDecoder(forKey: .messagesByConversation),
+               var pairs = try? groups.unkeyedContainer() {
+                // Codable encodes the UUID-keyed dictionary as alternating keys and values.
+                while !pairs.isAtEnd {
+                    _ = try pairs.superDecoder()
+                    guard !pairs.isAtEnd else { break }
+                    version = max(version, try Rows(from: pairs.superDecoder()).highest)
+                }
+            } else if let groups = try? fields.decode([String: Rows].self, forKey: .messagesByConversation) {
+                version = max(version, groups.values.lazy.map(\.highest).max() ?? 0)
+            }
+            highest = version
+        }
     }
 
     private struct ReceiptSchemaEnvelope: Decodable {
@@ -1633,11 +1676,7 @@ struct LegacyConversationStore {
             }
         )
         if !trustedSchemaVersions.isEmpty {
-            let snapshot = try decoder.decode(
-                ConversationSnapshot.self,
-                from: data
-            )
-            try Self.validateSnapshotStructure(snapshot)
+            let snapshot = try Self.decodeAndValidateModel(from: data, decoder: decoder)
             if trustedSchemaVersions.contains(snapshot.schemaVersion) {
                 return snapshot
             }
@@ -1649,18 +1688,25 @@ struct LegacyConversationStore {
         from data: Data,
         decoder: JSONDecoder
     ) throws -> ConversationSnapshot {
-        let envelope = try decoder.decode(
-            SchemaVersionEnvelope.self,
-            from: data
-        )
-        guard envelope.schemaVersion <= Self.currentSchemaVersion else {
-            throw ConversationStoreError.unsupportedSchemaVersion(
-                envelope.schemaVersion
-            )
+        if let envelope = try? decoder.decode(SchemaVersionEnvelope.self, from: data),
+           envelope.schemaVersion > currentSchemaVersion {
+            throw ConversationStoreError.unsupportedSchemaVersion(envelope.schemaVersion)
         }
-        let snapshot = try decoder.decode(ConversationSnapshot.self, from: data)
-        try validateSnapshotStructure(snapshot)
-        return snapshot
+        return try decodeAndValidateModel(from: data, decoder: decoder)
+    }
+
+    private static func decodeAndValidateModel(from data: Data, decoder: JSONDecoder) throws -> ConversationSnapshot {
+        do {
+            let snapshot = try decoder.decode(ConversationSnapshot.self, from: data)
+            try validateSnapshotStructure(snapshot)
+            return snapshot
+        } catch {
+            if case ConversationStoreError.unsupportedSchemaVersion = error { throw error }
+            if let hints = try? decoder.decode(LegacySchemaHints.self, from: data), hints.highest > currentSchemaVersion {
+                throw ConversationStoreError.unsupportedSchemaVersion(hints.highest)
+            }
+            throw error
+        }
     }
 
     @discardableResult
@@ -1767,11 +1813,7 @@ struct LegacyConversationStore {
     private static func messageIDs(
         in snapshot: ConversationSnapshot
     ) -> Set<UUID> {
-        Set(
-            snapshot.messagesByConversation.values
-                .joined().lazy
-                .map(\.id)
-        )
+        snapshot.messageIDSet
     }
 
     private func decodedTrustedGenerationReceipt(
@@ -2034,7 +2076,7 @@ struct LegacyConversationStore {
         }
     }
 
-    private static func isFileNotFound(_ error: Error) -> Bool {
+    fileprivate static func isFileNotFound(_ error: Error) -> Bool {
         let cocoaError = error as NSError
         return cocoaError.domain == NSCocoaErrorDomain
             && cocoaError.code == CocoaError.fileReadNoSuchFile.rawValue
@@ -2099,6 +2141,9 @@ struct ConversationStore {
     }
 
     func load() throws -> LoadResult { try records.load() }
+    func withRemovableAttachmentFiles(_ names: Set<String>, perform: (Set<String>) -> Void) throws {
+        try records.withRemovableAttachmentFiles(names, perform: perform)
+    }
     @discardableResult
     func save(_ snapshot: ConversationSnapshot, preserveExistingBackup: Bool = false,
               authorizedDestructiveReduction: Bool = false,
@@ -2235,6 +2280,9 @@ final class ConversationRecordDatabase {
     #if DEBUG
     /// Fault injection is instance-local and has no production caller.
     var failBeforeCommitForTesting = false
+    var beforeInitialBackupForTesting: (() throws -> Void)?
+    enum LegacyImportStep { case beforeRead, beforeWrite, beforeVerification }
+    var onLegacyImportStepForTesting: ((LegacyImportStep) throws -> Void)?
     private(set) var lastStageTimings: [String: Double] = [:]
     private(set) var lastReplicaStageTimings: [String: Double] = [:]
     private(set) var lastReplicaRecordCount = 0
@@ -2249,12 +2297,11 @@ final class ConversationRecordDatabase {
         legacy = try LegacyConversationStore(fileManager: fileManager, directoryURL: directory)
         encoder = JSONEncoder()
         encoder.dateEncodingStrategy = .iso8601
-        decoder = JSONDecoder()
-        decoder.dateDecodingStrategy = .custom(ConversationRecordDateDecoder.decode)
+        decoder = Self.makeRecordDecoder()
     }
     deinit { if let connection { sqlite3_close(connection) } }
     private func failure(_ detail: String) -> Error {
-        ConversationStoreError.invalidSnapshotStructure("记录存储：\(detail)")
+        Self.recordError(detail)
     }
     private func check(_ code: Int32) throws {
         guard code == SQLITE_OK || code == SQLITE_DONE || code == SQLITE_ROW else {
@@ -2360,52 +2407,148 @@ final class ConversationRecordDatabase {
         try bind(digest(bytes), to: query, at: 2)
         try check(sqlite3_step(query))
     }
+    private struct StoredRow {
+        let key: String
+        let value: Data
+        let hash: Data
+
+        func decode(with decoder: JSONDecoder) throws -> DecodedRow {
+            guard Data(SHA256.hash(data: value)) == hash else { throw recordError("记录校验失败") }
+            if key == "layout" { return .layout(try decoder.decode(Layout.self, from: value)) }
+            if key.hasPrefix("c:") {
+                let chat = try decoder.decode(Conversation.self, from: value)
+                guard key == "c:\(chat.id)" else { throw recordError("会话身份不匹配") }
+                return .conversation(chat)
+            }
+            guard key.hasPrefix("m:") else { throw recordError("存在未被索引的记录") }
+            let message = try decoder.decode(ChatMessage.self, from: value)
+            guard key == "m:\(message.id)" else { throw recordError("消息身份不匹配") }
+            return .message(message)
+        }
+    }
+
+    private enum DecodedRow {
+        case layout(Layout)
+        case conversation(Conversation)
+        case message(ChatMessage)
+    }
+
+    /// Keep hash-table buckets small while the ordered message arrays are being built.
+    /// Only the serial assembly step owns these boxes.
+    private final class LoadedMessageBox {
+        let message: ChatMessage
+
+        init(_ message: ChatMessage) {
+            self.message = message
+        }
+    }
+
+    private struct LoadedRows {
+        var layout: Layout?
+        var conversations: [UUID: Conversation] = [:]
+        var messages: [UUID: LoadedMessageBox] = [:]
+
+        mutating func append(_ rows: [DecodedRow]) throws {
+            for row in rows {
+                switch row {
+                case .layout(let value):
+                    guard layout == nil else { throw recordError("重复会话索引") }
+                    layout = value
+                case .conversation(let chat):
+                    guard conversations.updateValue(chat, forKey: chat.id) == nil else {
+                        throw recordError("存在重复会话 ID")
+                    }
+                case .message(let message):
+                    guard messages.updateValue(LoadedMessageBox(message), forKey: message.id) == nil else {
+                        throw recordError("存在重复消息 ID")
+                    }
+                }
+            }
+        }
+
+        mutating func snapshot(for info: Generation) throws -> (snapshot: ConversationSnapshot, index: SnapshotIndex) {
+            guard let layout else { throw recordError("缺少会话索引") }
+            var snapshot = ConversationSnapshot(schemaVersion: layout.schemaVersion,
+                                               createdAt: info.createdAt, updatedAt: info.updatedAt,
+                                               destructiveReductionAuthorized: info.destructiveReductionAuthorized)
+            snapshot.conversations = try layout.conversations.map { id in
+                guard let chat = conversations.removeValue(forKey: id) else { throw recordError("会话缺失") }
+                return chat
+            }
+            for (id, orderedIDs) in layout.messages {
+                snapshot.messagesByConversation[id] = try orderedIDs.map { messageID in
+                    guard let box = messages.removeValue(forKey: messageID) else { throw recordError("消息缺失") }
+                    return box.message
+                }
+            }
+            guard conversations.isEmpty, messages.isEmpty else { throw recordError("存在未被索引的记录") }
+            let identity = try LegacyConversationStore.validateSnapshotStructure(snapshot)
+            return (snapshot, SnapshotIndex(layout: layout, conversationIDs: identity.conversationIDs,
+                                            messageIDs: identity.messageIDs))
+        }
+    }
+
+    private static func makeRecordDecoder() -> JSONDecoder {
+        let decoder = JSONDecoder()
+        decoder.dateDecodingStrategy = .custom(ConversationRecordDateDecoder.decode)
+        return decoder
+    }
+
+    private static func recordError(_ detail: String) -> ConversationStoreError {
+        .invalidSnapshotStructure("记录存储：\(detail)")
+    }
+
+    private func decodeBatch(_ rows: [StoredRow], into loaded: inout LoadedRows) throws {
+        guard !rows.isEmpty else { return }
+        // SQLite and the maps are confined to the caller. Workers see immutable bytes
+        // and use independent decoders. Consume results in source order after they join.
+        let lanes = min(4, ProcessInfo.processInfo.activeProcessorCount, max(1, rows.count / 48))
+        guard lanes > 1 else {
+            try loaded.append(rows.map { try $0.decode(with: decoder) })
+            return
+        }
+        let results = OSAllocatedUnfairLock(initialState: [Int: Result<[DecodedRow], Error>]())
+        DispatchQueue.concurrentPerform(iterations: lanes) { lane in
+            let range = (rows.count * lane / lanes)..<(rows.count * (lane + 1) / lanes)
+            let decoder = Self.makeRecordDecoder()
+            let decoded = Result { try rows[range].map { try $0.decode(with: decoder) } }
+            results.withLock { $0[lane] = decoded }
+        }
+        let batches = results.withLock { $0 }
+        for lane in 0..<lanes {
+            guard let batch = batches[lane] else { throw Self.recordError("记录读取未完成") }
+            try loaded.append(batch.get())
+        }
+    }
+
     private func decodeSnapshot(_ info: Generation) throws -> (snapshot: ConversationSnapshot, index: SnapshotIndex) {
         #if DEBUG
         decodedSnapshotCount += 1
         #endif
-        // Read and hash records only at load/recovery, never on a warm save.
-        // Recovery uses the independent database, not mixed per-record history.
         let query = try statement("SELECT key,value,hash,generation FROM records")
         defer { sqlite3_finalize(query) }
-        var values: [String: Data] = [:]
+        var loaded = LoadedRows()
+        var rows: [StoredRow] = []
+        var byteCount = 0
+        rows.reserveCapacity(256)
         while true {
             let result = sqlite3_step(query)
             if result == SQLITE_DONE { break }
             try check(result)
-            guard let keyBytes = sqlite3_column_text(query, 0) else { throw failure("记录缺少身份") }
-            let key = String(cString: keyBytes)
+            guard let key = sqlite3_column_text(query, 0) else { throw failure("记录缺少身份") }
             guard sqlite3_column_int64(query, 3) <= info.id else { throw failure("记录超出已提交代次") }
-            guard let bytes = data(query, 1) else { continue }
-            guard digest(bytes) == data(query, 2) else { throw failure("记录校验失败") }
-            values[key] = bytes
-        }
-        guard let layoutBytes = values.removeValue(forKey: "layout") else { throw failure("缺少会话索引") }
-        let layout = try decoder.decode(Layout.self, from: layoutBytes)
-        var snapshot = ConversationSnapshot(schemaVersion: layout.schemaVersion,
-                                            createdAt: info.createdAt, updatedAt: info.updatedAt,
-                                            destructiveReductionAuthorized: info.destructiveReductionAuthorized)
-        for id in layout.conversations {
-            guard let bytes = values.removeValue(forKey: "c:\(id)") else { throw failure("会话缺失") }
-            let conversation = try decoder.decode(Conversation.self, from: bytes)
-            guard conversation.id == id else { throw failure("会话身份不匹配") }
-            snapshot.conversations.append(conversation)
-        }
-        for (id, messageIDs) in layout.messages {
-            snapshot.messagesByConversation[id] = try messageIDs.map { messageID in
-                guard let bytes = values.removeValue(forKey: "m:\(messageID)") else { throw failure("消息缺失") }
-                let message = try decoder.decode(ChatMessage.self, from: bytes)
-                guard message.id == messageID else { throw failure("消息身份不匹配") }
-                return message
+            guard let value = data(query, 1) else { continue }
+            guard let hash = data(query, 2) else { throw failure("记录校验失败") }
+            rows.append(StoredRow(key: String(cString: key), value: value, hash: hash))
+            byteCount += value.count
+            if rows.count == 256 || byteCount >= 4 * 1024 * 1024 {
+                try decodeBatch(rows, into: &loaded)
+                rows.removeAll(keepingCapacity: true)
+                byteCount = 0
             }
         }
-        guard values.isEmpty else { throw failure("存在未被索引的记录") }
-        let identity = try LegacyConversationStore.validateSnapshotStructure(snapshot)
-        // These values were already built by decoding and validation. Retain
-        // them without adding another history walk during startup.
-        return (snapshot, SnapshotIndex(layout: layout,
-                                        conversationIDs: identity.conversationIDs,
-                                        messageIDs: identity.messageIDs))
+        try decodeBatch(rows, into: &loaded)
+        return try loaded.snapshot(for: info)
     }
 
     func load() throws -> ConversationStore.LoadResult {
@@ -2415,9 +2558,16 @@ final class ConversationRecordDatabase {
             if isReplica { throw error }
             let missingMigratedPrimary: Bool
             if case ConversationStoreError.unsupportedSchemaVersion(2) = error {
-                missingMigratedPrimary = missingHead
+                // Only our small migration marker means "the record database is
+                // missing". A real schema-2 native archive must not be rolled back.
+                missingMigratedPrimary = missingHead && hasExactLegacyGuard(requireProtection: false)
             } else { missingMigratedPrimary = false }
             guard mayRecover(error) || missingMigratedPrimary else { throw error }
+            // A different writer can install the record store and its legacy
+            // guard after this reader first observed an empty database.
+            if missingHead, try readGeneration(0) != nil {
+                throw ConversationStoreError.storedGenerationChanged
+            }
             let backupURL = directory.appendingPathComponent("previous-records/conversations_records.sqlite")
             guard fileManager.fileExists(atPath: backupURL.path) else { throw error }
             let backup = try previousStore()
@@ -2443,37 +2593,173 @@ final class ConversationRecordDatabase {
         return result
     }
 
+    /// The UI has already excluded live drafts and edits. Check both durable
+    /// generations before unlinking anything, in the writer's primary→replica lock order.
+    func withRemovableAttachmentFiles(_ names: Set<String>, perform: (Set<String>) -> Void) throws {
+        guard !names.isEmpty, !isReplica, didLoad, !replacementRequired, let committed else { return }
+        var unused = names
+        for messages in committed.messagesByConversation.values {
+            for message in messages where !message.attachments.isEmpty {
+                unused.subtract(message.attachments.compactMap { AttachmentStore.persistedLocalReference(for: $0.localURL) })
+                if unused.isEmpty { return }
+            }
+        }
+        try withReadTransaction {
+            guard let head = try readGeneration(0), head.id > 0, head.id == generation, head.lineage == lineage else { return }
+            let folder = directory.appendingPathComponent("previous-records", isDirectory: true)
+            let url = folder.appendingPathComponent("conversations_records.sqlite")
+            do {
+                _ = try fileManager.attributesOfItem(atPath: url.path)
+            } catch {
+                // Generation one can legitimately have no predecessor.
+                if head.id == 1, LegacyConversationStore.isFileNotFound(error) { perform(unused) }
+                return
+            }
+            // A cleanup reader never creates a missing database or repairs a schema.
+            let backup = try ConversationRecordDatabase(directory: folder, fileManager: fileManager, isReplica: true)
+            var handle: OpaquePointer?
+            let code = sqlite3_open_v2(url.path, &handle, SQLITE_OPEN_READONLY | SQLITE_OPEN_FULLMUTEX, nil)
+            backup.connection = handle
+            try backup.check(code)
+            try backup.withReadTransaction {
+                let version = try backup.statement("PRAGMA user_version")
+                defer { sqlite3_finalize(version) }
+                guard sqlite3_step(version) == SQLITE_ROW, sqlite3_column_int(version, 0) == 1,
+                      let prior = try backup.readGeneration(0), prior.lineage == head.lineage,
+                      prior.id == head.id || prior.id == head.id - 1 else { return }
+                if prior.id != head.id {
+                    try retainPreviousAttachments(in: backup, previousID: prior.id, currentID: head.id, unused: &unused)
+                }
+                if !unused.isEmpty { perform(unused) }
+            }
+        }
+    }
+
+    private struct MessageAttachmentReferences: Decodable {
+        let id: UUID
+        let schemaVersion: Int
+        let attachments: [MessageAttachment]
+    }
+
+    private func retainPreviousAttachments(in backup: ConversationRecordDatabase, previousID: Int64,
+                                           currentID: Int64, unused: inout Set<String>) throws {
+        // Unchanged messages have identical references in both generations. The
+        // primary retains changed keys, including tombstones, until the next rotation.
+        let changed = try statement("SELECT key,generation FROM records WHERE generation>?")
+        defer { sqlite3_finalize(changed) }
+        try check(sqlite3_bind_int64(changed, 1, previousID))
+        let oldRow = try backup.statement("SELECT value,hash,generation FROM records WHERE key=?")
+        defer { sqlite3_finalize(oldRow) }
+        while !unused.isEmpty {
+            let step = sqlite3_step(changed)
+            if step == SQLITE_DONE { return }
+            try check(step)
+            guard let text = sqlite3_column_text(changed, 0), sqlite3_column_int64(changed, 1) <= currentID else { throw failure("记录超出已提交代次") }
+            let key = String(cString: text)
+            guard key.hasPrefix("m:") else { continue }
+            try backup.check(sqlite3_reset(oldRow))
+            try backup.bind(key, to: oldRow, at: 1)
+            let oldStep = sqlite3_step(oldRow)
+            if oldStep == SQLITE_DONE { continue } // Inserted in the current generation.
+            try backup.check(oldStep)
+            guard sqlite3_column_int64(oldRow, 2) <= previousID else { throw failure("备份记录超过已提交代次") }
+            guard let bytes = backup.data(oldRow, 0) else { continue }
+            guard backup.digest(bytes) == backup.data(oldRow, 1) else { throw failure("备份来源记录校验失败") }
+            let refs = try backup.decoder.decode(MessageAttachmentReferences.self, from: bytes)
+            guard key == "m:\(refs.id)", refs.schemaVersion <= ConversationStore.currentSchemaVersion else {
+                throw failure("无法核对上一版附件引用")
+            }
+            unused.subtract(refs.attachments.compactMap { AttachmentStore.persistedLocalReference(for: $0.localURL) })
+        }
+    }
+
+    private func withReadTransaction<T>(_ body: () throws -> T) throws -> T {
+        try execute("BEGIN DEFERRED")
+        defer { try? execute("ROLLBACK") }
+        return try body()
+    }
+
+    private func readCurrentSnapshot() throws -> (head: Generation, snapshot: ConversationSnapshot, index: SnapshotIndex)? {
+        // Pin the head and all its records together. A recovery check must inspect
+        // that same generation even if another connection is waiting to write.
+        try withReadTransaction {
+            guard let head = try readGeneration(0) else { return nil }
+            do {
+                let decoded = try decodeSnapshot(head)
+                return (head, decoded.snapshot, decoded.index)
+            } catch {
+                if mayRecover(error) { try rejectNewerRecordSchemas(through: head.id) }
+                throw error
+            }
+        }
+    }
+
+    /// Only paid on the error path. An unfamiliar field or an earlier bad row
+    /// must not hide a valid newer schema and cause an automatic downgrade.
+    private func rejectNewerRecordSchemas(through generation: Int64) throws {
+        let query = try statement("SELECT key,value,hash FROM records WHERE value IS NOT NULL AND generation<=?")
+        defer { sqlite3_finalize(query) }
+        try check(sqlite3_bind_int64(query, 1, generation))
+        while true {
+            let step = sqlite3_step(query)
+            if step == SQLITE_DONE { return }
+            try check(step)
+            guard let text = sqlite3_column_text(query, 0) else { continue }
+            let key = String(cString: text)
+            guard key == "layout" || key.hasPrefix("c:") || key.hasPrefix("m:"),
+                  let bytes = data(query, 1), digest(bytes) == data(query, 2),
+                  let version = try? decoder.decode(LegacyConversationStore.SchemaVersionEnvelope.self, from: bytes).schemaVersion,
+                  version > ConversationStore.currentSchemaVersion else { continue }
+            throw ConversationStoreError.unsupportedSchemaVersion(version)
+        }
+    }
+
     private func loadLocal() throws -> ConversationStore.LoadResult {
         try open()
-        guard let head = try readGeneration(0) else {
+        guard let decoded = try readCurrentSnapshot() else {
             missingHead = true
             // An interrupted initial transaction contains no authoritative new
             // generation. The old reader decides whether retrying is safe.
+            #if DEBUG
+            try onLegacyImportStepForTesting?(.beforeRead)
+            #endif
             let legacyResult = try legacy.load()
+            #if DEBUG
+            try onLegacyImportStepForTesting?(.beforeWrite)
+            #endif
             switch legacyResult {
             case .missing:
                 try write(ConversationSnapshot(), authorizedReduction: true, importing: true)
                 return .missing
             case .loaded(let snapshot), .recoveredFromBackup(let snapshot, _):
                 try write(snapshot, authorizedReduction: true, importing: true)
-                guard let imported = try readGeneration(0) else { throw failure("导入提交丢失") }
-                let verified = try decodeSnapshot(imported)
+                missingHead = false
+                #if DEBUG
+                try onLegacyImportStepForTesting?(.beforeVerification)
+                #endif
+                guard let verified = try readCurrentSnapshot() else { throw failure("导入提交丢失") }
+                let imported = verified.head
+                guard imported.id == generation, imported.lineage == lineage else {
+                    throw ConversationStoreError.storedGenerationChanged
+                }
                 let canonical = try decoder.decode(ConversationSnapshot.self, from: encoder.encode(snapshot))
                 guard verified.snapshot.conversations == canonical.conversations,
                       verified.snapshot.messagesByConversation == canonical.messagesByConversation else {
                     throw failure("旧存档导入核对失败")
                 }
                 committed = verified.snapshot; committedIndex = verified.index
-                generation = imported.id; didLoad = true
+                generation = imported.id
                 if !isReplica { try prepareInitialBackup(from: imported) }
+                didLoad = true
                 return legacyResult
             }
         }
-        let decoded = try decodeSnapshot(head)
+        let head = decoded.head
         var snapshot = decoded.snapshot
         committed = snapshot; committedIndex = decoded.index
-        generation = head.id; lineage = head.lineage ?? UUID(); didLoad = true
+        generation = head.id; lineage = head.lineage ?? UUID()
         if !isReplica, head.lineage == nil { try prepareInitialBackup(from: head) }
+        didLoad = true
         normalizeLoaded(&snapshot)
         return .loaded(snapshot)
     }
@@ -2481,11 +2767,14 @@ final class ConversationRecordDatabase {
     // One-time legacy/4978 upgrade work belongs to store initialization. Normal
     // restarts do not open or decode the backup until a small record update.
     private func prepareInitialBackup(from head: Generation) throws {
+        #if DEBUG
+        try beforeInitialBackupForTesting?()
+        #endif
         try execute("BEGIN IMMEDIATE")
         var didCommit = false
         defer { if !didCommit { try? execute("ROLLBACK") } }
         guard let current = try readGeneration(0), current.id == head.id,
-              current.lineage == head.lineage else { throw failure("初始化期间存档已被更新") }
+              current.lineage == head.lineage else { throw ConversationStoreError.storedGenerationChanged }
         try updateIndependentBackup(from: current)
         var aligned = current
         aligned.lineage = lineage
@@ -2645,7 +2934,7 @@ final class ConversationRecordDatabase {
         let currentHead = try readGeneration(0)
         guard (currentHead?.id ?? 0) == generation,
               currentHead?.lineage == nil || currentHead?.lineage == lineage else {
-            throw failure("存档已被另一实例更新，请重新载入")
+            throw ConversationStoreError.storedGenerationChanged
         }
         #if DEBUG
         let replicaStart = CFAbsoluteTimeGetCurrent()
@@ -2772,32 +3061,31 @@ final class ConversationRecordDatabase {
             try check(sqlite3_step(query))
         }
     }
+    private static let legacyGuardMarker = Data("{\"schemaVersion\":2,\"storage\":\"conversations_records.sqlite\"}".utf8)
+    private var legacyGuardURL: URL { directory.appendingPathComponent("conversations_v1.json") }
+
     private func installLegacyGuard() throws {
-        let url = directory.appendingPathComponent("conversations_v1.json")
-        let marker = Data("{\"schemaVersion\":2,\"storage\":\"conversations_records.sqlite\"}".utf8)
         // After initial installation do not read, hash or rewrite the legacy
         // file on every save. Ownership is checked by the database generation.
         if legacyGuardInstalled { return }
-        if !hasReusableLegacyGuard(at: url, marker: marker) {
-            try marker.write(to: url, options: [.atomic, .completeFileProtectionUnlessOpen])
-            guard try Data(contentsOf: url) == marker else { throw failure("旧版本保护写入失败") }
+        if !hasExactLegacyGuard(requireProtection: true) {
+            try Self.legacyGuardMarker.write(to: legacyGuardURL, options: [.atomic, .completeFileProtectionUnlessOpen])
+            guard try Data(contentsOf: legacyGuardURL) == Self.legacyGuardMarker else { throw failure("旧版本保护写入失败") }
         }
         legacyGuardInstalled = true
     }
-    private func hasReusableLegacyGuard(at url: URL, marker: Data) -> Bool {
-        // Reuse only the exact, protected regular file. Bound the read even if
-        // this path still contains a large legacy archive or changes size.
+    private func hasExactLegacyGuard(requireProtection: Bool) -> Bool {
+        let url = legacyGuardURL, marker = Self.legacyGuardMarker
+        // Bound the read even when a replacement is a large native archive.
         do {
             let attributes = try fileManager.attributesOfItem(atPath: url.path)
             guard attributes[.type] as? FileAttributeType == .typeRegular,
                   attributes[.size] as? NSNumber == NSNumber(value: marker.count),
-                  attributes[.protectionKey] as? FileProtectionType == .completeUnlessOpen else { return false }
+                  !requireProtection || attributes[.protectionKey] as? FileProtectionType == .completeUnlessOpen else { return false }
             let file = try FileHandle(forReadingFrom: url)
             defer { try? file.close() }
             return try file.read(upToCount: marker.count + 1) == marker
         } catch {
-            // A failed check must still take the original authoritative write
-            // path; its error prevents the primary transaction from advancing.
             return false
         }
     }

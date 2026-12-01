@@ -466,14 +466,14 @@ enum AssistantMessageInlineAction: String, Codable, CaseIterable, Identifiable, 
     static let defaultOrder: [Self] = [
         .copy,
         .regenerate,
-        .reaction,
+        .edit,
         .speech,
         .branch,
-        .edit,
+        .reaction,
         .more
     ]
 
-    static let defaultHidden: Set<Self> = [.branch, .edit]
+    static let defaultHidden: Set<Self> = [.branch, .reaction]
 
     var id: String { rawValue }
 

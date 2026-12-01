@@ -208,7 +208,6 @@ struct BottomToolsSheet: View {
     let onInstructionToggle: (UUID) -> Void
     let onWorldBookToggle: (UUID) -> Void
     let onAction: (BottomToolAction) -> Void
-    let isAttachmentHandoffActive: Bool
 
     @State private var isToolsSheetVisible = false
     @State private var contentHeights: [BottomToolsRoute: CGFloat] = [:]
@@ -219,7 +218,6 @@ struct BottomToolsSheet: View {
     @State private var isContextManagementConfirmationPresented = false
 
     private let detailDetent = PresentationDetent.fraction(0.82)
-    private let attachmentHandoffDetent = PresentationDetent.height(1)
 
     private var themeAction: Color {
         Color(uiColor: appModel.themeActionUIColor)
@@ -235,7 +233,6 @@ struct BottomToolsSheet: View {
         isToolsSheetVisible
             && appModel.isBottomToolsPresented
             && scenePhase == .active
-            && !isAttachmentHandoffActive
             && !isMCPSelectionPresented
             && !isSearchSettingsPresented
             && !isWorldBookSettingsPresented
@@ -274,17 +271,9 @@ struct BottomToolsSheet: View {
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
         .tint(themeAction)
         .accentColor(themeAction)
-        .presentationDetents(presentationDetents, selection: $selectedDetent)
-        // Once a system picker covers the tools, the parent sheet rests at the
-        // one-point handoff detent. Make only that detent background-interactive
-        // so its presentation backdrop is removed before the picker closes;
-        // the normal compact/detail sheet keeps the existing modal dimming.
-        .presentationBackgroundInteraction(
-            .enabled(upThrough: attachmentHandoffDetent)
-        )
+        .presentationDetents(availableDetents, selection: $selectedDetent)
         .presentationDragIndicator(.hidden)
         .presentationContentInteraction(.scrolls)
-        .allowsHitTesting(!isAttachmentHandoffActive)
         .onAppear {
             isToolsSheetVisible = true
             selectedDetent = preferredDetent(for: model.route)
@@ -292,13 +281,6 @@ struct BottomToolsSheet: View {
         }
         .onChange(of: allowsTransitionRefresh) { _, allowed in
             model.setTransitionRefreshEnabled(allowed)
-        }
-        .onChange(of: isAttachmentHandoffActive) { _, isActive in
-            withAnimation(.easeInOut(duration: 0.24)) {
-                selectedDetent = isActive
-                    ? attachmentHandoffDetent
-                    : preferredDetent(for: model.route)
-            }
         }
         .onChange(of: model.route) {
             withAnimation(.easeInOut(duration: 0.26)) {
@@ -315,7 +297,7 @@ struct BottomToolsSheet: View {
         }
         .onChange(of: preferredDetent(for: model.route)) { previous, preferred in
             // Follow content or window changes only while resting at the old preferred height.
-            guard selectedDetent == previous, !isAttachmentHandoffActive else { return }
+            guard selectedDetent == previous else { return }
             withAnimation(.easeInOut(duration: 0.26)) { selectedDetent = preferred }
         }
         .onChange(of: appModel.selectedConversationID) {
@@ -420,8 +402,8 @@ struct BottomToolsSheet: View {
     }
 
     private func handleAction(_ action: BottomToolAction) {
-        // Stop before presentation callbacks: attachment handoff state is
-        // published on the next turn, after a native picker can already open.
+        // Stop the navigation refresh request before an action dismisses or
+        // covers the tools sheet.
         model.stopTransitionRefresh()
         model.trigger(action)
         onAction(action)
@@ -458,16 +440,6 @@ struct BottomToolsSheet: View {
         // invalid-selection jump. Once the selection settles, the obsolete compact
         // height disappears and cannot be dragged to from the new route.
         [preferredDetent(for: model.route), selectedDetent, detailDetent]
-    }
-
-    private var presentationDetents: Set<PresentationDetent> {
-        guard isAttachmentHandoffActive else { return availableDetents }
-        // Keep the current detent available for the handoff frame, then let
-        // the selection animate to a one-point resting detent behind the
-        // system picker. The parent presenter stays alive, so the picker keeps
-        // the direct, fast presentation path without flashing the restored
-        // full-height tools sheet when it closes.
-        return [attachmentHandoffDetent, selectedDetent]
     }
 }
 

@@ -1,6 +1,160 @@
 {
   "sourceLanguage": "zh-Hans",
   "strings": {
+    "1 个聊天": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "1 chat"
+          }
+        }
+      }
+    },
+    "无归属的聊天": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Unassigned chats"
+          }
+        }
+      }
+    },
+    "删除本组全部": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Delete all in group"
+          }
+        }
+      }
+    },
+    "将删除「%@」中的 %@ 个聊天及其中的全部消息。": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "This will delete %2$@ chats in “%1$@” and all their messages."
+          }
+        }
+      }
+    },
+    "聊天文字": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Chat Text"
+          }
+        }
+      }
+    },
+    "字号、文字颜色": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Text size and colors"
+          }
+        }
+      }
+    },
+    "样式、背景色与动画": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Style, background color, and animation"
+          }
+        }
+      }
+    },
+    "我的消息": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "My Messages"
+          }
+        }
+      }
+    },
+    "助手回复": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Assistant Replies"
+          }
+        }
+      }
+    },
+    "思考内容": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Thinking"
+          }
+        }
+      }
+    },
+    "添加附件": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Add attachment"
+          }
+        }
+      }
+    },
+    "正在添加附件": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Adding attachments"
+          }
+        }
+      }
+    },
+    "无法添加这张图片，请重新选择。": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Could not add this image. Please select it again."
+          }
+        }
+      }
+    },
+    "未能保存这次编辑，请重试。": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Could not save your changes. Please try again."
+          }
+        }
+      }
+    },
     "附件": {
       "extractionState": "manual",
       "localizations": {
@@ -3573,13 +3727,13 @@
         }
       }
     },
-    "保持 4479 的默认排列；关闭的动作不会显示在助手回答下方。“更多”按钮也可以像其他按钮一样移动或隐藏。": {
+    "关闭的动作不会显示在助手回答下方。“更多”按钮也可以像其他按钮一样移动或隐藏。": {
       "extractionState": "manual",
       "localizations": {
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Keeps the default order from version 4479. Disabled actions are hidden below replies. More can be moved or hidden like other buttons."
+            "value": "Disabled actions are hidden below replies. More can be moved or hidden like other buttons."
           }
         }
       }
@@ -13646,6 +13800,17 @@
         }
       }
     },
+    "暂不支持预览此文件。": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Preview is unavailable for this file format."
+          }
+        }
+      }
+    },
     "暂不支持该 ZIP 压缩方式：%@": {
       "extractionState": "manual",
       "localizations": {
@@ -19698,6 +19863,17 @@
         }
       }
     },
+    "聊天存档已被另一实例更新，请重新载入": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Another instance updated the chat history. Reload it to continue."
+          }
+        }
+      }
+    },
     "聊天记录来自更高版本（schema %@），已停止用当前版本覆盖": {
       "extractionState": "manual",
       "localizations": {
@@ -21409,13 +21585,13 @@
         }
       }
     },
-    "请输入任意正整数。": {
+    "请输入 1 到 %@ 之间的整数。": {
       "extractionState": "manual",
       "localizations": {
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Enter a positive integer."
+            "value": "Enter an integer from 1 to %@."
           }
         }
       }
@@ -23859,13 +24035,13 @@
         }
       }
     },
-    "限制单次回答的最大输出 Token 数；点按右侧数值可以输入任意正整数。": {
+    "每次回复最多可设置 %@ 个输出 Token，实际可用上限取决于模型。": {
       "extractionState": "manual",
       "localizations": {
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Limit output tokens per reply. Tap the value on the right to enter any positive integer."
+            "value": "Set up to %@ output tokens per reply. The model may support fewer."
           }
         }
       }
@@ -24103,6 +24279,34 @@
           "stringUnit": {
             "state": "translated",
             "value": "Budget preset"
+          }
+        }
+      }
+    },
+    "系统快速查看": {
+      "extractionState": "manual",
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "系统快速查看"
+          }
+        },
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Quick Look"
+          }
+        }
+      }
+    },
+    "预览文件": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Preview File"
           }
         }
       }

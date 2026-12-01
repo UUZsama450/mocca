@@ -2,6 +2,13 @@ import Foundation
 import Observation
 import UIKit
 
+/// Display-only provenance for an incoming reasoning suffix. Never written to chat history.
+struct ReasoningTextArrival {
+    let segmentID: UUID
+    let previousSourceLength: Int
+    let receivedAt: TimeInterval
+}
+
 /// One canonical message dictionary with independently observable conversation
 /// entries. Bulk consumers use value snapshots, including restore rollback.
 @MainActor
@@ -141,6 +148,23 @@ struct ComposerAttachmentItem: Identifiable {
     init(attachment: MessageAttachment) {
         id = attachment.id
         self.attachment = attachment
+    }
+}
+
+@MainActor @Observable final class MessageEditDraft {
+    let original: ChatMessage
+    var text: String
+    var attachments: [MessageAttachment]
+    var importTask: Task<Void, Never>?
+    var errorMessage: String?
+    let duplicateFiles = DuplicateFileConfirmation()
+    let largeFiles = LargeFileConfirmation()
+    @ObservationIgnored var isSending = false
+
+    init(_ message: ChatMessage) {
+        original = message
+        text = message.text
+        attachments = message.attachments
     }
 }
 
@@ -409,6 +433,20 @@ private final class ConversationStoreSaveExecutor: @unchecked Sendable {
     func loadSynchronously() throws -> ConversationStore.LoadResult {
         try queue.sync {
             try store.load()
+        }
+    }
+
+    func reclaimStoredFiles(_ names: Set<String>) -> AttachmentStore.ReclaimResult {
+        guard !names.isEmpty else { return .init() }
+        return queue.sync {
+            var result = AttachmentStore.ReclaimResult()
+            guard latchedFailureDescription == nil else { return result }
+            // Optional maintenance. An unavailable or inconsistent replica leaves
+            // the files intact and never blocks subsequent conversation saves.
+            try? store.withRemovableAttachmentFiles(names) {
+                result = AttachmentStore.removeStoredFiles(named: $0)
+            }
+            return result
         }
     }
 
@@ -773,6 +811,13 @@ struct OpenAICacheRecoveryRequest {
     let context: Context
 }
 
+enum SettingsEntryPoint: Hashable, Identifiable {
+    case overview
+    case assistantManagement
+
+    var id: Self { self }
+}
+
 @MainActor
 @Observable
 final class AppModel {
@@ -878,10 +923,15 @@ final class AppModel {
     private(set) var pendingContextManagementConfirmation: ContextManagementConfirmation?
     var isProviderSettingsPresented = false
     var isModelSelectorPresented = false
+    var messageImagePreview: MessageImagePreviewPresentation?
     var isFirstRunModelSetupPresented = false
     var isModelSetupTriggeredBySend = false
     var isAssistantSelectorPresented = false
-    var isSettingsPresented = false
+    var settingsEntryPoint: SettingsEntryPoint?
+    var isSettingsPresented: Bool {
+        get { settingsEntryPoint != nil }
+        set { settingsEntryPoint = newValue ? (settingsEntryPoint ?? .overview) : nil }
+    }
     var isFavoritesPresented = false
     var isCalendarPresented = false
     var appearanceMode: AppearanceMode
@@ -892,13 +942,11 @@ final class AppModel {
     var mcpRequestTimeoutSeconds: Int
     private(set) var pendingToolApproval: MCPApprovalRequest?
     let largeFileConfirmation = LargeFileConfirmation()
-    private(set) var pendingDuplicateFileDecision: DuplicateFileDecisionRequest?
+    let duplicateFiles = DuplicateFileConfirmation()
     private enum BottomToolsEntry {
         case menu, editGroup, newGroup
     }
 
-    @ObservationIgnored private var isDismissingToolsAfterPicker = false
-    @ObservationIgnored private var pendingToolsEntry: (entry: BottomToolsEntry, conversationID: UUID)?
     var isBottomToolsPresented = false
     var isErrorPresented = false
     var errorMessage = ""
@@ -961,6 +1009,7 @@ final class AppModel {
     // With stream output disabled, reasoning/tools/usage remain unpublished
     // until completion, but still participate in recovery checkpoints.
     @ObservationIgnored private var bufferedStreamingMetadataByMessageID: [UUID: ChatMessage] = [:]
+    @ObservationIgnored private(set) var reasoningArrivals: [UUID: ReasoningTextArrival] = [:]
     @ObservationIgnored private var streamDisplayTasksByMessageID: [UUID: Task<Void, Never>] = [:]
     @ObservationIgnored private var streamDisplayBatchCharactersByMessageID: [UUID: Int] = [:]
     // Provider delivery and the authoritative raw buffer stay live while an
@@ -997,9 +1046,16 @@ final class AppModel {
     @ObservationIgnored private var interactionPersistenceTask: Task<Void, Never>?
     @ObservationIgnored private var mcpRefreshRequestIDs: [UUID: UUID] = [:]
     @ObservationIgnored private var pendingToolApprovalContinuation: CheckedContinuation<ToolApprovalDecision, Never>?
-    @ObservationIgnored private var pendingDuplicateFileDecisionContinuation: CheckedContinuation<Bool, Never>?
+    @ObservationIgnored private var openMessageEdits: [ObjectIdentifier: MessageEditDraft] = [:]
+    @ObservationIgnored private var stagedFileImports: [UUID: MessageAttachment] = [:]
     @ObservationIgnored private var pendingFileImportBatches: [PendingFileImportBatch] = []
     @ObservationIgnored private var pendingFileImportTask: Task<Void, Never>?
+    // All models use the same attachment directory. MainActor owns this count
+    // until each TXT is published in its draft or its preparation is unwound.
+    private static var preparingPastedTextCount = 0
+    #if DEBUG
+    @ObservationIgnored var didPreparePastedTextForTesting: (@MainActor (MessageAttachment) async -> Void)?
+    #endif
     @ObservationIgnored private var conversationStore: ConversationStore?
     @ObservationIgnored private var conversationStoreSaveExecutor: ConversationStoreSaveExecutor?
     @ObservationIgnored private var conversationPersistenceState: ConversationPersistenceState
@@ -1074,11 +1130,7 @@ final class AppModel {
         lastPersistedConversationIDs = Set(
             loadedSnapshot?.conversations.map(\.id) ?? []
         )
-        lastPersistedMessageIDs = Set(
-            loadedSnapshot?.messagesByConversation.values
-                .flatMap { $0 }
-                .map(\.id) ?? []
-        )
+        lastPersistedMessageIDs = loadedSnapshot?.messageIDSet ?? []
         let needsInitialSave: Bool
 
         if let snapshot = loadedSnapshot, !snapshot.conversations.isEmpty {
@@ -1308,7 +1360,8 @@ final class AppModel {
             if loadedPrimarySnapshotAuthoritatively {
                 logAttachmentReclaimResult(
                     AttachmentStore.reclaimUnreferencedFiles(
-                        referencedBy: messagesByConversation
+                        referencedBy: messagesByConversation,
+                        removing: reclaimStoredAttachmentFiles
                     ),
                     context: "launch"
                 )
@@ -1590,11 +1643,7 @@ final class AppModel {
             lastPersistedConversationIDs = Set(
                 loadedSnapshot.conversations.map(\.id)
             )
-            lastPersistedMessageIDs = Set(
-                loadedSnapshot.messagesByConversation.values
-                    .flatMap { $0 }
-                    .map(\.id)
-            )
+            lastPersistedMessageIDs = loadedSnapshot.messageIDSet
             // The successful lane-confined reload is the authority boundary
             // for every save outcome prepared before it. Reset the executor's
             // fail-closed latch only after the in-memory baseline is rebuilt.
@@ -1666,11 +1715,13 @@ final class AppModel {
                 let hasPreparingImages = composerPacketsByConversation.values.contains {
                     $0.attachmentItems.contains { $0.attachment == nil && !$0.didFail }
                 }
-                if !didRecoverFromBackup && !hasPreparingImages {
+                if !didRecoverFromBackup && !hasPreparingImages && openMessageEdits.isEmpty
+                    && pendingFileImportTask == nil && Self.preparingPastedTextCount == 0 {
                     logAttachmentReclaimResult(
                         AttachmentStore.reclaimUnreferencedFiles(
                             referencedBy: messagesByConversation,
-                            retaining: composerPacketsByConversation.values.flatMap(\.attachments)
+                            retaining: composerPacketsByConversation.values.flatMap(\.attachments),
+                            removing: reclaimStoredAttachmentFiles
                         ),
                         context: "reload"
                     )
@@ -4103,21 +4154,7 @@ final class AppModel {
         continuation?.resume(returning: result)
     }
 
-    private func requestDuplicateFileDecision(fileName: String) async -> Bool {
-        await withCheckedContinuation { continuation in
-            pendingDuplicateFileDecisionContinuation = continuation
-            pendingDuplicateFileDecision = DuplicateFileDecisionRequest(
-                id: UUID(),
-                fileName: fileName
-            )
-        }
-    }
 
-    func resolveDuplicateFileDecision(useExisting: Bool) {
-        pendingDuplicateFileDecision = nil
-        pendingDuplicateFileDecisionContinuation?.resume(returning: useExisting)
-        pendingDuplicateFileDecisionContinuation = nil
-    }
 
     func mcpToolDefinitions(for assistant: AssistantProfile, supportsTools: Bool) -> [[String: Any]] {
         guard supportsTools else { return [] }
@@ -7365,10 +7402,6 @@ final class AppModel {
     }
 
     private func presentBottomTools(_ entry: BottomToolsEntry) {
-        if isDismissingToolsAfterPicker {
-            pendingToolsEntry = (entry, selectedConversationID)
-            return
-        }
         bottomTools.reset()
         if entry != .newGroup, let conversation = selectedConversation, conversation.groupAssistantIDs.count >= 2 {
             bottomTools.selectedAssistantIDs = Set(conversation.groupAssistantIDs.compactMap(UUID.init(uuidString:)))
@@ -7382,27 +7415,11 @@ final class AppModel {
         isBottomToolsPresented = true
     }
 
-    func dismissBottomToolsAfterPicker() {
-        guard isBottomToolsPresented else { return }
-        // The one-point parent can still be onscreen after its binding becomes false.
-        isDismissingToolsAfterPicker = true
-        isBottomToolsPresented = false
-    }
-
-    func bottomToolsDidDismiss() {
-        isDismissingToolsAfterPicker = false
-        let pending = pendingToolsEntry
-        pendingToolsEntry = nil
-        if let pending, pending.conversationID == selectedConversationID {
-            presentBottomTools(pending.entry)
-        }
-    }
-
     func routeBottomToolAction(_ action: BottomToolAction) {
         switch action {
         case .camera, .photos, .uploadFile:
-            // Attachment presenters are owned by BottomToolsPresentationHost
-            // so they can open directly above the current tools sheet.
+            // The root presentation modifier closes the tools before opening
+            // the system attachment picker.
             break
         case .clearContext, .compressContext:
             requestContextManagementConfirmation(for: action)
@@ -7555,7 +7572,12 @@ final class AppModel {
                   !Task.isCancelled, canCommit(),
                   conversations.contains(where: { $0.id == conversationID }) else { return false }
         }
+        Self.preparingPastedTextCount += 1
+        defer { Self.preparingPastedTextCount -= 1 }
         var attachment = try await AttachmentStore.savePastedText(text)
+        #if DEBUG
+        await didPreparePastedTextForTesting?(attachment)
+        #endif
         if oversized { attachment.metadata[AttachmentStore.largeContentApprovedMetadataKey] = "true" }
         guard !Task.isCancelled,
               conversations.contains(where: { $0.id == conversationID }),
@@ -7581,69 +7603,108 @@ final class AppModel {
     private func processPendingFileImportBatches() async {
         while !pendingFileImportBatches.isEmpty {
             let batch = pendingFileImportBatches.removeFirst()
-            var staged: [MessageAttachment] = []
-            for url in batch.urls {
-                if let attachment = await preparePendingFile(url, for: batch.conversationID) {
-                    staged.append(attachment)
-                }
-            }
-            let stagedSnapshot = staged
-            let oversizedIDs: Set<UUID> = largeFileConfirmation.isEnabled ? await Task.detached(priority: .userInitiated) {
-                Set(stagedSnapshot.compactMap { attachment -> UUID? in
-                    guard attachment.metadata[AttachmentStore.largeContentApprovedMetadataKey] != "true" else { return nil }
-                    if LargeFilePolicy.exceedsByteLimit(attachment.byteCount ?? 0) { return attachment.id }
-                    guard attachment.kind == .file,
-                          (attachment.byteCount ?? Int64.max) > Int64(LargeFilePolicy.characterThreshold),
-                          let text = AttachmentStore.readTextContent(of: attachment),
-                          LargeFilePolicy.needsConfirmation(text) else { return nil }
-                    return attachment.id
-                })
-            }.value : []
-            let names = staged.filter { oversizedIDs.contains($0.id) }.map { $0.fileName ?? "未命名" }
-            let accepted = names.isEmpty ? true : await largeFileConfirmation.confirm(names: names, includesLargeFile: staged.contains { oversizedIDs.contains($0.id) && LargeFilePolicy.exceedsByteLimit($0.byteCount ?? 0) })
-            guard accepted, !Task.isCancelled,
-                  conversations.contains(where: { $0.id == batch.conversationID }) else {
-                for attachment in staged { deleteAttachmentIfUnreferenced(attachment) }
-                continue
-            }
-            for index in staged.indices where oversizedIDs.contains(staged[index].id) {
-                staged[index].metadata[AttachmentStore.largeContentApprovedMetadataKey] = "true"
-            }
-            for attachment in staged { appendComposerAttachment(attachment, for: batch.conversationID) }
+            await importFiles(batch.urls, for: batch.conversationID)
         }
         pendingFileImportTask = nil
     }
 
-    private func preparePendingFile(_ url: URL, for conversationID: UUID) async -> MessageAttachment? {
-        guard conversations.contains(where: { $0.id == conversationID }) else { return nil }
-        guard let inspection = await AttachmentStore.inspectFileForImport(
-            from: url,
-            existingAttachments: locallyStoredAttachmentCandidates()
-        ) else {
-            presentError(L10n.format("无法读取文件“%@”", [url.lastPathComponent]))
-            return nil
-        }
+    func beginMessageEdit(_ message: ChatMessage) -> MessageEditDraft {
+        let draft = MessageEditDraft(message)
+        openMessageEdits[ObjectIdentifier(draft)] = draft
+        return draft
+    }
 
-        guard conversations.contains(where: { $0.id == conversationID }) else { return nil }
-        let useExisting: Bool
-        if inspection.duplicate != nil {
-            useExisting = await requestDuplicateFileDecision(fileName: inspection.fileName)
-        } else {
-            useExisting = false
+    func endMessageEdit(_ draft: MessageEditDraft, saved: Bool = false) {
+        guard openMessageEdits.removeValue(forKey: ObjectIdentifier(draft)) != nil else { return }
+        draft.importTask?.cancel()
+        if !saved {
+            let originalIDs = Set(draft.original.attachments.map(\.id))
+            deleteUnreferencedAttachments(draft.attachments.filter { !originalIDs.contains($0.id) })
         }
-        let attachment = await Task.detached(priority: .userInitiated) {
-            if useExisting, let duplicate = inspection.duplicate {
-                return AttachmentStore.reuseFile(from: duplicate, inspection: inspection)
+    }
+
+    func removeAttachment(_ attachment: MessageAttachment, from draft: MessageEditDraft) {
+        draft.attachments.removeAll { $0.id == attachment.id }
+        if !draft.original.attachments.contains(where: { $0.id == attachment.id }) {
+            deleteUnreferencedAttachments([attachment])
+        }
+    }
+
+    func importFiles(_ urls: [URL], into draft: MessageEditDraft) async {
+        await importFiles(urls, for: draft.original.conversationID, draft: draft)
+    }
+
+    /// Keep staged files referenced through the instant their destination adopts them.
+    private func importFiles(_ urls: [URL], for conversationID: UUID, draft: MessageEditDraft? = nil) async {
+        func isDestinationAvailable() -> Bool {
+            guard !Task.isCancelled, conversations.contains(where: { $0.id == conversationID }) else { return false }
+            guard let draft else { return true }
+            return openMessageEdits[ObjectIdentifier(draft)] != nil
+        }
+        func reportFailure(_ name: String) {
+            let message = L10n.format("无法读取文件“%@”", [name])
+            if let draft { draft.errorMessage = message } else { presentError(message) }
+        }
+        guard !urls.isEmpty, isDestinationAvailable() else { return }
+        var candidates = locallyStoredAttachmentCandidates()
+        var staged: [MessageAttachment] = []
+        func releaseStaging() {
+            for attachment in staged { stagedFileImports.removeValue(forKey: attachment.id) }
+        }
+        for url in urls {
+            guard isDestinationAvailable() else { break }
+            guard let inspection = await AttachmentStore.inspectFileForImport(
+                from: url, existingAttachments: candidates
+            ) else {
+                if isDestinationAvailable() { reportFailure(url.lastPathComponent) }
+                continue
             }
-            return AttachmentStore.importFile(from: inspection.sourceURL,
-                contentSHA256: inspection.contentSHA256)
-        }.value
-
-        guard let attachment else {
-            presentError(L10n.format("无法读取文件“%@”", [inspection.fileName]))
-            return nil
+            guard isDestinationAvailable() else { break }
+            let decisions = draft?.duplicateFiles ?? duplicateFiles
+            let useExisting = inspection.duplicate != nil ? await decisions.useExisting(fileName: inspection.fileName) : false
+            guard isDestinationAvailable() else { break }
+            let attachment = await Task.detached(priority: .userInitiated) { () -> MessageAttachment? in
+                if useExisting, let duplicate = inspection.duplicate,
+                   let reused = AttachmentStore.reuseFile(from: duplicate, inspection: inspection) { return reused }
+                return AttachmentStore.importFile(from: inspection.sourceURL, contentSHA256: inspection.contentSHA256)
+            }.value
+            if let attachment {
+                candidates.append(attachment)
+                staged.append(attachment)
+                stagedFileImports[attachment.id] = attachment
+            } else if isDestinationAvailable() {
+                reportFailure(inspection.fileName)
+            }
         }
-        return attachment
+        let confirmation = draft?.largeFiles ?? largeFileConfirmation
+        let stagedSnapshot = staged
+        let oversizedIDs: Set<UUID> = confirmation.isEnabled ? await Task.detached(priority: .userInitiated) {
+            Set(stagedSnapshot.compactMap { attachment -> UUID? in
+                guard attachment.metadata[AttachmentStore.largeContentApprovedMetadataKey] != "true" else { return nil }
+                if LargeFilePolicy.exceedsByteLimit(attachment.byteCount ?? 0) { return attachment.id }
+                guard attachment.kind == .file,
+                      (attachment.byteCount ?? Int64.max) > Int64(LargeFilePolicy.characterThreshold),
+                      let text = AttachmentStore.readTextContent(of: attachment),
+                      LargeFilePolicy.needsConfirmation(text) else { return nil }
+                return attachment.id
+            })
+        }.value : []
+        let names = staged.filter { oversizedIDs.contains($0.id) }.map { $0.fileName ?? "未命名" }
+        let accepted = names.isEmpty ? true : await confirmation.confirm(names: names, includesLargeFile: staged.contains { oversizedIDs.contains($0.id) && LargeFilePolicy.exceedsByteLimit($0.byteCount ?? 0) })
+        guard accepted, isDestinationAvailable() else {
+            releaseStaging()
+            deleteUnreferencedAttachments(staged)
+            return
+        }
+        for index in staged.indices where oversizedIDs.contains(staged[index].id) {
+            staged[index].metadata[AttachmentStore.largeContentApprovedMetadataKey] = "true"
+        }
+        if let draft {
+            draft.attachments.append(contentsOf: staged)
+        } else {
+            for attachment in staged { appendComposerAttachment(attachment, for: conversationID) }
+        }
+        releaseStaging()
     }
 
     @discardableResult
@@ -7680,10 +7741,9 @@ final class AppModel {
 
     private func locallyStoredAttachmentCandidates() -> [MessageAttachment] {
         var attachmentsByStorageReference: [String: MessageAttachment] = [:]
-        let attachments = messagesByConversation.values
-            .flatMap { $0 }
-            .flatMap(\.attachments)
+        let attachments = messagesByConversation.values.flatMap { $0.flatMap(\.attachments) }
             + composerPacketsByConversation.values.flatMap(\.attachments)
+            + openMessageEdits.values.flatMap(\.attachments) + stagedFileImports.values
         for attachment in attachments {
             guard let storageReference = AttachmentStore.persistedLocalReference(
                 for: attachment.localURL
@@ -7694,24 +7754,36 @@ final class AppModel {
     }
 
     private func deleteAttachmentIfUnreferenced(_ attachment: MessageAttachment) {
-        guard let storageReference = AttachmentStore.persistedLocalReference(
-            for: attachment.localURL
-        ) else { return }
-        let isReferencedByMessage = messagesByConversation.values
-            .flatMap { $0 }
-            .flatMap(\.attachments)
-            .contains {
-                AttachmentStore.persistedLocalReference(for: $0.localURL)
-                    == storageReference
+        deleteUnreferencedAttachments([attachment])
+    }
+
+    private func deleteUnreferencedAttachments(_ candidates: [MessageAttachment]) {
+        // A file import may already have selected a duplicate on disk without
+        // publishing it in a draft yet. A later sweep can reclaim it safely.
+        guard !candidates.isEmpty, pendingFileImportTask == nil,
+              !openMessageEdits.values.contains(where: { $0.importTask != nil }) else { return }
+        var unused = Set(candidates.compactMap { AttachmentStore.persistedLocalReference(for: $0.localURL) })
+        func retainFiles(_ attachments: [MessageAttachment]) {
+            for item in attachments {
+                if let name = AttachmentStore.persistedLocalReference(for: item.localURL) { unused.remove(name) }
             }
-        let isReferencedByComposer = composerPacketsByConversation.values
-            .flatMap(\.attachments)
-            .contains {
-                AttachmentStore.persistedLocalReference(for: $0.localURL)
-                    == storageReference
+        }
+        for draft in openMessageEdits.values { retainFiles(draft.attachments) }
+        retainFiles(Array(stagedFileImports.values))
+        for packet in composerPacketsByConversation.values { retainFiles(packet.attachments) }
+        for rows in messagesByConversation.values {
+            for row in rows {
+                if unused.isEmpty { return }
+                retainFiles(row.attachments)
             }
-        guard !isReferencedByMessage, !isReferencedByComposer else { return }
-        AttachmentStore.delete(attachment)
+        }
+        _ = reclaimStoredAttachmentFiles(unused)
+    }
+
+    private func reclaimStoredAttachmentFiles(_ names: Set<String>) -> AttachmentStore.ReclaimResult {
+        guard Self.preparingPastedTextCount == 0, conversationPersistenceIsReady,
+              !conversationStoreShouldPreserveExistingBackup else { return .init() }
+        return conversationStoreSaveExecutor?.reclaimStoredFiles(names) ?? .init()
     }
 
     func consumeUserBubbleSendAnimation(_ requestID: UUID) {
@@ -8071,46 +8143,64 @@ final class AppModel {
     }
 
     @discardableResult
-    func editMessage(_ id: UUID, text: String, sendAfterSave: Bool = false, keepUnchangedUserVersion: Bool = false) -> UUID? {
+    func editMessage(_ id: UUID, text: String, attachments: [MessageAttachment]? = nil, sendAfterSave: Bool = false, keepUnchangedUserVersion: Bool = false) -> UUID? {
         let cleaned = text.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !cleaned.isEmpty,
-              let location = messageLocation(for: id),
+        guard let location = messageLocation(for: id),
               !isMessageStreaming(id) else { return nil }
 
         pauseUserBatch(for: location.conversationID)
 
         var messages = conversationMessageStore[location.conversationID, default: []]
         guard messages.indices.contains(location.index) else { return nil }
-        if keepUnchangedUserVersion, messages[location.index].role == .user,
-           messages[location.index].isPendingUserSend != true, messages[location.index].text == cleaned {
+        let original = messages[location.index]
+        let updatedAttachments = attachments ?? original.attachments
+        guard !cleaned.isEmpty || !updatedAttachments.isEmpty else { return nil }
+        let attachmentsChanged = attachments != nil && updatedAttachments != original.attachments
+        let contentChanged = cleaned != original.text || attachmentsChanged
+        if keepUnchangedUserVersion, original.role == .user, original.isPendingUserSend != true, !contentChanged {
             if sendAfterSave { sendEditedMessage(id) }
             return id
         }
         let previousSummaryInput = conversationSummaryInputSnapshot(
-            conversationID: location.conversationID,
-            rawMessages: messages
+            conversationID: location.conversationID, rawMessages: messages
         )
-        let original = messages[location.index]
-        let role = original.role
-        if role == .user, original.isPendingUserSend != true, cleaned != original.text {
+        let previousConversations = conversations
+        let previousRows = messages
+        let versionsUser = original.role == .user && original.isPendingUserSend != true && contentChanged
+        if versionsUser || (original.role == .assistant && attachmentsChanged) {
             guard !isConversationStreaming(location.conversationID),
                   let conversationIndex = conversations.firstIndex(where: { $0.id == location.conversationID })
             else { return nil }
             let projection = selectedMessageProjection(for: location.conversationID)
             guard projection.contains(where: { $0.message.id == id }) else { return nil }
-            let previousConversations = conversations
-            let previousRows = messages
             let key = original.versionGroupKey
-            messages[location.index].isUserEditVersion = true
+            if versionsUser { messages[location.index].isUserEditVersion = true }
             let version = (messages.lazy.filter { $0.versionGroupKey == key }.map(\.version).max() ?? 0) + 1
             var edited = ChatMessage(
-                conversationID: original.conversationID, role: .user, text: cleaned,
+                conversationID: original.conversationID, role: original.role, text: cleaned,
                 createdAt: original.createdAt, sentTimeZoneOffsetSeconds: original.sentTimeZoneOffsetSeconds,
-                userSendBatchID: original.userSendBatchID, attachments: original.attachments,
-                historicalImagesCollapsed: original.historicalImagesCollapsed, modelID: original.modelID,
-                providerID: original.providerID, versionGroupID: key, version: version
+                status: original.status, replySegmentation: original.replySegmentation,
+                userSendBatchID: original.userSendBatchID, interruptionReason: original.interruptionReason,
+                parts: original.parts, reasoningSegments: original.reasoningSegments,
+                attachments: updatedAttachments, historicalImagesCollapsed: original.historicalImagesCollapsed,
+                toolEvents: original.toolEvents,
+                modelID: original.modelID, providerID: original.providerID,
+                groupID: versionsUser ? nil : original.groupID,
+                versionGroupID: key, version: version, isUserEditVersion: versionsUser ? true : nil
             )
-            edited.isUserEditVersion = true
+            edited.parts.removeAll { $0.kind == .usage }
+            if attachmentsChanged, edited.parts.contains(where: { $0.kind == .attachment }) {
+                let retained = Set(updatedAttachments.map(\.id))
+                edited.parts.removeAll { $0.kind == .attachment && $0.attachmentID.map(retained.contains) == false }
+            }
+            if cleaned != original.text {
+                edited.parts = Self.rebuiltParts(for: edited)
+                if let segmentation = edited.replySegmentation, segmentation.isEnabled {
+                    var scanner = ReplySegmentScanner(maximumSegments: segmentation.maximumSegments)
+                    scanner.advance(through: cleaned)
+                    edited.replySegmentation = scanner.segmentation
+                }
+            }
             messages.append(edited)
             conversationMessageStore[location.conversationID] = messages
             conversations[conversationIndex].versionSelections[key] = version
@@ -8127,13 +8217,19 @@ final class AppModel {
             return edited.id
         }
         messages[location.index].text = cleaned
+        messages[location.index].attachments = updatedAttachments
         if let segmentation = messages[location.index].replySegmentation, segmentation.isEnabled {
             var scanner = ReplySegmentScanner(maximumSegments: segmentation.maximumSegments)
             scanner.advance(through: cleaned)
             messages[location.index].replySegmentation = scanner.segmentation
         }
         messages[location.index].updatedAt = .now
-        messages[location.index].parts = [MessagePart(kind: .text, text: cleaned)]
+        if cleaned != original.text {
+            messages[location.index].parts = Self.rebuiltParts(for: messages[location.index])
+        } else if attachmentsChanged, messages[location.index].parts.contains(where: { $0.kind == .attachment }) {
+            let retained = Set(updatedAttachments.map(\.id))
+            messages[location.index].parts.removeAll { $0.kind == .attachment && $0.attachmentID.map(retained.contains) == false }
+        }
         conversationMessageStore[location.conversationID] = messages
         let affectedAssistantIDs =
             invalidateConversationDerivedMemoryAfterTranscriptMutation(
@@ -8141,12 +8237,16 @@ final class AppModel {
                 previousInput: previousSummaryInput
             )
         touchConversation(location.conversationID)
-        let didPersist = saveImmediately()
-        if didPersist {
-            requestTranscriptMutationRefreshes(affectedAssistantIDs)
+        guard saveImmediately() else {
+            conversations = previousConversations
+            conversationMessageStore[location.conversationID] = previousRows
+            return nil
         }
-
-        guard didPersist else { return nil }
+        requestTranscriptMutationRefreshes(affectedAssistantIDs)
+        if attachmentsChanged {
+            let kept = Set(updatedAttachments.map(\.id))
+            deleteUnreferencedAttachments(original.attachments.filter { !kept.contains($0.id) })
+        }
         if sendAfterSave { sendEditedMessage(id) }
         return id
     }
@@ -9155,7 +9255,7 @@ final class AppModel {
             systemPrompt: finalSystemPrompt,
             temperature: assistant.temperature,
             topP: assistant.topP,
-            maxTokens: assistant.maxTokens,
+            maxTokens: assistant.maxTokens.map { min($0, provider.maximumAssistantOutputTokens(for: selection.modelID)) },
             thinkingBudget: assistant.thinkingBudget,
             tools: toolDefs.isEmpty ? nil : toolDefs,
             builtInSearch: hasBuiltInSearch,
@@ -9427,6 +9527,7 @@ final class AppModel {
             preparedStreamingPayloads.removeValue(forKey: messageID)
             replyPersistenceProgress.removeValue(forKey: messageID)
             bufferedStreamingMetadataByMessageID.removeValue(forKey: messageID)
+            reasoningArrivals.removeValue(forKey: messageID)
             clearStreamingDisplayState(for: messageID)
             rawStreamingTextByMessageID.removeValue(forKey: messageID)
             pendingImageRequestsByMessageID.removeValue(forKey: messageID)
@@ -10106,13 +10207,22 @@ final class AppModel {
             )
             return
         case .reasoning(let chunk):
+            guard !chunk.isEmpty else { return }
             mergeBufferedStreamingMetadata(into: &conversationMessages[index])
+            let previousLength: Int
             if let lastSegment = conversationMessages[index].reasoningSegments.indices.last,
                conversationMessages[index].reasoningSegments[lastSegment].finishedAt == nil {
+                previousLength = conversationMessages[index].reasoningSegments[lastSegment].text.utf16.count
                 conversationMessages[index].reasoningSegments[lastSegment].text.append(chunk)
             } else {
+                previousLength = 0
                 conversationMessages[index].reasoningSegments.append(
                     ReasoningSegment(text: chunk, startedAt: .now)
+                )
+            }
+            if publishesContent, let segmentID = conversationMessages[index].reasoningSegments.last?.id {
+                reasoningArrivals[messageID] = ReasoningTextArrival(
+                    segmentID: segmentID, previousSourceLength: previousLength, receivedAt: CACurrentMediaTime()
                 )
             }
         case .usage(let streamUsage):
@@ -12336,6 +12446,7 @@ final class AppModel {
                 preparedStreamingPayloads.removeValue(forKey: messageID)
                 replyPersistenceProgress.removeValue(forKey: messageID)
                 bufferedStreamingMetadataByMessageID.removeValue(forKey: messageID)
+                reasoningArrivals.removeValue(forKey: messageID)
             }
             if !defersPersistence,
                let messageID = resolvedMessageID,

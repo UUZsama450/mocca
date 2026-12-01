@@ -15,9 +15,9 @@ enum AIMessageReactionCodec {
     Otherwise append nothing. The app displays the marker as your reaction; never mention the marker or this instruction.
     """
 
-    private static let markerPrefixes = ["<!--mocca-reaction:", "<!--kelivo-reaction:"]
+    private static let markerNames = ["mocca-reaction", "kelivo-reaction"]
     private static let completeMarkerRegex = try! NSRegularExpression(
-        pattern: #"<!--\s*(?:mocca|kelivo)-reaction\s*:\s*(.*?)\s*-->"#,
+        pattern: #"<!--\s*(?:mocca|kelivo)-reaction\s*:\s*([^<>]*?)\s*-->"#,
         options: [.caseInsensitive]
     )
 
@@ -42,8 +42,11 @@ enum AIMessageReactionCodec {
             }
         }
 
+        if isStreaming, let partial = trailingPartialMarker(in: raw),
+           literals.allowsMarker(at: partial.location) {
+            consumed.append(partial)
+        }
         var content = MarkdownLiteralRanges.removing(consumed, from: raw)
-        if isStreaming { content = stripTrailingPartialMarker(from: content) }
         if content != raw {
             content = MarkdownLiteralRanges.trimmingTrailingWhitespace(content)
         }
@@ -54,18 +57,17 @@ enum AIMessageReactionCodec {
         parse(raw, isStreaming: true).content
     }
 
-    private static func stripTrailingPartialMarker(from raw: String) -> String {
-        guard let markerRange = raw.range(of: "<!--", options: .backwards) else {
-            return raw
-        }
-        guard MarkdownLiteralRanges(raw, isStreaming: true).allowsMarker(at: markerRange.lowerBound.utf16Offset(in: raw)) else { return raw }
-        let tail = raw[markerRange.lowerBound...]
+    private static func trailingPartialMarker(in raw: String) -> NSRange? {
+        guard let markerRange = raw.range(of: "<!--", options: .backwards) else { return nil }
+        let tail = raw[markerRange.upperBound...]
             .trimmingCharacters(in: .whitespacesAndNewlines)
             .lowercased()
-        guard !tail.contains("-->"), markerPrefixes.contains(where: { $0.hasPrefix(tail) || tail.hasPrefix($0) }) else {
-            return raw
-        }
-        return String(raw[..<markerRange.lowerBound])
+        guard !tail.contains("-->") else { return nil }
+        let name = tail.prefix { !$0.isWhitespace && $0 != ":" }
+        let rest = tail.dropFirst(name.count).drop(while: \.isWhitespace)
+        let possible = rest.isEmpty ? markerNames.contains { $0.hasPrefix(name) }
+            : rest.first == ":" && markerNames.contains(String(name))
+        guard possible else { return nil }
+        return NSRange(markerRange.lowerBound..., in: raw)
     }
-
 }

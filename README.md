@@ -46,7 +46,7 @@ Chats and attachments are stored locally. Requests send the data needed for the 
 
 ## Download
 
-The **1.0.11 (5372)** source release supports iPhone and iPad. [Source hashes](docs/SOURCE_5372_SHA256.json) · [Build instructions](docs/BUILD_CONFIGURATION.md). The [App Store edition](https://apps.apple.com/us/app/mocca-ai-chat/id6807043522) follows Apple’s review and release schedule. An older, self-signed IPA preview is available under [1.0.5 (5237)](docs/RELEASE_1.0.5_5237.md).
+The source on `main` is **1.0.11 (5396)** for iPhone and iPad. [Source hashes](docs/SOURCE_5396_SHA256.json) · [Build instructions](docs/BUILD_CONFIGURATION.md). The [App Store edition](https://apps.apple.com/us/app/mocca-ai-chat/id6807043522) follows Apple’s review and release schedule. An older, self-signed IPA preview is available under [1.0.5 (5237)](docs/RELEASE_1.0.5_5237.md).
 
 
 ## Build locally

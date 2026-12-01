@@ -1,6 +1,6 @@
 import CryptoKit
 import ImageIO
-import Photos
+import QuickLook
 import SwiftUI
 import UIKit
 import UniformTypeIdentifiers
@@ -402,53 +402,38 @@ enum AttachmentStore {
         try? FileManager.default.removeItem(at: url)
     }
 
-    /// Remove only regular files that are no longer referenced by the
-    /// authoritative conversation graph. Call this only after a successful
-    /// primary-store load; a missing, unreadable, or backup-recovered store is
-    /// not sufficient evidence that an attachment is orphaned.
+    /// Filter live UI references before the store checks both durable generations.
     @discardableResult
     static func reclaimUnreferencedFiles(
         referencedBy messagesByConversation: [UUID: [ChatMessage]],
-        retaining unsentAttachments: [MessageAttachment] = []
+        retaining unsentAttachments: [MessageAttachment] = [],
+        removing remove: (Set<String>) -> ReclaimResult
     ) -> ReclaimResult {
-        // Collect names directly without copying the whole message/attachment
-        // graph into temporary arrays before the directory sweep.
-        var referencedStorageNames = Set(
-            messagesByConversation.values.lazy
-                .flatMap { $0 }.flatMap(\.attachments)
-                .compactMap { persistedLocalReference(for: $0.localURL) }
-        )
-        referencedStorageNames.formUnion(
-            unsentAttachments.lazy.compactMap { persistedLocalReference(for: $0.localURL) }
-        )
-        guard let attachmentDirectory = try? directory(),
-              let storedURLs = try? FileManager.default.contentsOfDirectory(
-                at: attachmentDirectory,
-                includingPropertiesForKeys: [
-                    .fileSizeKey,
-                    .isRegularFileKey,
-                    .isSymbolicLinkKey,
-                ],
-                options: [.skipsHiddenFiles]
-              ) else {
-            return ReclaimResult()
-        }
-
-        var result = ReclaimResult()
-        for storedURL in storedURLs {
-            let storageName = storedURL.lastPathComponent
-            guard !referencedStorageNames.contains(storageName),
-                  let values = try? storedURL.resourceValues(forKeys: [
-                    .fileSizeKey,
-                    .isRegularFileKey,
-                    .isSymbolicLinkKey,
-                  ]),
-                  values.isRegularFile == true,
-                  values.isSymbolicLink != true else {
-                continue
+        guard let folder = try? directory(),
+              let urls = try? FileManager.default.contentsOfDirectory(
+                at: folder, includingPropertiesForKeys: nil, options: [.skipsHiddenFiles]
+              ), !urls.isEmpty else { return ReclaimResult() }
+        var unused = Set(urls.map(\.lastPathComponent))
+        unused.subtract(unsentAttachments.compactMap { persistedLocalReference(for: $0.localURL) })
+        for rows in messagesByConversation.values {
+            for row in rows where !row.attachments.isEmpty {
+                unused.subtract(row.attachments.compactMap { persistedLocalReference(for: $0.localURL) })
+                if unused.isEmpty { return ReclaimResult() }
             }
+        }
+        return unused.isEmpty ? ReclaimResult() : remove(unused)
+    }
+
+    static func removeStoredFiles(named names: Set<String>) -> ReclaimResult {
+        var result = ReclaimResult()
+        guard !names.isEmpty, let folder = try? directory() else { return result }
+        for name in names {
+            guard !name.isEmpty, name != ".", name != "..", !name.contains("/") else { continue }
+            let url = folder.appendingPathComponent(name)
+            guard let values = try? url.resourceValues(forKeys: [.fileSizeKey, .isRegularFileKey, .isSymbolicLinkKey]),
+                  values.isRegularFile == true, values.isSymbolicLink != true else { continue }
             do {
-                try FileManager.default.removeItem(at: storedURL)
+                try FileManager.default.removeItem(at: url)
                 result.removedFileCount += 1
                 result.removedByteCount += Int64(values.fileSize ?? 0)
             } catch {
@@ -526,16 +511,7 @@ enum AttachmentStore {
 
 struct CameraPicker: UIViewControllerRepresentable {
     let onImage: (UIImage) -> Void
-    let onWillDismiss: () -> Void
     @Environment(\.dismiss) private var dismiss
-
-    init(
-        onWillDismiss: @escaping () -> Void = {},
-        onImage: @escaping (UIImage) -> Void
-    ) {
-        self.onWillDismiss = onWillDismiss
-        self.onImage = onImage
-    }
 
     func makeUIViewController(context: Context) -> UIImagePickerController {
         let controller = UIImagePickerController()
@@ -549,23 +525,19 @@ struct CameraPicker: UIViewControllerRepresentable {
     func makeCoordinator() -> Coordinator {
         Coordinator(
             onImage: onImage,
-            onWillDismiss: onWillDismiss,
             dismiss: { dismiss() }
         )
     }
 
     final class Coordinator: NSObject, UIImagePickerControllerDelegate, UINavigationControllerDelegate {
         let onImage: (UIImage) -> Void
-        let onWillDismiss: () -> Void
         let dismiss: () -> Void
 
         init(
             onImage: @escaping (UIImage) -> Void,
-            onWillDismiss: @escaping () -> Void,
             dismiss: @escaping () -> Void
         ) {
             self.onImage = onImage
-            self.onWillDismiss = onWillDismiss
             self.dismiss = dismiss
         }
 
@@ -576,12 +548,10 @@ struct CameraPicker: UIViewControllerRepresentable {
             if let image = (info[.editedImage] ?? info[.originalImage]) as? UIImage {
                 onImage(image)
             }
-            onWillDismiss()
             dismiss()
         }
 
         func imagePickerControllerDidCancel(_ picker: UIImagePickerController) {
-            onWillDismiss()
             dismiss()
         }
     }
@@ -590,59 +560,61 @@ struct CameraPicker: UIViewControllerRepresentable {
 /// composer 上方的待发附件条。
 struct PendingAttachmentsStrip: View {
     @Environment(AppModel.self) private var model
-    @State private var imagePreview: MessageImagePreviewPresentation?
+
+    private let thumbnailSize: CGFloat = 80
 
     var body: some View {
         if !model.pendingAttachmentItems.isEmpty {
             ScrollView(.horizontal, showsIndicators: false) {
-                HStack(spacing: 8) {
+                HStack(spacing: 2) {
                     ForEach(model.pendingAttachmentItems) { item in
-                        ZStack(alignment: .topTrailing) {
+                        Group {
                             if let attachment = item.attachment, attachment.kind == .image {
                                 Button {
                                     let images = model.pendingAttachments.filter { $0.kind == .image }
                                     guard let index = images.firstIndex(where: { $0.id == attachment.id }) else { return }
-                                    imagePreview = MessageImagePreviewPresentation(
+                                    model.messageImagePreview = MessageImagePreviewPresentation(
                                         images: images,
-                                        initialIndex: index
+                                        initialIndex: index,
+                                        thumbnailSize: thumbnailSize
                                     )
                                 } label: {
-                                    AttachmentThumbnail(attachment: attachment, size: 58)
+                                    AttachmentThumbnail(attachment: attachment, size: thumbnailSize)
+                                        .contentShape(Rectangle())
                                 }
                                 .buttonStyle(.plain)
                                 .accessibilityLabel(L10n.lookup("预览图片"))
                                 .accessibilityValue(attachment.fileName ?? L10n.lookup("图片"))
                             } else if let attachment = item.attachment, DocumentAttachmentReader.supports(attachment) {
                                 DocumentAttachmentButton(attachment: attachment) {
-                                    AttachmentThumbnail(attachment: attachment, size: 58)
+                                    AttachmentThumbnail(attachment: attachment, size: thumbnailSize, fileWidth: thumbnailSize)
                                 }
                             } else if let attachment = item.attachment {
-                                AttachmentThumbnail(attachment: attachment, size: 58)
+                                AttachmentThumbnail(attachment: attachment, size: thumbnailSize, fileWidth: thumbnailSize)
                             } else {
                                 PendingImagePreparationCard(didFail: item.didFail)
+                                    .frame(width: thumbnailSize, height: thumbnailSize)
                             }
+                        }
+                        .padding([.top, .trailing], 12)
+                        .overlay(alignment: .topTrailing) {
                             Button {
                                 model.removePendingAttachment(item.id)
                             } label: {
                                 Image(systemName: "xmark.circle.fill")
-                                    .font(.system(size: 17))
-                                    .foregroundStyle(.white, Color.black.opacity(0.55))
+                                    .font(.system(size: 24, weight: .semibold))
+                                    .foregroundStyle(.white, Color.black.opacity(0.65))
+                                    .frame(width: 44, height: 44)
+                                    .contentShape(Rectangle())
                             }
                             .buttonStyle(.plain)
-                            .offset(x: 6, y: -6)
                             .accessibilityLabel(L10n.lookup("移除附件"))
+                            .accessibilityValue(item.attachment?.fileName ?? L10n.lookup("附件"))
                         }
                     }
                 }
-                .padding(.top, 6)
                 .padding(.horizontal, 2)
-            }
-            .fullScreenCover(item: $imagePreview) { presentation in
-                MessageImageViewer(
-                    images: presentation.images,
-                    initialIndex: presentation.initialIndex
-                )
-                .presentationBackground(.clear)
+                .background(DrawerHorizontalScrollProbe())
             }
         }
     }
@@ -665,7 +637,6 @@ private struct PendingImagePreparationCard: View {
                     .tint(.secondary)
             }
         }
-        .frame(width: 58, height: 58)
         .accessibilityElement(children: .ignore)
         .accessibilityLabel(L10n.lookup(didFail ? "图片准备失败，请移除后重新选择" : "正在准备图片"))
         .accessibilityIdentifier(didFail ? "composer.image.failed" : "composer.image.preparing")
@@ -675,6 +646,7 @@ private struct PendingImagePreparationCard: View {
 struct AttachmentThumbnail: View {
     let attachment: MessageAttachment
     var size: CGFloat = 58
+    var fileWidth: CGFloat? = nil
 
     var body: some View {
         if attachment.kind == .image {
@@ -685,12 +657,13 @@ struct AttachmentThumbnail: View {
                     .font(.system(size: size * 0.32))
                     .foregroundStyle(Color.accentColor)
                 Text(attachment.fileName ?? L10n.lookup("文件"))
-                    .font(.system(size: 9))
+                    .font(.system(size: fileWidth == nil ? 9 : 11))
                     .lineLimit(1)
+                    .truncationMode(fileWidth == nil ? .tail : .middle)
                     .foregroundStyle(.secondary)
             }
             .padding(.horizontal, 5)
-            .frame(width: size, height: size)
+            .frame(width: fileWidth ?? size, height: size)
             .background(
                 RoundedRectangle(cornerRadius: 12, style: .continuous)
                     .fill(Color.primary.opacity(0.05))
@@ -708,7 +681,7 @@ struct MessageAttachmentsView: View {
     private let collapsedImagesAreExcludedFromHistory: Bool
     private let scrollsMultipleImagesHorizontally: Bool
     @Binding private var imagesExpanded: Bool
-    @State private var imagePreview: MessageImagePreviewPresentation?
+    @Environment(AppModel.self) private var model
 
     private let imageTileSize: CGFloat = 112
     private let searchImageTileSize: CGFloat = 144
@@ -779,9 +752,10 @@ struct MessageAttachmentsView: View {
                                 let ready = searchImages.filter { $0.localURL != nil }
                                 guard DrawerInlineActionTapGate.allowsAction,
                                       let selected = ready.firstIndex(where: { $0.id == attachment.id }) else { return }
-                                imagePreview = MessageImagePreviewPresentation(
+                                model.messageImagePreview = MessageImagePreviewPresentation(
                                     images: ready,
-                                    initialIndex: selected
+                                    initialIndex: selected,
+                                    thumbnailSize: searchImageTileSize
                                 )
                             } label: {
                                 if attachment.localURL == nil {
@@ -860,9 +834,10 @@ struct MessageAttachmentsView: View {
                                 ForEach(Array(gridImages.enumerated()), id: \.element.id) { index, attachment in
                                     Button {
                                         guard DrawerInlineActionTapGate.allowsAction else { return }
-                                        imagePreview = MessageImagePreviewPresentation(
+                                        model.messageImagePreview = MessageImagePreviewPresentation(
                                             images: gridImages,
-                                            initialIndex: index
+                                            initialIndex: index,
+                                            thumbnailSize: imageTileSize
                                         )
                                     } label: {
                                         messageImageThumbnail(
@@ -895,9 +870,10 @@ struct MessageAttachmentsView: View {
                                     if let index = gridImages.firstIndex(where: { $0.id == attachment.id }) {
                                         Button {
                                             guard DrawerInlineActionTapGate.allowsAction else { return }
-                                            imagePreview = MessageImagePreviewPresentation(
+                                            model.messageImagePreview = MessageImagePreviewPresentation(
                                                 images: gridImages,
-                                                initialIndex: index
+                                                initialIndex: index,
+                                                thumbnailSize: imageTileSize
                                             )
                                         } label: {
                                             messageImageThumbnail(
@@ -929,13 +905,6 @@ struct MessageAttachmentsView: View {
                 } else { fileLabel(attachment) }
             }
         }
-        .fullScreenCover(item: $imagePreview) { presentation in
-            MessageImageViewer(
-                images: presentation.images,
-                initialIndex: presentation.initialIndex
-            )
-            .presentationBackground(.clear)
-        }
         .onChange(of: imageIDs) { oldIDs, newIDs in
             guard collapsesImages, oldIDs != newIDs else { return }
             imagesExpanded = false
@@ -965,10 +934,11 @@ struct MessageAttachmentsView: View {
     }
 }
 
-private struct MessageImagePreviewPresentation: Identifiable {
+struct MessageImagePreviewPresentation: Identifiable {
     let id = UUID()
     let images: [MessageAttachment]
     let initialIndex: Int
+    let thumbnailSize: CGFloat
 }
 
 private struct MessageImageThumbnailRequest: Sendable {
@@ -1101,22 +1071,18 @@ private enum MessageImageThumbnailCache {
     }
 
     nonisolated private static func decode(_ request: MessageImageThumbnailRequest) -> CGImage? {
-        guard let source = CGImageSourceCreateWithURL(request.url as CFURL, nil),
-              let cgImage = CGImageSourceCreateThumbnailAtIndex(
-                source,
-                0,
-                [
-                    kCGImageSourceCreateThumbnailFromImageAlways: true,
-                    kCGImageSourceCreateThumbnailWithTransform: true,
-                    kCGImageSourceThumbnailMaxPixelSize: request.maximumPixelSize,
-                    kCGImageSourceShouldCacheImmediately: true
-                ] as CFDictionary
-              ) else {
-            return nil
-        }
-
-        return cgImage
+        guard let source = CGImageSourceCreateWithURL(request.url as CFURL, nil) else { return nil }
+        return attachmentBitmap(from: source, maximumPixelSize: request.maximumPixelSize)
     }
+}
+
+private func attachmentBitmap(from source: CGImageSource, maximumPixelSize: CGFloat) -> CGImage? {
+    CGImageSourceCreateThumbnailAtIndex(source, 0, [
+        kCGImageSourceCreateThumbnailFromImageAlways: true,
+        kCGImageSourceCreateThumbnailWithTransform: true,
+        kCGImageSourceThumbnailMaxPixelSize: maximumPixelSize,
+        kCGImageSourceShouldCacheImmediately: true
+    ] as CFDictionary)
 }
 
 private struct MessageImageThumbnailButtonStyle: ButtonStyle {
@@ -1128,292 +1094,468 @@ private struct MessageImageThumbnailButtonStyle: ButtonStyle {
     }
 }
 
-private struct MessageImageViewer: View {
-    @Environment(\.dismiss) private var dismiss
-    let images: [MessageAttachment]
-    @State private var selectedIndex: Int
-    @State private var showsControls = true
-    @State private var notice: String?
-    @State private var noticeGeneration = 0
-    @State private var shareItem: MessageImageShareItem?
-    @State private var saveAlert: MessageImageSaveAlert?
-    @State private var interactiveDismissOffset: CGFloat = 0
-    @State private var isCompletingInteractiveDismissal = false
-
-    init(images: [MessageAttachment], initialIndex: Int) {
-        self.images = images
-        _selectedIndex = State(
-            initialValue: min(max(initialIndex, 0), max(images.count - 1, 0))
-        )
-    }
-
-    var body: some View {
-        ZStack {
-            Color.black
-                .opacity(1 - Double(interactiveDismissProgress) * 0.88)
-                .ignoresSafeArea()
-
-            TabView(selection: $selectedIndex) {
-                ForEach(Array(images.enumerated()), id: \.element.id) { index, attachment in
-                    imagePage(attachment)
-                        .tag(index)
+extension View {
+    func messageImagePreview(_ selection: Binding<MessageImagePreviewPresentation?>) -> some View {
+        background {
+            if let presentation = selection.wrappedValue {
+                MessageImagePreviewPresenter(presentation: presentation) {
+                    selection.wrappedValue = nil
                 }
-            }
-            .tabViewStyle(.page(indexDisplayMode: .never))
-            .offset(y: interactiveDismissOffset)
-            .scaleEffect(1 - interactiveDismissProgress * 0.055)
-            .allowsHitTesting(!isCompletingInteractiveDismissal)
-
-            if showsControls {
-                VStack(spacing: 0) {
-                    HStack {
-                        Button {
-                            dismiss()
-                        } label: {
-                            Image(systemName: "xmark")
-                                .font(.system(size: 16, weight: .semibold))
-                                .foregroundStyle(.white)
-                                .frame(width: 40, height: 40)
-                                .background(Color.black.opacity(0.52), in: Circle())
-                        }
-                        .buttonStyle(.plain)
-                        .accessibilityLabel(L10n.lookup("关闭图片"))
-
-                        Spacer()
-
-                        if images.count > 1 {
-                            Text("\(selectedIndex + 1) / \(images.count)")
-                                .font(.system(size: 14, weight: .semibold))
-                                .foregroundStyle(.white)
-                                .padding(.horizontal, 12)
-                                .frame(height: 34)
-                                .background(Color.black.opacity(0.52), in: Capsule())
-                        }
-                    }
-                    .padding(.horizontal, 16)
-                    .padding(.top, 8)
-
-                    Spacer()
-                }
-                .opacity(max(0, 1 - Double(interactiveDismissProgress) * 1.45))
-                .transition(.opacity)
-            }
-
-            if let notice {
-                VStack {
-                    Spacer()
-                    Label(notice, systemImage: "checkmark.circle.fill")
-                        .font(.system(size: 14, weight: .semibold))
-                        .foregroundStyle(.white)
-                        .padding(.horizontal, 15)
-                        .frame(height: 40)
-                        .background(Color.black.opacity(0.68), in: Capsule())
-                        .padding(.bottom, 42)
-                        .transition(.move(edge: .bottom).combined(with: .opacity))
-                }
+                .id(presentation.id)
                 .allowsHitTesting(false)
             }
         }
-        .animation(.easeOut(duration: 0.18), value: showsControls)
-        .animation(.easeOut(duration: 0.18), value: notice)
-        .sheet(item: $shareItem) { item in
-            ActivityShareSheet(items: [item.url])
-                .ignoresSafeArea()
-        }
-        .alert(item: $saveAlert) { alert in
-            if alert.offersSettings {
-                Alert(
-                    title: Text(L10n.lookup("无法存储图片")),
-                    message: Text(alert.message),
-                    primaryButton: .default(Text(L10n.lookup("打开设置"))) {
-                        guard let url = URL(string: UIApplication.openSettingsURLString) else { return }
-                        UIApplication.shared.open(url)
-                    },
-                    secondaryButton: .cancel(Text(L10n.lookup("取消")))
-                )
-            } else {
-                Alert(
-                    title: Text(L10n.lookup("无法存储图片")),
-                    message: Text(alert.message),
-                    dismissButton: .default(Text(L10n.lookup("好")))
-                )
-            }
-        }
-        .statusBarHidden(true)
+    }
+}
+
+private struct MessageImagePreviewPresenter: UIViewControllerRepresentable {
+    let presentation: MessageImagePreviewPresentation
+    let onDismiss: () -> Void
+
+    func makeUIViewController(context: Context) -> Host {
+        Host(presentation: presentation, onDismiss: onDismiss)
     }
 
-    private var interactiveDismissProgress: CGFloat {
-        min(max(interactiveDismissOffset / 260, 0), 1)
-    }
+    func updateUIViewController(_ host: Host, context: Context) {}
 
-    @ViewBuilder
-    private func imagePage(_ attachment: MessageAttachment) -> some View {
-        MessageImagePage(url: attachment.localURL) { image, url in
-            ZoomableMessageImageView(
-                image: image,
-                accessibilityLabel: attachment.fileName ?? L10n.lookup("图片"),
-                onSingleTap: {
-                    withAnimation(.easeOut(duration: 0.18)) {
-                        showsControls.toggle()
-                    }
-                },
-                onSave: {
-                    saveImage(at: url)
-                },
-                onCopy: {
-                    UIPasteboard.general.image = image
-                    showNotice(L10n.lookup("已复制图片"))
-                },
-                onShare: {
-                    shareItem = MessageImageShareItem(url: url)
-                },
-                onDismissChanged: { translation in
-                    guard !isCompletingInteractiveDismissal else { return }
-                    interactiveDismissOffset = max(translation, 0)
-                },
-                onDismissEnded: { translation, velocity in
-                    finishInteractiveDismissal(translation: translation, velocity: velocity)
-                }
-            )
-            .ignoresSafeArea()
-        }
-    }
+    final class Host: UIViewController {
+        private let items: [GalleryItem]
+        private let selectedIndex: Int?
+        private let onDismiss: () -> Void
+        private var didPresent = false
 
-    private func finishInteractiveDismissal(translation: CGFloat, velocity: CGFloat) {
-        guard !isCompletingInteractiveDismissal else { return }
-        let shouldDismiss = translation >= 110 || (translation >= 32 && velocity >= 700)
-        guard shouldDismiss else {
-            withAnimation(.spring(response: 0.34, dampingFraction: 0.84)) {
-                interactiveDismissOffset = 0
-            }
-            return
+        init(presentation: MessageImagePreviewPresentation, onDismiss: @escaping () -> Void) {
+            let selectedID = presentation.images.indices.contains(presentation.initialIndex)
+                ? presentation.images[presentation.initialIndex].id : nil
+            items = presentation.images.compactMap { GalleryItem($0, thumbnailSize: presentation.thumbnailSize) }
+            selectedIndex = items.firstIndex { $0.id == selectedID }
+            self.onDismiss = onDismiss
+            super.init(nibName: nil, bundle: nil)
         }
 
-        isCompletingInteractiveDismissal = true
-        // The cover already owns the final dismissal animation. Moving the image
-        // fully off-screen first left the cover's dim background behind for a
-        // second, full-screen slide. Hand off immediately so a swipe and the X
-        // button share one clean exit transition.
-        dismiss()
-    }
+        @available(*, unavailable)
+        required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
 
-    private func saveImage(at url: URL) {
-        Task { @MainActor in
-            let status = await PHPhotoLibrary.requestAuthorization(for: .addOnly)
-            guard status == .authorized || status == .limited else {
-                saveAlert = MessageImageSaveAlert(
-                    message: L10n.lookup("请在系统设置中允许 Mocca 将图片添加到照片。"),
-                    offersSettings: true
-                )
+        override func viewDidAppear(_ animated: Bool) {
+            super.viewDidAppear(animated)
+            guard !didPresent else { return }
+            didPresent = true
+            guard let selectedIndex else {
+                let alert = UIAlertController(title: L10n.lookup("图片无法读取"), message: nil, preferredStyle: .alert)
+                alert.addAction(UIAlertAction(title: L10n.lookup("好"), style: .default) { [weak self] _ in
+                    self?.onDismiss()
+                })
+                present(alert, animated: true)
                 return
             }
-
-            do {
-                try await PHPhotoLibrary.shared().performChanges { @Sendable in
-                    PHAssetChangeRequest.creationRequestForAssetFromImage(atFileURL: url)
-                }
-                showNotice(L10n.lookup("已存储到照片"))
-            } catch {
-                saveAlert = MessageImageSaveAlert(
-                    message: L10n.lookup("图片没有成功写入照片，请稍后再试。"),
-                    offersSettings: false
-                )
-            }
-        }
-    }
-
-    private func showNotice(_ text: String) {
-        noticeGeneration += 1
-        let generation = noticeGeneration
-        withAnimation(.easeOut(duration: 0.18)) {
-            notice = text
-        }
-        Task { @MainActor in
-            try? await Task.sleep(nanoseconds: 1_500_000_000)
-            guard generation == noticeGeneration else { return }
-            withAnimation(.easeOut(duration: 0.18)) {
-                notice = nil
-            }
+            let gallery = AttachmentImageGallery(items: items, selectedIndex: selectedIndex, onDismiss: onDismiss)
+            // Keep the reading surface mounted. Re-entering the chat normally positions it at the newest message.
+            gallery.modalPresentationStyle = .overFullScreen
+            gallery.modalPresentationCapturesStatusBarAppearance = true
+            gallery.modalTransitionStyle = .crossDissolve
+            present(gallery, animated: true)
         }
     }
 }
 
-/// The loaded image belongs to this page and URL, not to a control animation.
-/// Retaining its identity also preserves UIKit's zoom when controls or notices change.
-private struct MessageImagePage<Content: View>: View {
-    let url: URL?
-    @ViewBuilder let content: (UIImage, URL) -> Content
-    @State private var result: LoadResult?
-
-    private struct LoadResult {
-        let url: URL
-        let image: UIImage?
-    }
-
-    var body: some View {
-        Group {
-            if let url, let result, result.url == url {
-                if let image = result.image {
-                    content(image, url)
-                } else {
-                    unavailableImage
-                }
-            } else if url != nil {
-                ProgressView(L10n.lookup("正在读取图片…"))
-                    .tint(.white)
-                    .foregroundStyle(.white)
-            } else {
-                unavailableImage
-            }
-        }
-        .task(id: url) {
-            guard let url else { return }
-            let image = await MessageImageLoader.image(at: url)
-            guard !Task.isCancelled else { return }
-            result = LoadResult(url: url, image: image)
-        }
-    }
-
-    private var unavailableImage: some View {
-        VStack(spacing: 12) {
-            Image(systemName: "photo.badge.exclamationmark")
-                .font(.system(size: 38, weight: .medium))
-            Text(L10n.lookup("图片无法读取"))
-                .font(.system(size: 15, weight: .medium))
-        }
-        .foregroundStyle(.white.opacity(0.72))
-    }
-}
-
-private enum MessageImageLoader {
-    private static let queue = DispatchQueue(
-        label: "com.mocca.image-viewer-decoding",
-        qos: .userInitiated
-    )
-
-    static func image(at url: URL) async -> UIImage? {
-        guard !Task.isCancelled else { return nil }
-        return await withCheckedContinuation { continuation in
-            queue.async {
-                let image = autoreleasepool {
-                    guard let original = UIImage(contentsOfFile: url.path) else { return nil as UIImage? }
-                    return original.preparingForDisplay() ?? original
-                }
-                continuation.resume(returning: image)
-            }
-        }
-    }
-}
-
-private struct MessageImageShareItem: Identifiable {
-    let id = UUID()
+private final class GalleryItem: NSObject, QLPreviewItem {
+    let id: UUID
     let url: URL
+    let title: String
+    let thumbnailRequest: MessageImageThumbnailRequest
+    var previewItemURL: URL? { url }
+    var previewItemTitle: String? { title }
+
+    @MainActor init?(_ attachment: MessageAttachment, thumbnailSize: CGFloat) {
+        guard let url = attachment.localURL, url.isFileURL,
+              FileManager.default.isReadableFile(atPath: url.path) else { return nil }
+        id = attachment.id
+        self.url = url
+        let scale = UIScreen.main.scale
+        thumbnailRequest = MessageImageThumbnailRequest(url: url, maximumPixelSize: thumbnailSize * scale, scale: scale)
+        if let name = attachment.fileName, !name.isEmpty,
+           UUID(uuidString: (name as NSString).deletingPathExtension) == nil {
+            title = name
+        } else {
+            title = L10n.lookup("图片")
+        }
+    }
 }
 
-private struct MessageImageSaveAlert: Identifiable {
-    let id = UUID()
-    let message: String
-    let offersSettings: Bool
+private final class AttachmentImageGallery: UIViewController, UICollectionViewDataSource, UICollectionViewDelegate,
+    UIGestureRecognizerDelegate, QLPreviewControllerDataSource, @MainActor QLPreviewControllerDelegate {
+    private let items: [GalleryItem]
+    private var index: Int
+    private let onDismiss: () -> Void
+    private let flow = UICollectionViewFlowLayout()
+    private lazy var pages = UICollectionView(frame: .zero, collectionViewLayout: flow)
+    private let backdrop = UIView()
+    private let controls = UIView()
+    private let counter = UILabel()
+    private let more = UIButton(type: .system)
+    private lazy var pull = UIPanGestureRecognizer(target: self, action: #selector(dragPhoto(_:)))
+    private var viewportSize = CGSize.zero
+    private var closing = false
+
+    init(items: [GalleryItem], selectedIndex: Int, onDismiss: @escaping () -> Void) {
+        self.items = items
+        self.index = selectedIndex
+        self.onDismiss = onDismiss
+        super.init(nibName: nil, bundle: nil)
+    }
+
+    @available(*, unavailable)
+    required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
+    override var prefersStatusBarHidden: Bool { true }
+
+    override func viewDidLoad() {
+        super.viewDidLoad()
+        view.backgroundColor = .clear
+        view.accessibilityIdentifier = "imageGallery"
+        backdrop.backgroundColor = .black
+        view.addSubview(backdrop)
+        flow.scrollDirection = .horizontal
+        flow.minimumLineSpacing = 0
+        flow.minimumInteritemSpacing = 0
+        pages.backgroundColor = .clear
+        pages.isPagingEnabled = true
+        pages.showsHorizontalScrollIndicator = false
+        pages.contentInsetAdjustmentBehavior = .never
+        pages.isPrefetchingEnabled = false
+        pages.isScrollEnabled = items.count > 1
+        pages.panGestureRecognizer.maximumNumberOfTouches = 1
+        pages.register(GalleryPhotoCell.self, forCellWithReuseIdentifier: "photo")
+        pages.dataSource = self
+        pages.delegate = self
+        view.addSubview(pages)
+
+        pull.maximumNumberOfTouches = 1
+        pull.delegate = self
+        pages.addGestureRecognizer(pull)
+        pages.panGestureRecognizer.require(toFail: pull)
+
+        let close = UIButton(type: .system)
+        configure(close, symbol: "xmark", label: L10n.lookup("关闭图片"), id: "imageGallery.close")
+        close.addAction(UIAction { [weak self] _ in self?.finish() }, for: .touchUpInside)
+        configure(more, symbol: "ellipsis", label: L10n.lookup("更多"), id: "imageGallery.more")
+        more.showsMenuAsPrimaryAction = true
+        more.menu = UIMenu(children: [
+            UIAction(title: L10n.lookup("分享"), image: UIImage(systemName: "square.and.arrow.up")) { [weak self] _ in
+                self?.share()
+            },
+            UIAction(title: L10n.lookup("系统快速查看"), image: UIImage(systemName: "eye")) { [weak self] _ in
+                self?.showQuickLook()
+            }
+        ])
+        counter.font = .monospacedDigitSystemFont(ofSize: 15, weight: .semibold)
+        counter.textAlignment = .center
+        counter.textColor = .white
+        counter.accessibilityIdentifier = "imageGallery.page"
+        controls.translatesAutoresizingMaskIntoConstraints = false
+        view.addSubview(controls)
+        for element in [close, counter, more] {
+            element.translatesAutoresizingMaskIntoConstraints = false
+            controls.addSubview(element)
+        }
+        NSLayoutConstraint.activate([
+            controls.topAnchor.constraint(equalTo: view.safeAreaLayoutGuide.topAnchor, constant: 6),
+            controls.leadingAnchor.constraint(equalTo: view.safeAreaLayoutGuide.leadingAnchor, constant: 16),
+            controls.trailingAnchor.constraint(equalTo: view.safeAreaLayoutGuide.trailingAnchor, constant: -16),
+            controls.heightAnchor.constraint(equalToConstant: 44),
+            close.leadingAnchor.constraint(equalTo: controls.leadingAnchor),
+            more.trailingAnchor.constraint(equalTo: controls.trailingAnchor),
+            counter.centerXAnchor.constraint(equalTo: controls.centerXAnchor),
+            counter.centerYAnchor.constraint(equalTo: controls.centerYAnchor),
+            close.centerYAnchor.constraint(equalTo: controls.centerYAnchor),
+            more.centerYAnchor.constraint(equalTo: controls.centerYAnchor)
+        ])
+        updateCounter()
+    }
+
+    private func configure(_ button: UIButton, symbol: String, label: String, id: String) {
+        button.setImage(UIImage(systemName: symbol, withConfiguration: UIImage.SymbolConfiguration(pointSize: 18, weight: .semibold)), for: .normal)
+        button.tintColor = .white
+        button.backgroundColor = UIColor(white: 0.16, alpha: 0.76)
+        button.layer.cornerRadius = 22
+        button.accessibilityLabel = label
+        button.accessibilityIdentifier = id
+        NSLayoutConstraint.activate([button.widthAnchor.constraint(equalToConstant: 44), button.heightAnchor.constraint(equalToConstant: 44)])
+    }
+
+    override func viewDidLayoutSubviews() {
+        super.viewDidLayoutSubviews()
+        // Dragging transforms the pager; only a real viewport resize changes its layout.
+        let size = view.bounds.size
+        guard size != viewportSize, size.width > 0, size.height > 0 else { return }
+        viewportSize = size
+        backdrop.frame = view.bounds
+        pages.bounds.size = size
+        pages.center = CGPoint(x: view.bounds.midX, y: view.bounds.midY)
+        flow.itemSize = size
+        pages.layoutIfNeeded()
+        pages.setContentOffset(CGPoint(x: CGFloat(index) * size.width, y: 0), animated: false)
+    }
+
+    func collectionView(_ collectionView: UICollectionView, numberOfItemsInSection section: Int) -> Int { items.count }
+
+    func collectionView(_ collectionView: UICollectionView, cellForItemAt path: IndexPath) -> UICollectionViewCell {
+        collectionView.dequeueReusableCell(withReuseIdentifier: "photo", for: path)
+    }
+
+    func collectionView(_ collectionView: UICollectionView, willDisplay cell: UICollectionViewCell, forItemAt path: IndexPath) {
+        (cell as? GalleryPhotoCell)?.display(items[path.item], in: self)
+    }
+
+    func collectionView(_ collectionView: UICollectionView, didEndDisplaying cell: UICollectionViewCell, forItemAt path: IndexPath) {
+        (cell as? GalleryPhotoCell)?.endDisplaying()
+    }
+
+    private var currentCell: GalleryPhotoCell? {
+        pages.cellForItem(at: IndexPath(item: index, section: 0)) as? GalleryPhotoCell
+    }
+
+    func scrollViewDidEndDecelerating(_ scrollView: UIScrollView) { settlePage() }
+    func scrollViewDidEndDragging(_ scrollView: UIScrollView, willDecelerate decelerate: Bool) {
+        if !decelerate { settlePage() }
+    }
+    private func settlePage() {
+        guard pages.bounds.width > 0 else { return }
+        index = min(items.count - 1, max(0, Int((pages.contentOffset.x / pages.bounds.width).rounded())))
+        updateCounter()
+        if let cell = currentCell { zoomDidChange(in: cell) }
+    }
+    private func updateCounter() {
+        counter.text = items.count > 1 ? "\(index + 1) / \(items.count)" : nil
+        pages.accessibilityValue = counter.text
+    }
+
+    fileprivate func zoomDidChange(in cell: GalleryPhotoCell) {
+        guard cell === currentCell else { return }
+        let canPage = items.count > 1 && cell.atFit
+        if pages.isScrollEnabled != canPage { pages.isScrollEnabled = canPage }
+    }
+
+    fileprivate func toggleControls() { controls.isHidden.toggle() }
+
+    func gestureRecognizerShouldBegin(_ recognizer: UIGestureRecognizer) -> Bool {
+        guard recognizer === pull, !closing, !pages.isDecelerating, currentCell?.atFit == true else { return false }
+        let velocity = pull.velocity(in: view)
+        return velocity.y > abs(velocity.x) * 1.15
+    }
+
+    @objc private func dragPhoto(_ recognizer: UIPanGestureRecognizer) {
+        let distance = max(0, recognizer.translation(in: view).y)
+        switch recognizer.state {
+        case .began, .changed:
+            applyPull(distance)
+        case .ended:
+            if distance >= 110 || (distance >= 32 && recognizer.velocity(in: view).y >= 700) {
+                finish()
+            } else { cancelPull() }
+        case .failed, .cancelled:
+            cancelPull()
+        default: break
+        }
+    }
+
+    private func applyPull(_ distance: CGFloat) {
+        let progress = min(1, distance / max(1, view.bounds.height * 0.6))
+        pages.transform = CGAffineTransform(translationX: 0, y: distance)
+        backdrop.alpha = 1 - progress
+        controls.alpha = 1 - min(1, progress * 2)
+    }
+
+    private func cancelPull() {
+        UIView.animate(withDuration: UIAccessibility.isReduceMotionEnabled ? 0 : 0.22, delay: 0,
+                       options: [.beginFromCurrentState, .allowUserInteraction, .curveEaseOut]) {
+            self.applyPull(0)
+        }
+    }
+
+    private func finish() {
+        guard !closing else { return }
+        closing = true
+        dismiss(animated: !UIAccessibility.isReduceMotionEnabled, completion: onDismiss)
+    }
+
+    private func share() {
+        let sheet = UIActivityViewController(activityItems: [items[index].url], applicationActivities: nil)
+        sheet.popoverPresentationController?.sourceView = more
+        sheet.popoverPresentationController?.sourceRect = more.bounds
+        present(sheet, animated: true)
+    }
+
+    fileprivate func showQuickLook() {
+        let preview = QLPreviewController()
+        preview.dataSource = self
+        preview.delegate = self
+        preview.currentPreviewItemIndex = index
+        preview.modalPresentationStyle = .overFullScreen
+        present(preview, animated: true)
+    }
+    func numberOfPreviewItems(in controller: QLPreviewController) -> Int { items.count }
+    func previewController(_ controller: QLPreviewController, previewItemAt index: Int) -> any QLPreviewItem { items[index] }
+
+    func previewControllerWillDismiss(_ controller: QLPreviewController) {
+        let selected = controller.currentPreviewItemIndex
+        guard items.indices.contains(selected), selected != index else { return }
+        index = selected
+        pages.setContentOffset(CGPoint(x: CGFloat(index) * viewportSize.width, y: 0), animated: false)
+        updateCounter()
+        if let cell = currentCell { zoomDidChange(in: cell) }
+    }
+
+    override func accessibilityPerformEscape() -> Bool { finish(); return true }
+}
+
+private final class GalleryPhotoCell: UICollectionViewCell, UIScrollViewDelegate {
+    private let photo = UIImageView()
+    private lazy var scroll = MessageImageScrollView(imageView: photo)
+    private let spinner = UIActivityIndicatorView(style: .medium)
+    private let openOriginal = UIButton(type: .system)
+    private weak var gallery: AttachmentImageGallery?
+    private var load: Task<Void, Never>?
+    private var itemID: UUID?
+    private var pinching = false
+
+    var atFit: Bool { !pinching && !scroll.isZoomBouncing && scroll.zoomScale <= scroll.minimumZoomScale + 0.01 }
+
+    override init(frame: CGRect) {
+        super.init(frame: frame)
+        scroll.frame = contentView.bounds
+        scroll.autoresizingMask = [.flexibleWidth, .flexibleHeight]
+        scroll.backgroundColor = .clear
+        scroll.minimumZoomScale = 1
+        scroll.maximumZoomScale = 6
+        scroll.contentInsetAdjustmentBehavior = .never
+        scroll.showsVerticalScrollIndicator = false
+        scroll.showsHorizontalScrollIndicator = false
+        scroll.panGestureRecognizer.isEnabled = false
+        scroll.delegate = self
+        contentView.addSubview(scroll)
+        photo.contentMode = .scaleAspectFit
+        photo.isAccessibilityElement = true
+        photo.accessibilityIdentifier = "imageGallery.image"
+        scroll.addSubview(photo)
+        let tap = UITapGestureRecognizer(target: self, action: #selector(singleTap))
+        let twice = UITapGestureRecognizer(target: self, action: #selector(doubleTap(_:)))
+        twice.numberOfTapsRequired = 2
+        tap.require(toFail: twice)
+        scroll.addGestureRecognizer(tap)
+        scroll.addGestureRecognizer(twice)
+
+        spinner.color = .white
+        spinner.hidesWhenStopped = true
+        var action = UIButton.Configuration.filled()
+        action.title = L10n.lookup("系统快速查看")
+        action.baseBackgroundColor = UIColor(white: 0.16, alpha: 0.86)
+        action.baseForegroundColor = .white
+        action.cornerStyle = .capsule
+        openOriginal.configuration = action
+        openOriginal.addAction(UIAction { [weak self] _ in self?.gallery?.showQuickLook() }, for: .touchUpInside)
+        for control in [spinner, openOriginal] {
+            control.translatesAutoresizingMaskIntoConstraints = false
+            contentView.addSubview(control)
+            NSLayoutConstraint.activate([control.centerXAnchor.constraint(equalTo: contentView.centerXAnchor),
+                                         control.centerYAnchor.constraint(equalTo: contentView.centerYAnchor)])
+        }
+        openOriginal.isHidden = true
+    }
+
+    @available(*, unavailable)
+    required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
+
+    func display(_ item: GalleryItem, in gallery: AttachmentImageGallery) {
+        self.gallery = gallery
+        guard itemID != item.id else { return }
+        itemID = item.id
+        photo.accessibilityLabel = item.title
+        openOriginal.isHidden = true
+        photo.image = MessageImageThumbnailCache.cachedImage(for: item.thumbnailRequest)
+        scroll.imageDidChange()
+        if photo.image == nil { spinner.startAnimating() }
+        load?.cancel()
+        load = Task { [weak self, url = item.url, id = item.id] in
+            let image = await GalleryImageLoader.shared.image(at: url)
+            guard !Task.isCancelled, let self, itemID == id else { return }
+            spinner.stopAnimating()
+            if let image {
+                // Replacing the thumbnail preserves any zoom or pan already in progress.
+                photo.image = image
+                scroll.setNeedsLayout()
+            } else {
+                openOriginal.isHidden = false
+            }
+        }
+    }
+
+    func endDisplaying() {
+        load?.cancel()
+        spinner.stopAnimating()
+        load = nil
+        itemID = nil
+        gallery = nil
+        pinching = false
+        photo.image = nil
+        scroll.imageDidChange()
+        scroll.panGestureRecognizer.isEnabled = false
+    }
+
+    @objc private func singleTap() { gallery?.toggleControls() }
+
+    @objc private func doubleTap(_ tap: UITapGestureRecognizer) {
+        guard photo.image != nil else { return }
+        if !atFit {
+            scroll.setZoomScale(scroll.minimumZoomScale, animated: true)
+        } else {
+            let point = tap.location(in: photo)
+            guard photo.bounds.contains(point) else { return }
+            let size = CGSize(width: scroll.bounds.width / 3, height: scroll.bounds.height / 3)
+            scroll.zoom(to: CGRect(x: point.x - size.width / 2, y: point.y - size.height / 2, width: size.width, height: size.height), animated: true)
+        }
+    }
+
+    func viewForZooming(in scrollView: UIScrollView) -> UIView? { photo.image == nil ? nil : photo }
+
+    func scrollViewWillBeginZooming(_ scrollView: UIScrollView, with view: UIView?) {
+        pinching = true
+        gallery?.zoomDidChange(in: self)
+    }
+
+    func scrollViewDidZoom(_ scrollView: UIScrollView) {
+        scroll.centerImage()
+        let canPan = scroll.zoomScale > scroll.minimumZoomScale + 0.01
+        if scroll.panGestureRecognizer.isEnabled != canPan {
+            scroll.panGestureRecognizer.isEnabled = canPan
+            gallery?.zoomDidChange(in: self)
+        }
+    }
+
+    func scrollViewDidEndZooming(_ scrollView: UIScrollView, with view: UIView?, atScale scale: CGFloat) {
+        pinching = false
+        gallery?.zoomDidChange(in: self)
+    }
+}
+
+private actor GalleryImageLoader {
+    static let shared = GalleryImageLoader()
+
+    func image(at url: URL) -> UIImage? {
+        guard !Task.isCancelled else { return nil }
+        return autoreleasepool {
+            guard let source = CGImageSourceCreateWithURL(url as CFURL, [kCGImageSourceShouldCache: false] as CFDictionary),
+                  CGImageSourceGetCount(source) == 1 else { return nil }
+            guard let info = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any],
+                  let width = (info[kCGImagePropertyPixelWidth] as? NSNumber)?.doubleValue,
+                  let height = (info[kCGImagePropertyPixelHeight] as? NSNumber)?.doubleValue,
+                  width > 0, height > 0 else { return nil }
+            // Bound the decoded bitmap, keeping long screenshots at their original detail when they fit.
+            let scale = min(1, sqrt(16_777_216 / (width * height)))
+            let longestSide = max(1, floor(max(width, height) * scale))
+            guard let cg = attachmentBitmap(from: source, maximumPixelSize: longestSide) else { return nil }
+            return UIImage(cgImage: cg)
+        }
+    }
 }
 
 @MainActor
@@ -1446,12 +1588,13 @@ private final class MessageImageScrollView: UIScrollView {
     func centerImage() {
         let horizontalInset = max((bounds.width - contentSize.width) / 2, 0)
         let verticalInset = max((bounds.height - contentSize.height) / 2, 0)
-        contentInset = UIEdgeInsets(
+        let inset = UIEdgeInsets(
             top: verticalInset,
             left: horizontalInset,
             bottom: verticalInset,
             right: horizontalInset
         )
+        if contentInset != inset { contentInset = inset }
     }
 
     private func layoutImageAtMinimumScaleIfNeeded() {
@@ -1479,248 +1622,5 @@ private final class MessageImageScrollView: UIScrollView {
         hostedImageView.transform = .identity
         hostedImageView.frame = CGRect(origin: .zero, size: fittedSize)
         contentSize = fittedSize
-    }
-}
-
-private struct ZoomableMessageImageView: UIViewRepresentable {
-    let image: UIImage
-    let accessibilityLabel: String
-    let onSingleTap: () -> Void
-    let onSave: () -> Void
-    let onCopy: () -> Void
-    let onShare: () -> Void
-    let onDismissChanged: (CGFloat) -> Void
-    let onDismissEnded: (CGFloat, CGFloat) -> Void
-
-    func makeCoordinator() -> Coordinator {
-        Coordinator(
-            image: image,
-            onSingleTap: onSingleTap,
-            onSave: onSave,
-            onCopy: onCopy,
-            onShare: onShare,
-            onDismissChanged: onDismissChanged,
-            onDismissEnded: onDismissEnded
-        )
-    }
-
-    func makeUIView(context: Context) -> UIScrollView {
-        let imageView = context.coordinator.imageView
-        let scrollView = MessageImageScrollView(imageView: imageView)
-        scrollView.backgroundColor = .clear
-        scrollView.delegate = context.coordinator
-        scrollView.minimumZoomScale = 1
-        scrollView.maximumZoomScale = 6
-        scrollView.bouncesZoom = true
-        scrollView.decelerationRate = .fast
-        scrollView.showsHorizontalScrollIndicator = false
-        scrollView.showsVerticalScrollIndicator = false
-        scrollView.isDirectionalLockEnabled = true
-        scrollView.contentInsetAdjustmentBehavior = .never
-        scrollView.panGestureRecognizer.isEnabled = false
-
-        imageView.image = image
-        imageView.contentMode = .scaleAspectFit
-        imageView.clipsToBounds = true
-        imageView.isUserInteractionEnabled = true
-        imageView.isAccessibilityElement = true
-        imageView.accessibilityLabel = accessibilityLabel
-        imageView.accessibilityHint = L10n.lookup("捏合或双击缩放，长按显示图片操作")
-        scrollView.addSubview(imageView)
-
-        let dismissPan = UIPanGestureRecognizer(
-            target: context.coordinator,
-            action: #selector(Coordinator.handleDismissPan(_:))
-        )
-        dismissPan.delegate = context.coordinator
-        dismissPan.maximumNumberOfTouches = 1
-        scrollView.addGestureRecognizer(dismissPan)
-
-        let singleTap = UITapGestureRecognizer(
-            target: context.coordinator,
-            action: #selector(Coordinator.handleSingleTap(_:))
-        )
-        let doubleTap = UITapGestureRecognizer(
-            target: context.coordinator,
-            action: #selector(Coordinator.handleDoubleTap(_:))
-        )
-        doubleTap.numberOfTapsRequired = 2
-        singleTap.require(toFail: doubleTap)
-        imageView.addGestureRecognizer(singleTap)
-        imageView.addGestureRecognizer(doubleTap)
-        imageView.addInteraction(UIContextMenuInteraction(delegate: context.coordinator))
-
-        context.coordinator.scrollView = scrollView
-        return scrollView
-    }
-
-    func updateUIView(_ scrollView: UIScrollView, context: Context) {
-        context.coordinator.update(
-            image: image,
-            onSingleTap: onSingleTap,
-            onSave: onSave,
-            onCopy: onCopy,
-            onShare: onShare,
-            onDismissChanged: onDismissChanged,
-            onDismissEnded: onDismissEnded
-        )
-        context.coordinator.imageView.accessibilityLabel = accessibilityLabel
-    }
-
-    @MainActor
-    final class Coordinator: NSObject, UIScrollViewDelegate, UIContextMenuInteractionDelegate, UIGestureRecognizerDelegate {
-        let imageView = UIImageView()
-        weak var scrollView: UIScrollView?
-        private var image: UIImage
-        private var onSingleTap: () -> Void
-        private var onSave: () -> Void
-        private var onCopy: () -> Void
-        private var onShare: () -> Void
-        private var onDismissChanged: (CGFloat) -> Void
-        private var onDismissEnded: (CGFloat, CGFloat) -> Void
-
-        init(
-            image: UIImage,
-            onSingleTap: @escaping () -> Void,
-            onSave: @escaping () -> Void,
-            onCopy: @escaping () -> Void,
-            onShare: @escaping () -> Void,
-            onDismissChanged: @escaping (CGFloat) -> Void,
-            onDismissEnded: @escaping (CGFloat, CGFloat) -> Void
-        ) {
-            self.image = image
-            self.onSingleTap = onSingleTap
-            self.onSave = onSave
-            self.onCopy = onCopy
-            self.onShare = onShare
-            self.onDismissChanged = onDismissChanged
-            self.onDismissEnded = onDismissEnded
-        }
-
-        func update(
-            image: UIImage,
-            onSingleTap: @escaping () -> Void,
-            onSave: @escaping () -> Void,
-            onCopy: @escaping () -> Void,
-            onShare: @escaping () -> Void,
-            onDismissChanged: @escaping (CGFloat) -> Void,
-            onDismissEnded: @escaping (CGFloat, CGFloat) -> Void
-        ) {
-            self.image = image
-            self.onSingleTap = onSingleTap
-            self.onSave = onSave
-            self.onCopy = onCopy
-            self.onShare = onShare
-            self.onDismissChanged = onDismissChanged
-            self.onDismissEnded = onDismissEnded
-            if imageView.image !== image {
-                imageView.image = image
-                (scrollView as? MessageImageScrollView)?.imageDidChange()
-            }
-        }
-
-        func viewForZooming(in scrollView: UIScrollView) -> UIView? {
-            imageView
-        }
-
-        func scrollViewDidZoom(_ scrollView: UIScrollView) {
-            updatePanAvailability(in: scrollView)
-            centerZoomedImage(in: scrollView)
-        }
-
-        func scrollViewDidEndZooming(
-            _ scrollView: UIScrollView,
-            with view: UIView?,
-            atScale scale: CGFloat
-        ) {
-            updatePanAvailability(in: scrollView)
-            centerZoomedImage(in: scrollView)
-        }
-
-        @objc func handleSingleTap(_ recognizer: UITapGestureRecognizer) {
-            guard recognizer.state == .ended else { return }
-            onSingleTap()
-        }
-
-        @objc func handleDoubleTap(_ recognizer: UITapGestureRecognizer) {
-            guard let scrollView else { return }
-            if scrollView.zoomScale > scrollView.minimumZoomScale + 0.02 {
-                scrollView.setZoomScale(scrollView.minimumZoomScale, animated: true)
-                return
-            }
-
-            let targetScale = min(3, scrollView.maximumZoomScale)
-            let point = recognizer.location(in: imageView)
-            let width = scrollView.bounds.width / targetScale
-            let height = scrollView.bounds.height / targetScale
-            let rect = CGRect(
-                x: point.x - width / 2,
-                y: point.y - height / 2,
-                width: width,
-                height: height
-            )
-            scrollView.zoom(to: rect, animated: true)
-        }
-
-        @objc func handleDismissPan(_ recognizer: UIPanGestureRecognizer) {
-            guard let scrollView else { return }
-            let translation = max(recognizer.translation(in: scrollView).y, 0)
-            switch recognizer.state {
-            case .began, .changed:
-                onDismissChanged(translation)
-            case .ended:
-                onDismissEnded(translation, recognizer.velocity(in: scrollView).y)
-            case .cancelled, .failed:
-                onDismissEnded(0, 0)
-            default:
-                break
-            }
-        }
-
-        func gestureRecognizerShouldBegin(_ gestureRecognizer: UIGestureRecognizer) -> Bool {
-            guard let pan = gestureRecognizer as? UIPanGestureRecognizer,
-                  let scrollView,
-                  scrollView.zoomScale <= scrollView.minimumZoomScale + 0.02 else {
-                return false
-            }
-            let velocity = pan.velocity(in: scrollView)
-            return velocity.y > 0 && abs(velocity.y) > abs(velocity.x) * 1.15
-        }
-
-        func contextMenuInteraction(
-            _ interaction: UIContextMenuInteraction,
-            configurationForMenuAtLocation location: CGPoint
-        ) -> UIContextMenuConfiguration? {
-            UIContextMenuConfiguration(identifier: nil, previewProvider: nil) { [weak self] _ in
-                guard let self else { return nil }
-                let save = UIAction(
-                    title: L10n.lookup("存储到照片"),
-                    image: UIImage(systemName: "square.and.arrow.down")
-                ) { [weak self] _ in
-                    self?.onSave()
-                }
-                let copy = UIAction(
-                    title: L10n.lookup("复制图片"),
-                    image: UIImage(systemName: "doc.on.doc")
-                ) { [weak self] _ in
-                    self?.onCopy()
-                }
-                let share = UIAction(
-                    title: L10n.lookup("分享"),
-                    image: UIImage(systemName: "square.and.arrow.up")
-                ) { [weak self] _ in
-                    self?.onShare()
-                }
-                return UIMenu(children: [save, copy, share])
-            }
-        }
-
-        private func updatePanAvailability(in scrollView: UIScrollView) {
-            scrollView.panGestureRecognizer.isEnabled = scrollView.zoomScale > scrollView.minimumZoomScale + 0.02
-        }
-
-        private func centerZoomedImage(in scrollView: UIScrollView) {
-            (scrollView as? MessageImageScrollView)?.centerImage()
-        }
     }
 }

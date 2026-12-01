@@ -96,22 +96,41 @@ final class AppLocalization {
 struct AppLanguagePicker: View {
     var usesSettingsRowStyle = false
 
+    private var selection: Binding<AppLanguage> {
+        Binding(get: { AppLocalization.shared.selection }, set: { AppLocalization.shared.select($0) })
+    }
+
+    private var choices: some View {
+        ForEach(AppLanguage.allCases) { language in
+            Text(verbatim: language.title).tag(language)
+        }
+    }
+
     var body: some View {
-        Picker(selection: Binding(
-            get: { AppLocalization.shared.selection },
-            set: { AppLocalization.shared.select($0) }
-        )) {
-            ForEach(AppLanguage.allCases) { language in
-                Text(language.title).tag(language)
-            }
-        } label: {
+        Group {
             if usesSettingsRowStyle {
-                SettingsOverviewRowLabel(title: "语言 / Language", systemImage: "globe")
+                Picker(selection: selection) {
+                    choices
+                } label: {
+                    SettingsOverviewRowLabel(title: "语言 / Language", systemImage: "globe")
+                }
+                .pickerStyle(.menu)
             } else {
-                Label("语言 / Language", systemImage: "globe")
+                Menu {
+                    Text(verbatim: L10n.lookup("语言 / Language"))
+                    Picker(selection: selection) {
+                        choices
+                    } label: {
+                        EmptyView()
+                    }
+                    .pickerStyle(.inline)
+                } label: {
+                    Image(systemName: "globe")
+                }
+                .accessibilityLabel(Text(verbatim: L10n.lookup("语言 / Language")))
+                .accessibilityValue(Text(verbatim: AppLocalization.shared.selection.title))
             }
         }
-        .pickerStyle(.menu)
         .accessibilityIdentifier("localization.languagePicker")
     }
 }

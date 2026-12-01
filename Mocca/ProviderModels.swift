@@ -914,6 +914,17 @@ struct ProviderProxySettings: Codable, Hashable, Sendable {
 }
 
 struct ProviderConfiguration: Codable, Identifiable, Hashable, Sendable {
+    static let defaultAssistantOutputTokenMaximum = 256_000
+
+    func maximumAssistantOutputTokens(for modelID: String) -> Int {
+        guard isOfficialOpenAI else { return Self.defaultAssistantOutputTokenMaximum }
+        switch modelID.lowercased() {
+        case "gpt-5.1", "gpt-5.1-2025-11-13": return 128_000
+        case "gpt-5.1-chat-latest": return 16_384
+        default: return Self.defaultAssistantOutputTokenMaximum
+        }
+    }
+
     var id: UUID
     var enabled: Bool
     var name: String

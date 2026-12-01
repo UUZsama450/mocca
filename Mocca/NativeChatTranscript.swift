@@ -695,6 +695,7 @@ struct NativeChatTranscript: View {
     var onCodeLayout: ([UUID: CGRect]) -> Void = { _ in }
     var onAttach: (UIScrollView) -> Void = { _ in }
     var onDetach: (UIScrollView) -> Void = { _ in }
+    var onStatusBarScrollToTop: (UIScrollView) -> Void = { _ in }
     var onPageEarlier: () -> Bool = { false }
     var onPageLater: () -> Bool = { false }
 
@@ -2259,6 +2260,16 @@ final class NativeChatTranscriptController: UIViewController, UICollectionViewDa
             self.updateAccessibility(geometry)
             #endif
         }
+    }
+
+    func scrollViewShouldScrollToTop(_ scrollView: UIScrollView) -> Bool {
+        // Keep the controller as UIKit's weak delegate for its whole lifetime.
+        // The registration validates ownership before requesting the existing
+        // historical-top navigation; UIKit must not also jump its local window.
+        guard scrollView === collection, !detached,
+              input.driver.controller === self else { return false }
+        input.onStatusBarScrollToTop(scrollView)
+        return false
     }
 
     func scrollViewWillBeginDragging(_ scrollView: UIScrollView) {

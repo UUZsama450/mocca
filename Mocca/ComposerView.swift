@@ -85,14 +85,82 @@ struct ComposerInputHeightAccess {
     let set: ((identity: ComposerInputIdentity, height: CGFloat)?, Bool) -> Void
 }
 
+struct ComposerShellMeasurement: Equatable, Sendable {
+    let height: CGFloat
+    let identity: ComposerInputIdentity
+    let showsAttachments: Bool
+
+    func attachmentStripResized(from previous: Self?) -> Bool {
+        guard let previous, previous.identity == identity else { return false }
+        return previous.showsAttachments != showsAttachments && abs(previous.height - height) > 0.5
+    }
+}
+
+extension Transaction {
+    init(composerTranscriptLift lifts: Bool) {
+        self.init(animation: nil)
+        disablesAnimations = true
+        composerTranscriptLift = lifts
+    }
+}
+
+/// UIKit can retarget a finger near the end of this narrow gap to the transcript.
+/// Admit the actual touch location, before the chat handles a tap-to-dismiss.
+private struct ComposerKeyboardGap: UIViewRepresentable {
+    final class TouchView: UIView, UIGestureRecognizerDelegate {
+        private let tap = UITapGestureRecognizer()
+
+        override func didMoveToWindow() {
+            super.didMoveToWindow()
+            tap.view?.removeGestureRecognizer(tap)
+            guard window != nil else { return }
+            var responder = next
+            while let current = responder {
+                if let host = current as? UIViewController {
+                    tap.delegate = self
+                    host.view.addGestureRecognizer(tap)
+                    return
+                }
+                responder = current.next
+            }
+        }
+
+        func gestureRecognizer(_ gestureRecognizer: UIGestureRecognizer, shouldReceive touch: UITouch) -> Bool {
+            let point = touch.location(in: self)
+            guard bounds.contains(point), let root = window?.rootViewController?.viewIfLoaded else { return false }
+            let keyboard = root.keyboardLayoutGuide.layoutFrame
+            let bottom = convert(CGPoint(x: point.x, y: bounds.maxY), to: root)
+            return keyboard.minY < root.bounds.maxY - root.safeAreaInsets.bottom
+                && keyboard.maxY >= root.bounds.maxY - 1
+                && bottom.x >= keyboard.minX && bottom.x < keyboard.maxX
+                && abs(bottom.y - keyboard.minY) <= 1
+        }
+
+        func gestureRecognizer(_ gestureRecognizer: UIGestureRecognizer,
+                               shouldBeRequiredToFailBy other: UIGestureRecognizer) -> Bool {
+            !(other is UIPanGestureRecognizer)
+        }
+    }
+
+    func makeUIView(context: Context) -> TouchView {
+        let view = TouchView()
+        view.isOpaque = false
+        view.isUserInteractionEnabled = false
+        return view
+    }
+
+    func updateUIView(_ view: TouchView, context: Context) {}
+}
+
 struct ComposerView: View {
     let inputHeight: ComposerInputHeightAccess
     var onInputHeightChange: (CGFloat) -> Void = { _ in }
     var onShellHeightChange: (CGFloat) -> Void = { _ in }
-    var onMeasuredHeight: (CGFloat) -> Void = { _ in }
+    var onMeasuredHeight: (ComposerShellMeasurement, Bool) -> Void = { _, _ in }
     @Environment(AppModel.self) private var model
     @Environment(\.colorScheme) private var colorScheme
     @State private var isFocused = false
+    @GestureState private var isPressingInput = false
     @State private var isGroupReplyControlExpanded = false
     @State private var inputResetID = 0
     @State private var sendSource = ComposerSendSource()
@@ -104,8 +172,15 @@ struct ComposerView: View {
     @State private var pasteConversionTask: Task<Void, Never>?
 
     private let inputFocusExpansion: CGFloat = 6
+    private let bottomGap: CGFloat = 6
     private let controlVisualHeight: CGFloat = 38
     private let leadingControlsVerticalOffset: CGFloat = 3
+
+    // Observe contact on the surfaces that focus the editor. UIKit handles text selection.
+    private var inputPress: some Gesture {
+        LongPressGesture(minimumDuration: .infinity)
+            .updating($isPressingInput) { pressing, state, _ in state = pressing }
+    }
 
     private var showsNamedModelEntry: Bool {
         model.selectedConversationIsGroupChat || model.preferences.composerModelEntryStyle == .name
@@ -145,6 +220,8 @@ struct ComposerView: View {
         let conversationID = model.selectedConversationID
         let inputRevision = inputResetID
         let inputIdentity = ComposerInputIdentity(conversationID: conversationID, resetRevision: inputRevision)
+        let showsAttachments = !model.pendingAttachmentItems.isEmpty
+        let shellShape = RoundedRectangle(cornerRadius: 30, style: .continuous)
         let editorFont = AppFontStore.uiFont(
             postScriptName: model.preferences.appFontPostScriptName,
             size: 18 * CGFloat(model.preferences.chatFontScale)
@@ -244,6 +321,7 @@ struct ComposerView: View {
                             requestInputFocus(inputIdentity)
                         }
                 )
+                .simultaneousGesture(inputPress)
 
             HStack(spacing: showsNamedModelEntry ? 6 : 10) {
                 HStack(spacing: 4) {
@@ -264,6 +342,7 @@ struct ComposerView: View {
                         .frame(height: leadingControlsVerticalOffset)
                         .contentShape(Rectangle())
                         .onTapGesture { requestInputFocus(inputIdentity) }
+                        .simultaneousGesture(inputPress)
                         .accessibilityHidden(true)
                         .offset(y: -leadingControlsVerticalOffset)
                 }
@@ -276,6 +355,7 @@ struct ComposerView: View {
                     .frame(height: controlVisualHeight)
                     .contentShape(Rectangle())
                     .onTapGesture { requestInputFocus(inputIdentity) }
+                    .simultaneousGesture(inputPress)
                     .accessibilityHidden(true)
 
                 if !model.visibleQuickPhrases.isEmpty {
@@ -379,15 +459,23 @@ struct ComposerView: View {
         .padding(.vertical, 12)
         .background(
             ComposerBackgroundSurface(
-                shape: RoundedRectangle(cornerRadius: 30, style: .continuous),
+                shape: shellShape,
                 backgroundOpacity: composerBackgroundOpacity,
                 usesLiquidGlass: model.preferences.useLiquidGlassComposer
             )
             .modifier(StableComposerGlassGeometryModifier(
                 enabled: model.preferences.useLiquidGlassComposer
             ))
-            .contentShape(RoundedRectangle(cornerRadius: 30, style: .continuous))
+            .overlay {
+                shellShape
+                    .fill(reduceMotion ? Color.primary : Color.white)
+                    .opacity(isPressingInput ? (reduceMotion ? 0.06 : 0.10) : 0)
+                    .animation(.easeOut(duration: 0.10), value: isPressingInput)
+                    .allowsHitTesting(false)
+            }
+            .contentShape(shellShape)
             .onTapGesture { requestInputFocus(inputIdentity) }
+            .simultaneousGesture(inputPress)
         )
         // Keep the shell and its controls in the same render group during a
         // keyboard-driven frame change. Liquid Glass otherwise may settle its
@@ -398,11 +486,25 @@ struct ComposerView: View {
         // Resolve keyboard motion once for the whole composer. A replacement
         // editor must enter at the shell's current position, not its endpoint.
         .geometryGroup()
+        .animation(isPressingInput ? .easeOut(duration: 0.10) : .spring(duration: 0.22, bounce: 0.08)) { shell in
+            shell.scaleEffect(isPressingInput && !reduceMotion ? 1.018 : 1)
+        }
+        .padding(.bottom, bottomGap)
+        .overlay(alignment: .bottom) {
+            if isFocused {
+                ComposerKeyboardGap()
+                    .frame(height: bottomGap)
+                    .accessibilityHidden(true)
+            }
+        }
         .padding(.horizontal, 12)
-        .padding(.bottom, 6)
-        .onGeometryChange(for: CGFloat.self) { proxy in
-            proxy.size.height
-        } action: { onMeasuredHeight($0) }
+        .onGeometryChange(for: ComposerShellMeasurement.self) { proxy in
+            ComposerShellMeasurement(height: proxy.size.height, identity: inputIdentity, showsAttachments: showsAttachments)
+        } action: { measurement in
+            guard measurement.identity.conversationID == model.selectedConversationID,
+                  measurement.identity.resetRevision == inputResetID else { return }
+            onMeasuredHeight(measurement, !reduceMotion)
+        }
         .onAppear {
             model.isComposerFocused = isFocused
         }
@@ -465,10 +567,7 @@ struct ComposerView: View {
         let editor = sendSource.input
         let liftsTranscript = previous != nil && isFocused && !reduceMotion
             && editor?.isFirstResponder == true && editor?.identity == identity && editor?.isPublishingEditedHeight == true
-        var transaction = Transaction(animation: nil)
-        transaction.disablesAnimations = true
-        transaction.composerTranscriptLift = liftsTranscript
-        withTransaction(transaction) {
+        withTransaction(Transaction(composerTranscriptLift: liftsTranscript)) {
             inputHeight.set((identity, height), liftsTranscript)
             if let previous { onInputHeightChange(height - previous) }
         }

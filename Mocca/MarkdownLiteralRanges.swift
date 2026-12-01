@@ -12,6 +12,7 @@ struct MarkdownLiteralRanges {
     private let units: [UInt16]
     private let lines: [Line]
     private(set) var ranges: [NSRange] = []
+    private var toolStrings = IndexSet()
 
     init(_ source: String, isStreaming: Bool = false) {
         units = Array(source.utf16)
@@ -86,19 +87,21 @@ struct MarkdownLiteralRanges {
         var blockIndex = 0
         var segmentStart: Int?
         var segmentEnd = 0
+        var arguments = ToolArguments(source)
         for line in lines {
             while blockIndex < blocks.count, NSMaxRange(blocks[blockIndex]) <= line.start { blockIndex += 1 }
             let blocked = blockIndex < blocks.count && blocks[blockIndex].location < line.end
             let blank = units[line.start..<line.contentEnd].allSatisfy(Self.isHorizontalSpace)
             if blocked || blank {
-                if let begin = segmentStart { scanInline(begin..<segmentEnd, isStreaming: isStreaming) }
+                if let begin = segmentStart { scanInline(begin..<segmentEnd, isStreaming: isStreaming, arguments: &arguments) }
                 segmentStart = nil
             } else {
                 if segmentStart == nil { segmentStart = line.start }
                 segmentEnd = line.end
             }
         }
-        if let begin = segmentStart { scanInline(begin..<segmentEnd, isStreaming: isStreaming) }
+        if let begin = segmentStart { scanInline(begin..<segmentEnd, isStreaming: isStreaming, arguments: &arguments) }
+        toolStrings = arguments.strings
         ranges.sort { $0.location < $1.location }
     }
 
@@ -113,7 +116,7 @@ struct MarkdownLiteralRanges {
     }
 
     func allowsMarker(at offset: Int) -> Bool {
-        !contains(offset) && !isEscaped(offset)
+        !contains(offset) && !toolStrings.contains(offset) && !isEscaped(offset)
     }
 
     private func isEscaped(_ offset: Int) -> Bool {
@@ -122,7 +125,7 @@ struct MarkdownLiteralRanges {
         return (offset - cursor) % 2 == 1
     }
 
-    private mutating func scanInline(_ segment: Range<Int>, isStreaming: Bool) {
+    private mutating func scanInline(_ segment: Range<Int>, isStreaming: Bool, arguments: inout ToolArguments) {
         var runs: [(start: Int, width: Int)] = []
         var cursor = segment.lowerBound
         while cursor < segment.upperBound {
@@ -138,17 +141,92 @@ struct MarkdownLiteralRanges {
             following[runs[index].width] = index
         }
         var index = 0
+        arguments.advance(to: segment.lowerBound)
         while index < runs.count {
             let run = runs[index]
-            if isEscaped(run.start) { index += 1; continue }
+            arguments.advance(to: run.start, accepting: { !isEscaped($0) })
+            // An accent inside an emoticon can finish an already-open span,
+            // but cannot open one and take the backtick of a later code example.
+            if arguments.strings.contains(run.start) || isEscaped(run.start)
+                || (run.width == 1 && isParentheticalAccent(at: run.start, in: segment)) {
+                index += 1
+                continue
+            }
             if let close = next[index] {
                 ranges.append(NSRange(location: run.start, length: runs[close].start + run.width - run.start))
+                arguments.advance(to: runs[close].start + run.width)
                 index = close + 1
             } else if isStreaming {
                 ranges.append(NSRange(location: run.start, length: segment.upperBound - run.start))
+                arguments.advance(to: segment.upperBound)
                 break
             } else { index += 1 }
         }
+        arguments.advance(to: segment.upperBound, accepting: { !isEscaped($0) })
+    }
+
+    /// Only a tool tag reached in prose owns JSON arguments. String contents
+    /// cannot open Markdown spans or issue a second control inside the payload.
+    private struct ToolArguments {
+        private static let opening = try! NSRegularExpression(pattern: #"<(?:kg|ks-image)>\s*\{"#, options: [.caseInsensitive])
+        private static let token = try! NSRegularExpression(pattern: #""(?:\\[^\r\n]|[^"\\\r\n])*(?:"|\\?(?=[\r\n]|\z))|[{}<]"#)
+        private let source: String
+        private lazy var openings: ArraySlice<NSTextCheckingResult> = {
+            guard source.utf8.contains(0x3C) else { return [] }
+            return Self.opening.matches(in: source, range: NSRange(source.startIndex..., in: source))[...]
+        }()
+        private(set) var strings = IndexSet()
+
+        init(_ source: String) {
+            self.source = source
+        }
+
+        mutating func advance(to limit: Int, accepting: (Int) -> Bool = { _ in false }) {
+            while let opening = openings.first, opening.range.location < limit {
+                openings.removeFirst()
+                guard accepting(opening.range.location) else { continue }
+                let text = source as NSString
+                let start = NSMaxRange(opening.range)
+                var end = text.length
+                var depth = 1
+                let range = NSRange(location: start, length: end - start)
+                Self.token.enumerateMatches(in: source, range: range) { token, _, stop in
+                    guard let token = token?.range else { return }
+                    switch text.character(at: token.location) {
+                    case 0x22: strings.insert(integersIn: token.location..<NSMaxRange(token))
+                    case 0x7B: depth += 1
+                    case 0x7D: depth -= 1
+                    default: depth = 0 // A raw '<' starts markup outside a malformed object.
+                    }
+                    if depth == 0 { end = token.location; stop.pointee = true }
+                }
+                while let next = openings.first, next.range.location < end { openings.removeFirst() }
+            }
+        }
+    }
+
+    private func isParentheticalAccent(at tick: Int, in segment: Range<Int>) -> Bool {
+        let left = units[segment.lowerBound..<tick]
+        let right = units[(tick + 1)..<segment.upperBound]
+        let before = left.reversed().first { !Self.isHorizontalSpace($0) }
+        let after = right.first { !Self.isHorizontalSpace($0) }
+        func category(_ unit: UInt16?) -> Unicode.GeneralCategory? {
+            unit.flatMap(Unicode.Scalar.init)?.properties.generalCategory
+        }
+        guard category(after) == .closePunctuation || category(before) == .openPunctuation else { return false }
+
+        func isBoundary(_ unit: UInt16) -> Bool {
+            let kind = category(unit)
+            return unit == 96 || Self.isNewline(unit) || kind == .openPunctuation || kind == .closePunctuation
+        }
+        guard let open = left.lastIndex(where: isBoundary), category(units[open]) == .openPunctuation,
+              let close = right.firstIndex(where: isBoundary), category(units[close]) == .closePunctuation else { return false }
+        let inside = String(decoding: units[(open + 1)..<close], as: UTF16.self)
+        // An unfinished inline example around a tag still owns its contents.
+        if inside.contains("<"), inside.range(of: #"<[!/?A-Za-z]"#, options: .regularExpression) != nil { return false }
+        let content = inside.unicodeScalars.filter { $0.value != 96 && !$0.properties.isWhitespace }
+        let marks = content.filter { CharacterSet.symbols.contains($0) || CharacterSet.punctuationCharacters.contains($0) }
+        return marks.contains { !$0.isASCII } || (!marks.isEmpty && marks.count == content.count)
     }
 
     private static func contentStart(_ line: Line, units: [UInt16]) -> (index: Int, indentation: Int, quoteDepth: Int) {

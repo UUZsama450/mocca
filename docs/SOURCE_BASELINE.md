@@ -1,6 +1,12 @@
 # Source baseline
 
-## Current release 1.0.11 (5372)
+## Current phone source 1.0.11 (5396)
+
+The app and Live Activity extension on `main` declare build 5396. All 169 product files match the source used for the installed iPhone build. [SHA-256 manifest](SOURCE_5396_SHA256.json).
+
+`main` 上的主应用和实时活动扩展均为 1.0.11（5396）。已逐一核对 169 个产品文件，均与 iPhone 安装包的构建源码一致。[SHA-256 校验清单](SOURCE_5396_SHA256.json)。
+
+## Tagged release 1.0.11 (5372)
 
 Build 5372 uses the product sources from phone build 5371. Both targets declare 1.0.11 (5372). The public configuration takes the optional QQ invitation from a local build setting. The device build and the GitHub source share the same 169 product files. [SHA-256 manifest](SOURCE_5372_SHA256.json) · [Release notes](../CHANGELOG.md).
 
