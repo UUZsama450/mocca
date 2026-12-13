@@ -685,7 +685,7 @@ struct MoccaCalendarEventEditorView: View {
             Spacer()
             Picker(title, selection: selection, content: content)
                 .labelsHidden()
-                .pickerStyle(.menu)
+                .settingsMenuPickerStyle()
         }
         .padding(.horizontal, 16)
         .frame(minHeight: 54)
@@ -707,7 +707,7 @@ struct MoccaCalendarEventEditorView: View {
                 Text(L10n.lookup("提前 7 天")).tag(Int?.some(7))
             }
             .labelsHidden()
-            .pickerStyle(.menu)
+            .settingsMenuPickerStyle()
         }
         .padding(.horizontal, 16)
         .frame(minHeight: 54)

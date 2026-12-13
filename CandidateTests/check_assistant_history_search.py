@@ -51,6 +51,7 @@ struct ChatMessage {
     var versionGroupID: String? = nil
     var version: Int = 0
     var createdAt = Date(timeIntervalSince1970: 1)
+    var isPendingUserSend: Bool? = nil
     var attachments = ["DO_NOT_RETURN_ATTACHMENT"]
     // PRODUCTION_VERSION_KEY
 }
@@ -64,7 +65,9 @@ struct ChatMessage {
         get { reads.append(id); return records[id] }
         set { records[id] = newValue }
     }
-    func revision(for id: UUID) -> UInt64 { generation }
+    func versionedMessages(for id: UUID) -> (messages: [ChatMessage]?, revision: UInt64) {
+        (self[id], generation)
+    }
 }
 @MainActor final class Model {
     var assistants: [AssistantProfile] = []
@@ -76,6 +79,7 @@ struct ChatMessage {
     }
     func conversation(for id: UUID) -> Conversation? { conversations.first { $0.id == id } }
     var selectedMessageProjectionCache: SelectedMessageProjectionCache?
+    var messageVersionLookupCache: MessageVersionLookupCache?
     var selectedConversationID = UUID()
     var currentAssistantID = UUID()
     // PRODUCTION_MODEL
@@ -122,6 +126,15 @@ TESTS = r'''
             }
             return model
         }
+        let pending = fixture()
+        pending.messagesByConversation[owned] = [
+            ChatMessage(id: uid(700), conversationID: owned, text: "unsent marker", isPendingUserSend: true)
+        ]
+        let pendingSearch = pending.makeConversationHistorySearcher(conversationID: origin, assistantID: owner)
+        check(matches(await pendingSearch("unsent marker", 8)).isEmpty, "unsent messages stay out of assistant search")
+        pending.messagesByConversation[owned]?[0].isPendingUserSend = false
+        check(ids(await pendingSearch("unsent marker", 8)) == [owned.uuidString], "sent messages become searchable")
+
         let model = fixture()
         let search = model.makeConversationHistorySearcher(conversationID: origin, assistantID: owner)
         let initial = await search(" needle ", 8)
@@ -352,6 +365,7 @@ def main():
     source = source.replace("// PRODUCTION_MODEL", "\n".join(extracted.values()).replace("private ", ""))
     source += block(tools, "func toolResultJSONString(") + "\n"
     source += block(tools, "enum LocalToolName {") + "\n"
+    source += block(app, "private struct MessageVersionLookupCache {").replace("private ", "") + "\n"
     source += block(app, "private struct SelectedMessageProjection {").replace("private ", "") + "\n"
     source += block(app, "private struct SelectedMessageProjectionCache {").replace("private ", "") + "\n"
     source += "enum ToolFixture {\n" + block(tools, "static func toolError(") + "\n"

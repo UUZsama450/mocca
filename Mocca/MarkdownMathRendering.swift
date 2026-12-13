@@ -26,6 +26,10 @@ enum MarkdownMathRendering {
         let dark: UIColor
         let cachePrefix: String
 
+        func key(_ latex: String, display: Bool) -> NSString {
+            (cachePrefix + "\(display)|" + latex) as NSString
+        }
+
         init(fontSize: CGFloat, color: UIColor) {
             self.fontSize = min(max(fontSize, 8), 64)
             scale = min(3, max(1, UIGraphicsImageRendererFormat.preferred().scale))
@@ -43,24 +47,33 @@ enum MarkdownMathRendering {
         // the entire (possibly long) message for every formula.
         let source = text.string as NSString
         var searchRange = NSRange(location: 0, length: source.length)
-        var located: [(index: Int, range: NSRange)] = []
+        // Keep hits alive through this replacement pass. A miss near the end
+        // must not evict an earlier formula before we reach it in reverse.
+        var preparedStyle: RenderStyle?
+        var located: [(index: Int, range: NSRange, cached: Entry?)] = []
         located.reserveCapacity(tokens.count)
         for (index, token) in tokens.enumerated() {
             let range = source.range(of: token.marker, options: [], range: searchRange)
             guard range.location != NSNotFound else { continue }
-            located.append((index, range))
-            searchRange = NSRange(location: NSMaxRange(range), length: source.length - NSMaxRange(range))
-        }
-        // Resolve appearance and scale once per inline surface, and only if a
-        // complete formula actually requests rendering.
-        var preparedStyle: RenderStyle?
-        for (index, range) in located.reversed() {
-            let token = tokens[index]
-            let entry: Entry?
+            var cached: Entry?
             if token.isClosed, index < 64 {
                 let style = preparedStyle ?? RenderStyle(fontSize: fontSize, color: color)
                 preparedStyle = style
-                entry = rendered(token, style: style)
+                if tokens.count > 1 {
+                    let latex = token.latex.trimmingCharacters(in: .whitespacesAndNewlines)
+                    if latex.utf8.count <= 2048 {
+                        cached = cache.object(forKey: style.key(latex, display: token.display))
+                    }
+                }
+            }
+            located.append((index, range, cached))
+            searchRange = NSRange(location: NSMaxRange(range), length: source.length - NSMaxRange(range))
+        }
+        for (index, range, cached) in located.reversed() {
+            let token = tokens[index]
+            let entry: Entry?
+            if token.isClosed, index < 64, let style = preparedStyle {
+                entry = cached ?? rendered(token, style: style)
             } else {
                 entry = nil
             }
@@ -86,18 +99,36 @@ enum MarkdownMathRendering {
         }
     }
 
+    // Adjacent cells share one font size. The template uses only alpha,
+    // so appearance changes do not invalidate its raster cache key.
+    private static var tableStyle: RenderStyle?
+
+    /// SwiftUI table cells embed the same cached bitmap as native prose.
+    /// Never squash long equations to fit a narrow column.
+    static func tableImage(_ token: MarkdownMathSyntax.Token, fontSize: CGFloat,
+                           availableWidth: CGFloat) -> (image: UIImage, descent: CGFloat)? {
+        guard token.isClosed else { return nil }
+        if tableStyle?.fontSize != fontSize {
+            tableStyle = RenderStyle(fontSize: fontSize, color: .label)
+        }
+        guard let style = tableStyle, let entry = rendered(token, style: style),
+              let image = entry.image,
+              image.size.width <= availableWidth else { return nil }
+        return (image, entry.descent)
+    }
+
     private static func rendered(_ token: MarkdownMathSyntax.Token, style: RenderStyle) -> Entry? {
         let latex = token.latex.trimmingCharacters(in: .whitespacesAndNewlines)
         let size = style.fontSize
         let scale = style.scale
         let light = style.light
         let dark = style.dark
-        let key = (style.cachePrefix + "\(token.display)|" + latex) as NSString
-        if let entry = cache.object(forKey: key) { return entry }
-        // Limit recursive TeX and raster allocation before entering the library.
         guard !latex.isEmpty, latex.utf8.count <= 2048 else { return nil }
-        // This dependency can silently skip unsupported literal characters.
-        // Reject such input as a whole instead of displaying a changed equation.
+        let key = style.key(latex, display: token.display)
+        // Also covers a duplicate that was first rendered during this pass.
+        if let entry = cache.object(forKey: key) { return entry }
+        // A successful parse can still omit TeX control characters such as a
+        // bare %. Keep the source when rendering would change the equation.
         if containsUnsupportedLiteral(in: latex) {
             let failed = Entry(nil)
             cache.setObject(failed, forKey: key, cost: latex.utf8.count + 64)
@@ -111,6 +142,8 @@ enum MarkdownMathRendering {
             if byte == 92 { commands += 1 }
             if depth > 24 || commands > 128 { return nil }
         }
+        // Preserve inline fraction sizing and side limits from the previous engine.
+        MTLayoutConventions.current = .tex
         let label = MTMathUILabel()
         label.displayErrorInline = false
         label.fontSize = size
@@ -179,7 +212,15 @@ enum MarkdownMathRendering {
             // The pinned engine treats a bare apostrophe as a text quote,
             // not TeX's superscript prime. Keep that spelling intact too.
             if character == "'" { return true }
-            if MTMathAtomFactory.atom(forCharacter: character) == nil { return true }
+            if MTMathAtomFactory.atom(forCharacter: character) != nil { continue }
+            // SwiftMath 1.8 also handles Unicode after the basic lookup fails.
+            // Accept Han characters and recognized math symbols, not arbitrary
+            // fallback glyphs (including emoji) or invisible formatting marks.
+            guard character.unicodeScalars.count == 1,
+                  let scalar = character.unicodeScalars.first, !scalar.isASCII,
+                  let atom = MTMathAtomFactory.atom(forUnicodeCharacter: character, inTextMode: false),
+                  scalar.properties.isUnifiedIdeograph || atom.type != .ordinary
+                    || MTMathAtomFactory.latexSymbolName(for: atom) != nil else { return true }
         }
         return false
     }

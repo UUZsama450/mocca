@@ -33,9 +33,11 @@ struct ChatRequestMessage: @unchecked Sendable {
     let contentBlocks: [[String: Any]]?
     let functionCalls: [(String, [String: Any])]?
     let functionResponses: [(String, String)]?
+    let geminiFunctionIDs: [String?]?
     /// Provider output retained only for the active tool loop, including opaque signatures.
     let responseItems: [[String: Any]]?
     let geminiParts: [[String: Any]]?
+    let mistralEntries: [[String: Any]]?
 
     init(
         role: String,
@@ -49,8 +51,10 @@ struct ChatRequestMessage: @unchecked Sendable {
         contentBlocks: [[String: Any]]? = nil,
         functionCalls: [(String, [String: Any])]? = nil,
         functionResponses: [(String, String)]? = nil,
+        geminiFunctionIDs: [String?]? = nil,
         responseItems: [[String: Any]]? = nil,
-        geminiParts: [[String: Any]]? = nil
+        geminiParts: [[String: Any]]? = nil,
+        mistralEntries: [[String: Any]]? = nil
     ) {
         self.role = role
         self.content = content
@@ -63,8 +67,10 @@ struct ChatRequestMessage: @unchecked Sendable {
         self.contentBlocks = contentBlocks
         self.functionCalls = functionCalls
         self.functionResponses = functionResponses
+        self.geminiFunctionIDs = geminiFunctionIDs
         self.responseItems = responseItems
         self.geminiParts = geminiParts
+        self.mistralEntries = mistralEntries
     }
 }
 
@@ -122,29 +128,81 @@ struct ChatRequestOptions: @unchecked Sendable {
     }
 }
 
+/// URLSession transfers ownership of its downloaded file to the caller.
+final class GeneratedChatFile: Sendable {
+    let url: URL
+    let name: String
+    let mimeType: String?
+    let byteCount: Int
+
+    init(url: URL, name: String, mimeType: String?, byteCount: Int) {
+        self.url = url
+        self.name = name
+        self.mimeType = mimeType
+        self.byteCount = byteCount
+    }
+
+    deinit { try? FileManager.default.removeItem(at: url) }
+}
+
+private final class MistralFileTransfer: NSObject, URLSessionDownloadDelegate {
+    static let delegate = MistralFileTransfer()
+    static let maximumBytes = 25_000_000
+
+    func urlSession(_ session: URLSession, downloadTask: URLSessionDownloadTask,
+                    didFinishDownloadingTo location: URL) {}
+
+    func urlSession(_ session: URLSession, downloadTask: URLSessionDownloadTask,
+                    didWriteData bytesWritten: Int64, totalBytesWritten: Int64,
+                    totalBytesExpectedToWrite: Int64) {
+        if max(totalBytesWritten, totalBytesExpectedToWrite) > Self.maximumBytes {
+            downloadTask.cancel()
+        }
+    }
+
+    func urlSession(_ session: URLSession, task: URLSessionTask,
+                    willPerformHTTPRedirection response: HTTPURLResponse,
+                    newRequest request: URLRequest, completionHandler: @escaping (URLRequest?) -> Void) {
+        guard let target = request.url, target.scheme?.lowercased() == "https" else {
+            completionHandler(nil)
+            return
+        }
+        // Only the file metadata request carries provider and model headers.
+        let origin = task.originalRequest?.url
+        let sameOrigin = origin?.scheme?.lowercased() == target.scheme?.lowercased()
+            && origin?.host?.lowercased() == target.host?.lowercased()
+            && (origin?.port ?? 443) == (target.port ?? 443)
+        completionHandler(task is URLSessionDownloadTask || sameOrigin ? request : nil)
+    }
+}
+
 enum ChatStreamEvent: @unchecked Sendable {
     case text(String)
     case reasoning(String)
     case usage(StreamUsage)
+    // Name only. Never pass this hint to the executor, prompt or store.
+    case preparingTool(Int, String)
     case toolCalls([ToolCallInfo])
     case toolResults([ToolResultInfo])
     case generatedImage(Data, mimeType: String)
+    case generatedFile(GeneratedChatFile)
     case imageGenerationProgress(String)
 
     var containsReplyContent: Bool {
         switch self {
         case .text(let value), .reasoning(let value):
             return !value.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        case .generatedFile: return true
         case .generatedImage(let data, _): return !data.isEmpty
         case .toolCalls(let calls): return !calls.isEmpty
         case .toolResults(let results): return !results.isEmpty
-        case .usage, .imageGenerationProgress: return false
+        case .usage, .imageGenerationProgress, .preparingTool: return false
         }
     }
 
     var deliversImmediately: Bool {
         switch self {
-        case .imageGenerationProgress, .generatedImage: return true
+        case .imageGenerationProgress, .generatedImage, .generatedFile: return true
         default: return false
         }
     }
@@ -202,6 +260,7 @@ enum AIChatServiceError: LocalizedError {
     case invalidResponse
     case emptyResponse
     case invalidGeneratedImage
+    case incompleteToolCall
     case textOutputUnsupported
     case generatedImageSaveFailed
     case providerStreamError(String)
@@ -225,6 +284,7 @@ enum AIChatServiceError: LocalizedError {
             }
         case .invalidResponse: ErrorLocalization.lookup("服务商返回了无法识别的数据")
         case .emptyResponse: ErrorLocalization.lookup("服务商没有返回内容")
+        case .incompleteToolCall: ErrorLocalization.lookup("服务商返回了不完整的工具参数，请重试。")
         case .invalidGeneratedImage: ErrorLocalization.lookup("服务商返回了图片，但图片数据格式无法读取")
         case .textOutputUnsupported: ErrorLocalization.lookup("所选模型仅支持图片输出，请选择文字模型")
         case .generatedImageSaveFailed: ErrorLocalization.lookup("已收到图片，但无法读取或保存；请重试")
@@ -343,12 +403,16 @@ enum AIChatService {
 
                     let stream: AsyncThrowingStream<ChatStreamEvent, Error>
                     switch provider.type {
-                    case .openAI:
+                    case .openAI, .mistral:
+                        if MistralRequestPolicy.usesConversations(provider: provider, modelID: modelID, options: options) {
+                            stream = mistralConversationsStream(provider: provider, modelID: modelID, messages: messages, options: options)
+                        } else {
                         stream = usesOpenAIResponses(provider: provider, modelID: modelID, builtInSearch: options.builtInSearch, builtInImageGeneration: options.builtInImageGeneration, hasFunctionTools: !(options.tools?.isEmpty ?? true))
                             ? openAIResponsesStream(provider: provider, modelID: modelID, messages: messages, options: options)
                             : (options.builtInSearch
                                 ? openAIStreamWithTools(provider: provider, modelID: modelID, messages: messages, options: options)
                                 : openAIStream(provider: provider, modelID: modelID, messages: messages, options: options))
+                        }
                     case .claude:
                         stream = options.builtInSearch
                             ? claudeStreamWithTools(provider: provider, modelID: modelID, messages: messages, options: options)
@@ -436,10 +500,14 @@ enum AIChatService {
 
                         let stream: AsyncThrowingStream<ChatStreamEvent, Error>
                         switch provider.type {
-                        case .openAI:
+                        case .openAI, .mistral:
+                            if MistralRequestPolicy.usesConversations(provider: provider, modelID: modelID, options: roundOptions) {
+                                stream = mistralConversationsStream(provider: provider, modelID: modelID, messages: conversationMessages, options: roundOptions)
+                            } else {
                             stream = usesOpenAIResponses(provider: provider, modelID: modelID, builtInSearch: options.builtInSearch, builtInImageGeneration: options.builtInImageGeneration, hasFunctionTools: !(options.tools?.isEmpty ?? true))
                                 ? openAIResponsesStream(provider: provider, modelID: modelID, messages: conversationMessages, options: roundOptions)
                                 : openAIStreamWithTools(provider: provider, modelID: modelID, messages: conversationMessages, options: roundOptions)
+                            }
                         case .claude:
                             stream = claudeStreamWithTools(provider: provider, modelID: modelID, messages: conversationMessages, options: roundOptions)
                         case .google:
@@ -465,7 +533,7 @@ enum AIChatService {
                                 pendingToolCalls.append(contentsOf: calls)
                             case .toolResults:
                                 break
-                            case .generatedImage, .imageGenerationProgress:
+                            case .generatedImage, .generatedFile, .imageGenerationProgress, .preparingTool:
                                 continuation.yield(event)
                             }
                         }
@@ -491,7 +559,7 @@ enum AIChatService {
                         continuation.yield(.toolResults(toolResults))
 
                         switch provider.type {
-                        case .openAI:
+                        case .openAI, .mistral:
                             let reasoningDetails = pendingToolCalls.lazy.compactMap {
                                 $0.metadata?["openrouter_reasoning_details"] as? [[String: Any]]
                             }.first
@@ -565,9 +633,11 @@ enum AIChatService {
             toolCallsJSON: toolCallsJSON,
             reasoning: assistantReasoning.isEmpty ? nil : assistantReasoning,
             reasoningDetailsJSON: assistantReasoningDetails,
+            contentBlocks: toolCalls.lazy.compactMap { $0.metadata?["mistral_chat_content"] as? [[String: Any]] }.first,
             responseItems: toolCalls.lazy.compactMap {
                 $0.metadata?["responses_output"] as? [[String: Any]]
-            }.first
+            }.first,
+            mistralEntries: toolCalls.lazy.compactMap { $0.metadata?["mistral_entries"] as? [[String: Any]] }.first
         )
         result.append(assistantMsg)
         for tr in toolResults {
@@ -659,7 +729,7 @@ enum AIChatService {
 
         var request: URLRequest
         switch provider.type {
-        case .openAI:
+        case .openAI, .mistral:
             guard let baseModelsURL = endpoint(baseURL: provider.baseURL, path: "/models") else {
                 throw AIChatServiceError.invalidURL
             }
@@ -702,12 +772,29 @@ enum AIChatService {
 
         let models: [ModelConfiguration]
         switch provider.type {
-        case .openAI:
+        case .openAI, .mistral:
             let entries = object["data"] as? [[String: Any]] ?? []
             models = entries.compactMap { entry in
                 guard let id = entry["id"] as? String, !id.isEmpty else { return nil }
                 if provider.isOpenRouter || entry["supported_parameters"] is [String] {
                     return catalogModelConfiguration(entry: entry, id: id)
+                }
+                if MistralRequestPolicy.supportsNativeAPI(provider),
+                   let capabilities = entry["capabilities"] as? [String: Any] {
+                    let kind: ModelKind = capabilities["embedding"] as? Bool == true ? .embedding : .chat
+                    // The official catalog also includes OCR, moderation and
+                    // audio-only endpoints that cannot receive chat requests.
+                    if kind == .chat, capabilities["completion_chat"] as? Bool == false { return nil }
+                    var input: [ModelModality] = [.text]
+                    if capabilities["vision"] as? Bool == true { input.append(.image) }
+                    var abilities: [ModelAbility] = []
+                    if kind == .chat {
+                        if capabilities["function_calling"] as? Bool == true { abilities.append(.tool) }
+                        if capabilities["reasoning"] as? Bool == true { abilities.append(.reasoning) }
+                    }
+                    return ModelConfiguration(id: id,
+                        displayName: (entry["name"] as? String) ?? (entry["display_name"] as? String),
+                        capabilityOverride: ModelCapabilities(kind: kind, input: input, output: [.text], abilities: abilities))
                 }
                 return ModelConfiguration(id: id, displayName: entry["display_name"] as? String)
             }
@@ -748,7 +835,7 @@ enum AIChatService {
 
         var request = URLRequest(url: url)
         switch provider.type {
-        case .openAI:
+        case .openAI, .mistral:
             request.setValue("Bearer \(apiKey)", forHTTPHeaderField: "Authorization")
         case .claude:
             request.setValue(apiKey, forHTTPHeaderField: "x-api-key")
@@ -1028,6 +1115,13 @@ enum AIChatService {
         return model.builtInTools.contains { $0 != .imageGeneration }
     }
 
+    private static func toolArguments(_ json: String) throws -> [String: Any] {
+        guard let object = try? JSONSerialization.jsonObject(with: Data(json.utf8)) as? [String: Any] else {
+            throw AIChatServiceError.incompleteToolCall
+        }
+        return object
+    }
+
     private static func openAIResponsesStream(
         provider: ProviderConfiguration,
         modelID: String,
@@ -1095,7 +1189,8 @@ enum AIChatService {
                     let (bytes, response) = try await makeSession(for: provider).bytes(for: request)
                     try await validateStreamingResponse(response, bytes: bytes)
 
-                    var functionCalls: [String: (id: String, name: String, arguments: String)] = [:]
+                    var pendingFunctionIDs = Set<String>()
+                    var responseCompleted = false
                     var completedOutput: [[String: Any]] = []
                     var outputByIndex: [Int: [String: Any]] = [:]
                     var emittedImageKeys = Set<String>()
@@ -1157,45 +1252,29 @@ enum AIChatService {
                                 break
                             }
                             guard item["type"] as? String == "function_call" else { break }
-                            let key = (item["id"] as? String)
-                                ?? String(object["output_index"] as? Int ?? functionCalls.count)
-                            functionCalls[key] = (
-                                id: (item["call_id"] as? String) ?? key,
-                                name: (item["name"] as? String) ?? "",
-                                arguments: (item["arguments"] as? String) ?? ""
-                            )
+                            if let name = item["name"] as? String, !name.isEmpty {
+                                continuation.yield(.preparingTool(object["output_index"] as? Int ?? 0, name))
+                            }
+                            pendingFunctionIDs.insert(item["id"] as? String ?? String(object["output_index"] as? Int ?? 0))
                         case "response.function_call_arguments.delta":
-                            let key = (object["item_id"] as? String)
-                                ?? String(object["output_index"] as? Int ?? 0)
-                            let existing = functionCalls[key] ?? (
-                                id: (object["call_id"] as? String) ?? key,
-                                name: (object["name"] as? String) ?? "",
-                                arguments: ""
-                            )
-                            functionCalls[key] = (
-                                id: existing.id,
-                                name: existing.name,
-                                arguments: existing.arguments + ((object["delta"] as? String) ?? "")
-                            )
+                            pendingFunctionIDs.insert(object["item_id"] as? String ?? String(object["output_index"] as? Int ?? 0))
                         case "response.output_item.done":
                             guard let item = object["item"] as? [String: Any] else { break }
                             outputByIndex[object["output_index"] as? Int ?? outputByIndex.count] = item
-                            let key = (item["id"] as? String)
-                                ?? String(object["output_index"] as? Int ?? 0)
                             if item["type"] as? String == "function_call" {
-                                let existing = functionCalls[key]
-                                functionCalls[key] = (
-                                    id: (item["call_id"] as? String) ?? existing?.id ?? key,
-                                    name: (item["name"] as? String) ?? existing?.name ?? "",
-                                    arguments: (item["arguments"] as? String) ?? existing?.arguments ?? ""
-                                )
+                                pendingFunctionIDs.insert(item["id"] as? String ?? String(object["output_index"] as? Int ?? 0))
                             } else if let event = try imageEvent(
                                 from: item,
                                 emittedKeys: &emittedImageKeys
                             ) {
                                 continuation.yield(event)
                             }
+                        case "response.incomplete":
+                            let response = object["response"] as? [String: Any]
+                            let output = response?["output"] as? [[String: Any]] ?? []
+                            if !pendingFunctionIDs.isEmpty || output.contains(where: { $0["type"] as? String == "function_call" }) { throw AIChatServiceError.incompleteToolCall }
                         case "response.completed":
+                            responseCompleted = true
                             if let responseObject = object["response"] as? [String: Any] {
                                 if let usage = responseObject["usage"] as? [String: Any] {
                                     let event = ChatStreamEvent.usage(StreamUsage(
@@ -1213,13 +1292,7 @@ enum AIChatService {
                                 completedOutput = output
                                 for (index, item) in output.enumerated() {
                                     if item["type"] as? String == "function_call" {
-                                        let key = (item["id"] as? String) ?? String(index)
-                                        let existing = functionCalls[key]
-                                        functionCalls[key] = (
-                                            id: (item["call_id"] as? String) ?? existing?.id ?? key,
-                                            name: (item["name"] as? String) ?? existing?.name ?? "",
-                                            arguments: (item["arguments"] as? String) ?? existing?.arguments ?? ""
-                                        )
+                                        pendingFunctionIDs.insert(item["id"] as? String ?? String(index))
                                     } else if let event = try imageEvent(
                                         from: item,
                                         emittedKeys: &emittedImageKeys
@@ -1238,26 +1311,22 @@ enum AIChatService {
                         : completedOutput
                     // Calls may depend on earlier calls in the same response.
                     // Dictionary/ID order is not the model's output order.
-                    let outputCalls: [(id: String, name: String, arguments: String)] = replayOutput.compactMap { item in
-                        guard item["type"] as? String == "function_call",
-                              let id = item["call_id"] as? String,
-                              let name = item["name"] as? String else { return nil }
-                        return (id, name, item["arguments"] as? String ?? "{}")
+                    let outputCalls = replayOutput.filter { $0["type"] as? String == "function_call" }
+                    let completedIDs = Set(replayOutput.enumerated().compactMap { index, item -> String? in
+                        guard item["type"] as? String == "function_call" else { return nil }
+                        return item["id"] as? String ?? String(index)
+                    })
+                    let calls: [ToolCallInfo] = try outputCalls.map { item in
+                        guard responseCompleted, (item["status"] as? String ?? "completed") == "completed",
+                              let id = item["call_id"] as? String, !id.isEmpty,
+                              let name = item["name"] as? String, !name.isEmpty,
+                              let json = item["arguments"] as? String else { throw AIChatServiceError.incompleteToolCall }
+                        return ToolCallInfo(id: id, name: name, arguments: try toolArguments(json),
+                                            metadata: ["responses_output": replayOutput])
                     }
-                    let orderedCalls = outputCalls.isEmpty
-                        ? functionCalls.sorted { $0.key < $1.key }.map(\.value)
-                        : outputCalls
-                    let calls: [ToolCallInfo] = orderedCalls.compactMap { call in
-                        guard !call.name.isEmpty else { return nil }
-                        let arguments: [String: Any]
-                        if let data = call.arguments.data(using: .utf8),
-                           let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
-                            arguments = object
-                        } else {
-                            arguments = [:]
-                        }
-                        return ToolCallInfo(id: call.id, name: call.name, arguments: arguments,
-                                            metadata: replayOutput.isEmpty ? nil : ["responses_output": replayOutput])
+                    guard Set(calls.map(\.id)).count == calls.count,
+                          pendingFunctionIDs.isSubset(of: completedIDs) else {
+                        throw AIChatServiceError.incompleteToolCall
                     }
                     if !calls.isEmpty {
                         let event = ChatStreamEvent.toolCalls(calls)
@@ -1412,22 +1481,7 @@ enum AIChatService {
                 request.setValue("application/json", forHTTPHeaderField: "Content-Type")
                 request.setValue("text/event-stream", forHTTPHeaderField: "Accept")
                 request.setValue("Bearer \(apiKey)", forHTTPHeaderField: "Authorization")
-                var wireMessages: [[String: Any]] = messages.map { message in
-                    guard !message.images.isEmpty else {
-                        return ["role": message.role, "content": message.content]
-                    }
-                    var parts: [[String: Any]] = []
-                    if !message.content.isEmpty {
-                        parts.append(["type": "text", "text": message.content])
-                    }
-                    for image in message.images {
-                        parts.append([
-                            "type": "image_url",
-                            "image_url": ["url": "data:\(image.mimeType);base64,\(image.base64Data)"]
-                        ])
-                    }
-                    return ["role": message.role, "content": parts]
-                }
+                var wireMessages = openAIChatMessages(messages, provider: provider, modelID: modelID)
                 if let systemPrompt = options.systemPrompt {
                     wireMessages.insert(["role": "system", "content": systemPrompt], at: 0)
                 }
@@ -1437,7 +1491,7 @@ enum AIChatService {
                     "stream": true
                 ]
                 // OpenRouter 的部分上游不接受 stream_options；其余 OpenAI 兼容接口保留 usage 统计。
-                if !provider.isOpenRouter {
+                if !provider.isOpenRouter && !MistralRequestPolicy.usesNativeChat(provider) {
                     body["stream_options"] = ["include_usage": true]
                 }
                 if let temperature = options.temperature {
@@ -1489,12 +1543,7 @@ enum AIChatService {
                 let choices = object["choices"] as? [[String: Any]]
                 if let delta = choices?.first?["delta"] as? [String: Any]
                     ?? choices?.first?["message"] as? [String: Any] {
-                    for reasoning in visibleReasoningChunks(in: delta) {
-                        events.append(.reasoning(reasoning))
-                    }
-                    if let content = delta["content"] as? String, !content.isEmpty {
-                        events.append(.text(content))
-                    }
+                    events += chatCompletionContentEvents(in: delta)
                 }
                 return events
             }
@@ -1526,26 +1575,7 @@ enum AIChatService {
                 let (claudeBudget, maxTokens) = options.claudeTokenLimits
                 var body: [String: Any] = [
                     "model": modelID,
-                    "messages": messages.map { message -> [String: Any] in
-                        let role = message.role == "assistant" ? "assistant" : "user"
-                        guard !message.images.isEmpty else {
-                            return ["role": role, "content": message.content]
-                        }
-                        var parts: [[String: Any]] = message.images.map { image in
-                            [
-                                "type": "image",
-                                "source": [
-                                    "type": "base64",
-                                    "media_type": image.mimeType,
-                                    "data": image.base64Data
-                                ]
-                            ]
-                        }
-                        if !message.content.isEmpty {
-                            parts.append(["type": "text", "text": message.content])
-                        }
-                        return ["role": role, "content": parts]
-                    },
+                    "messages": claudeMessages(messages),
                     "max_tokens": maxTokens,
                     "stream": true
                 ]
@@ -1641,24 +1671,7 @@ enum AIChatService {
                 request.setValue("application/json", forHTTPHeaderField: "Content-Type")
                 request.setValue("text/event-stream", forHTTPHeaderField: "Accept")
                 var body: [String: Any] = [
-                    "contents": messages.map { message -> [String: Any] in
-                        var parts: [[String: Any]] = []
-                        if !message.content.isEmpty || message.images.isEmpty {
-                            parts.append(["text": message.content])
-                        }
-                        for image in message.images {
-                            parts.append([
-                                "inline_data": [
-                                    "mime_type": image.mimeType,
-                                    "data": image.base64Data
-                                ]
-                            ])
-                        }
-                        return [
-                            "role": message.role == "assistant" ? "model" : "user",
-                            "parts": parts
-                        ]
-                    }
+                    "contents": geminiMessages(messages)
                 ]
                 if let systemPrompt = options.systemPrompt {
                     body["systemInstruction"] = ["parts": [["text": systemPrompt]]]
@@ -1713,10 +1726,70 @@ enum AIChatService {
         )
     }
 
+    private static func claudeMessages(_ messages: [ChatRequestMessage]) -> [[String: Any]] {
+        messages.map { message in
+            let role = message.role == "assistant" ? "assistant" : "user"
+            if let blocks = message.contentBlocks, !blocks.isEmpty {
+                return ["role": role, "content": blocks]
+            }
+            guard !message.images.isEmpty else {
+                return ["role": role, "content": message.content]
+            }
+            var parts: [[String: Any]] = message.images.map { image in
+                ["type": "image", "source": ["type": "base64", "media_type": image.mimeType, "data": image.base64Data]]
+            }
+            if !message.content.isEmpty {
+                parts.append(["type": "text", "text": message.content])
+            }
+            return ["role": role, "content": parts]
+        }
+    }
+
+    private static func geminiMessages(_ messages: [ChatRequestMessage]) -> [[String: Any]] {
+        messages.map { message -> [String: Any] in
+            let role = message.role == "assistant" ? "model" : "user"
+            if let parts = message.geminiParts, !parts.isEmpty {
+                return ["role": role, "parts": parts]
+            }
+            if let fcs = message.functionCalls, !fcs.isEmpty {
+                let parts: [[String: Any]] = fcs.enumerated().map { index, call in
+                    var value: [String: Any] = ["name": call.0, "args": call.1]
+                    if let ids = message.geminiFunctionIDs, ids.indices.contains(index) { value["id"] = ids[index] }
+                    return ["functionCall": value]
+                }
+                return ["role": "model", "parts": parts]
+            }
+            if let frs = message.functionResponses, !frs.isEmpty {
+                let parts: [[String: Any]] = frs.enumerated().map { index, result in
+                    let (name, content) = result
+                    var responseDict: [String: Any] = ["name": name]
+                    if let ids = message.geminiFunctionIDs, ids.indices.contains(index) { responseDict["id"] = ids[index] }
+                    if let data = content.data(using: .utf8),
+                       let parsed = try? JSONSerialization.jsonObject(with: data) {
+                        responseDict["response"] = parsed
+                    } else {
+                        responseDict["response"] = ["result": content]
+                    }
+                    return ["functionResponse": responseDict]
+                }
+                return ["role": "user", "parts": parts]
+            }
+            var parts: [[String: Any]] = []
+            if !message.content.isEmpty || message.images.isEmpty {
+                parts.append(["text": message.content])
+            }
+            for image in message.images {
+                parts.append(["inline_data": ["mime_type": image.mimeType, "data": image.base64Data]])
+            }
+            return ["role": role, "parts": parts]
+        }
+    }
+
     private static func openAIChatMessages(
         _ messages: [ChatRequestMessage], provider: ProviderConfiguration, modelID: String
     ) -> [[String: Any]] {
-        let usesDeepSeekReasoning = !provider.isOpenRouter && (
+        let usesMistralFormat = MistralRequestPolicy.usesNativeChat(provider)
+        let usesDeepSeekReasoning = !provider.isOpenRouter && !usesMistralFormat && (
             URL(string: provider.baseURL)?.host?.lowercased() == "api.deepseek.com"
             || modelID.lowercased().contains("deepseek")
         )
@@ -1735,7 +1808,9 @@ enum AIChatService {
             }
             if message.role == "assistant" {
                 if let calls = message.toolCallsJSON, !calls.isEmpty { result["tool_calls"] = calls }
-                if provider.isOpenRouter, message.toolCallsJSON?.isEmpty == false {
+                if usesMistralFormat, let blocks = message.contentBlocks, !blocks.isEmpty {
+                    result["content"] = blocks
+                } else if provider.isOpenRouter, message.toolCallsJSON?.isEmpty == false {
                     if let details = message.reasoningDetailsJSON, !details.isEmpty {
                         result["reasoning_details"] = details
                     } else if let reasoning = message.reasoning, !reasoning.isEmpty {
@@ -1762,6 +1837,7 @@ enum AIChatService {
             let task = Task {
                 do {
                     let apiKey = normalizedAPIKey(for: provider)
+                    let usesMistralFormat = MistralRequestPolicy.usesNativeChat(provider)
                     let path = provider.chatPath.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
                         ? "/chat/completions"
                         : provider.chatPath
@@ -1783,7 +1859,7 @@ enum AIChatService {
                         "messages": wireMessages,
                         "stream": true
                     ]
-                    if !provider.isOpenRouter {
+                    if !provider.isOpenRouter && !usesMistralFormat {
                         body["stream_options"] = ["include_usage": true]
                     }
                     if let temperature = options.temperature { body["temperature"] = temperature }
@@ -1817,8 +1893,10 @@ enum AIChatService {
                     let (bytes, response) = try await makeSession(for: provider).bytes(for: request)
                     try await validateStreamingResponse(response, bytes: bytes)
 
+                    var completedToolCalls = false
                     var toolCallAccumulator: [Int: (id: String?, name: String, args: String)] = [:]
                     var openRouterReasoningDetails: [[String: Any]] = []
+                    var mistralContentBlocks: [[String: Any]] = []
 
                     var searchCitations = NativeSearchCitations()
 
@@ -1859,22 +1937,22 @@ enum AIChatService {
                            !details.isEmpty {
                             openRouterReasoningDetails.append(contentsOf: details)
                         }
-                        for reasoning in visibleReasoningChunks(in: delta) {
-                            let event = ChatStreamEvent.reasoning(reasoning)
-                            continuation.yield(event)
+                        if usesMistralFormat {
+                            if let blocks = delta["content"] as? [[String: Any]] { mistralContentBlocks += blocks }
+                            else if let text = delta["content"] as? String, !text.isEmpty { mistralContentBlocks.append(["type": "text", "text": text]) }
                         }
-                        if let content = delta["content"] as? String, !content.isEmpty {
-                            let event = ChatStreamEvent.text(content)
-                            continuation.yield(event)
-                        }
+                        for event in chatCompletionContentEvents(in: delta) { continuation.yield(event) }
 
                         if let toolCalls = delta["tool_calls"] as? [[String: Any]] {
-                            for tc in toolCalls {
-                                let idx = tc["index"] as? Int ?? 0
+                            for (position, tc) in toolCalls.enumerated() {
+                                let idx = tc["index"] as? Int ?? position
                                 let fn = tc["function"] as? [String: Any] ?? [:]
                                 let existing = toolCallAccumulator[idx]
                                 let id = (tc["id"] as? String).flatMap { $0.isEmpty ? nil : $0 }
                                 let name = (fn["name"] as? String).flatMap { $0.isEmpty ? nil : $0 }
+                                if let name, existing?.name != name {
+                                    continuation.yield(.preparingTool(idx, name))
+                                }
                                 toolCallAccumulator[idx] = (
                                     id: id ?? existing?.id,
                                     name: name ?? existing?.name ?? "",
@@ -1883,40 +1961,37 @@ enum AIChatService {
                             }
                         }
 
-                        let finishReason = choice["finish_reason"] as? String
-                        if finishReason == "tool_calls" || finishReason == "stop" {
-                            if !toolCallAccumulator.isEmpty && finishReason == "tool_calls" {
-                                break
-                            }
+                        if let reason = choice["finish_reason"] as? String, !toolCallAccumulator.isEmpty {
+                            guard reason == "tool_calls" || reason == "stop" else { throw AIChatServiceError.incompleteToolCall }
+                            completedToolCalls = true
+                            break
                         }
                     }
 
                     if !toolCallAccumulator.isEmpty {
+                        guard completedToolCalls else { throw AIChatServiceError.incompleteToolCall }
                         var calls: [ToolCallInfo] = []
                         for (index, entry) in toolCallAccumulator
                             .sorted(by: { $0.key < $1.key })
                             .enumerated() {
                             let value = entry.value
-                            let args: [String: Any]
-                            if let data = value.args.data(using: .utf8),
-                               let parsed = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
-                                args = parsed
-                            } else {
-                                args = [:]
-                            }
-                            let id = value.id ?? "call_\(UUID().uuidString.prefix(8))"
-                            var metadata: [String: Any]?
+                            guard !value.name.isEmpty else { throw AIChatServiceError.incompleteToolCall }
+                            let args = try toolArguments(value.args)
+                            let fallback = usesMistralFormat
+                                ? String(UUID().uuidString.replacingOccurrences(of: "-", with: "").prefix(9))
+                                : "call_\(UUID().uuidString.prefix(8))"
+                            let id = value.id ?? fallback
+                            var metadata: [String: Any] = [:]
                             if index == 0, !openRouterReasoningDetails.isEmpty {
-                                metadata = [
-                                    "openrouter_reasoning_details": openRouterReasoningDetails
-                                ]
+                                metadata["openrouter_reasoning_details"] = openRouterReasoningDetails
                             }
+                            if index == 0, !mistralContentBlocks.isEmpty { metadata["mistral_chat_content"] = mistralContentBlocks }
                             calls.append(
                                 ToolCallInfo(
                                     id: id,
                                     name: value.name,
                                     arguments: args,
-                                    metadata: metadata
+                                    metadata: metadata.isEmpty ? nil : metadata
                                 )
                             )
                         }
@@ -1958,26 +2033,9 @@ enum AIChatService {
                     let thinkingEnabled = thinkingBudget != 0
                     let (claudeBudget, maxTokens) = options.claudeTokenLimits
 
-                    let wireMessages: [[String: Any]] = messages.map { message in
-                        let role = message.role == "assistant" ? "assistant" : "user"
-                        if let blocks = message.contentBlocks, !blocks.isEmpty {
-                            return ["role": role, "content": blocks]
-                        }
-                        guard !message.images.isEmpty else {
-                            return ["role": role, "content": message.content]
-                        }
-                        var parts: [[String: Any]] = message.images.map { image in
-                            ["type": "image", "source": ["type": "base64", "media_type": image.mimeType, "data": image.base64Data]]
-                        }
-                        if !message.content.isEmpty {
-                            parts.append(["type": "text", "text": message.content])
-                        }
-                        return ["role": role, "content": parts]
-                    }
-
                     var body: [String: Any] = [
                         "model": modelID,
-                        "messages": wireMessages,
+                        "messages": claudeMessages(messages),
                         "max_tokens": maxTokens,
                         "stream": true
                     ]
@@ -2012,6 +2070,8 @@ enum AIChatService {
                     let (bytes, response) = try await makeSession(for: provider).bytes(for: request)
                     try await validateStreamingResponse(response, bytes: bytes)
 
+                    var toolStopReason: String?
+                    var messageStopped = false
                     var currentBlockType: String?
                     var currentBlock: [String: Any]?
                     var replayBlocks: [[String: Any]] = []
@@ -2051,7 +2111,12 @@ enum AIChatService {
                                 ))
                                 continuation.yield(event)
                             }
+                        case "message_stop":
+                            messageStopped = true
                         case "message_delta":
+                            if let delta = object["delta"] as? [String: Any], let reason = delta["stop_reason"] as? String {
+                                toolStopReason = reason
+                            }
                             if let usage = object["usage"] as? [String: Any] {
                                 let event = ChatStreamEvent.usage(StreamUsage(
                                     promptTokens: nil,
@@ -2068,6 +2133,9 @@ enum AIChatService {
                                 if blockType == "tool_use" {
                                     currentToolID = block["id"] as? String ?? ""
                                     currentToolName = block["name"] as? String ?? ""
+                                    if !currentToolName.isEmpty {
+                                        continuation.yield(.preparingTool(pendingToolCalls.count, currentToolName))
+                                    }
                                     currentToolArgsBuffer = ""
                                 }
                             }
@@ -2101,21 +2169,20 @@ enum AIChatService {
                                 }
                             }
                         case "content_block_stop":
-                            if !currentToolArgsBuffer.isEmpty,
-                               let data = currentToolArgsBuffer.data(using: .utf8),
-                               let input = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
-                                currentBlock?["input"] = input
-                            }
-                            if currentBlockType == "tool_use" && !currentToolID.isEmpty {
+                            if currentBlockType == "tool_use" {
+                                guard !currentToolID.isEmpty, !currentToolName.isEmpty else { throw AIChatServiceError.incompleteToolCall }
                                 let args: [String: Any]
-                                if let data = currentToolArgsBuffer.data(using: .utf8),
-                                   let parsed = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
-                                    args = parsed
+                                if currentToolArgsBuffer.isEmpty, let input = currentBlock?["input"] as? [String: Any] {
+                                    args = input
                                 } else {
-                                    args = currentBlock?["input"] as? [String: Any] ?? [:]
+                                    args = try toolArguments(currentToolArgsBuffer)
                                 }
                                 currentBlock?["input"] = args
                                 pendingToolCalls.append(ToolCallInfo(id: currentToolID, name: currentToolName, arguments: args))
+                            }
+                            if currentBlockType != "tool_use", !currentToolArgsBuffer.isEmpty,
+                               let input = try? toolArguments(currentToolArgsBuffer) {
+                                currentBlock?["input"] = input
                             }
                             if let block = currentBlock { replayBlocks.append(block) }
                             currentBlock = nil
@@ -2125,7 +2192,9 @@ enum AIChatService {
                         }
                     }
 
+                    guard currentBlockType != "tool_use" else { throw AIChatServiceError.incompleteToolCall }
                     if !pendingToolCalls.isEmpty {
+                        guard messageStopped, toolStopReason == "tool_use" else { throw AIChatServiceError.incompleteToolCall }
                         pendingToolCalls[0].metadata = ["claude_content_blocks": replayBlocks]
                         let event = ChatStreamEvent.toolCalls(pendingToolCalls)
                         continuation.yield(event)
@@ -2169,39 +2238,7 @@ enum AIChatService {
                     request.setValue("text/event-stream", forHTTPHeaderField: "Accept")
 
                     var body: [String: Any] = [
-                        "contents": messages.map { message -> [String: Any] in
-                            let role = message.role == "assistant" ? "model" : "user"
-                            if let parts = message.geminiParts, !parts.isEmpty {
-                                return ["role": role, "parts": parts]
-                            }
-                            if let fcs = message.functionCalls, !fcs.isEmpty {
-                                let parts: [[String: Any]] = fcs.map { name, args in
-                                    ["functionCall": ["name": name, "args": args] as [String: Any]]
-                                }
-                                return ["role": "model", "parts": parts]
-                            }
-                            if let frs = message.functionResponses, !frs.isEmpty {
-                                let parts: [[String: Any]] = frs.map { name, content in
-                                    var responseDict: [String: Any] = ["name": name]
-                                    if let data = content.data(using: .utf8),
-                                       let parsed = try? JSONSerialization.jsonObject(with: data) {
-                                        responseDict["response"] = parsed
-                                    } else {
-                                        responseDict["response"] = ["result": content]
-                                    }
-                                    return ["functionResponse": responseDict]
-                                }
-                                return ["role": "user", "parts": parts]
-                            }
-                            var parts: [[String: Any]] = []
-                            if !message.content.isEmpty || message.images.isEmpty {
-                                parts.append(["text": message.content])
-                            }
-                            for image in message.images {
-                                parts.append(["inline_data": ["mime_type": image.mimeType, "data": image.base64Data]])
-                            }
-                            return ["role": role, "parts": parts]
-                        }
+                        "contents": geminiMessages(messages)
                     ]
                     if let systemPrompt = options.systemPrompt {
                         body["systemInstruction"] = ["parts": [["text": systemPrompt]]]
@@ -2242,6 +2279,7 @@ enum AIChatService {
                     let (bytes, response) = try await makeSession(for: provider).bytes(for: request)
                     try await validateStreamingResponse(response, bytes: bytes)
 
+                    var finishReason: String?
                     var pendingToolCalls: [ToolCallInfo] = []
                     var replayParts: [[String: Any]] = []
 
@@ -2256,6 +2294,7 @@ enum AIChatService {
                               let object = try JSONSerialization.jsonObject(with: data) as? [String: Any] else { continue }
 
                         let candidates = object["candidates"] as? [[String: Any]]
+                        if let reason = candidates?.first?["finishReason"] as? String { finishReason = reason }
                         let content = candidates?.first?["content"] as? [String: Any]
                         if let parts = content?["parts"] as? [[String: Any]] {
                             replayParts.append(contentsOf: parts)
@@ -2266,11 +2305,15 @@ enum AIChatService {
                                         : .text(text)
                                     continuation.yield(event)
                                 }
-                                if let fc = part["functionCall"] as? [String: Any],
-                                   let name = fc["name"] as? String {
+                                if let fc = part["functionCall"] as? [String: Any] {
+                                    guard let name = fc["name"] as? String, !name.isEmpty,
+                                          fc["args"] == nil || fc["args"] is [String: Any] else {
+                                        throw AIChatServiceError.incompleteToolCall
+                                    }
                                     let args = fc["args"] as? [String: Any] ?? [:]
                                     let providerID = fc["id"] as? String
                                     let id = providerID ?? "gemini_\(UUID().uuidString.prefix(8))"
+                                    continuation.yield(.preparingTool(pendingToolCalls.count, name))
                                     pendingToolCalls.append(ToolCallInfo(id: id, name: name, arguments: args,
                                         metadata: providerID.map { ["gemini_call_id": $0] }))
                                 }
@@ -2291,6 +2334,7 @@ enum AIChatService {
                     }
 
                     if !pendingToolCalls.isEmpty {
+                        guard finishReason == "STOP" else { throw AIChatServiceError.incompleteToolCall }
                         var metadata = pendingToolCalls[0].metadata ?? [:]
                         metadata["gemini_parts"] = replayParts
                         pendingToolCalls[0].metadata = metadata
@@ -2390,6 +2434,10 @@ enum AIChatService {
         case .google:
             guard !tools.contains(where: { $0["google_search"] != nil || $0["googleSearch"] != nil }) else { return }
             searchTool = ["google_search": [String: Any]()]
+        case .mistral:
+            // Native search is supplied by MistralRequestPolicy to Conversations,
+            // never as a Chat Completions tool.
+            throw AIChatServiceError.unsupportedBuiltInSearch
         case .openAI:
             if provider.isOpenRouter {
                 guard !tools.contains(where: { $0["type"] as? String == "openrouter:web_search" }) else { return }
@@ -2507,6 +2555,129 @@ enum AIChatService {
     /// OpenRouter may stream plaintext via `reasoning`/`reasoning_content`, or
     /// normalized summary/text blocks via `reasoning_details`. Prefer the direct
     /// field when both are present so the same reasoning is not rendered twice.
+    private static func mistralConversationsStream(
+        provider: ProviderConfiguration, modelID: String,
+        messages: [ChatRequestMessage], options: ChatRequestOptions
+    ) -> AsyncThrowingStream<ChatStreamEvent, Error> {
+        AsyncThrowingStream { continuation in
+            let task = Task {
+                do {
+                    var custom: [String: Any] = [:]
+                    mergeCustomBody(provider, modelID: modelID, into: &custom)
+                    let body = MistralRequestPolicy.body(provider: provider, modelID: modelID,
+                                                        messages: messages, options: options, custom: custom)
+                    guard let url = endpoint(baseURL: MistralRequestPolicy.conversationsBaseURL(provider), path: "/conversations") else {
+                        throw AIChatServiceError.invalidURL
+                    }
+                    var request = URLRequest(url: url)
+                    request.httpMethod = "POST"
+                    request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+                    request.setValue("text/event-stream", forHTTPHeaderField: "Accept")
+                    let apiKey = normalizedAPIKey(for: provider)
+                    request.setValue("Bearer \(apiKey)", forHTTPHeaderField: "Authorization")
+                    applyCustomHeaders(provider, modelID: modelID, to: &request)
+                    request.httpBody = try JSONSerialization.data(withJSONObject: body, options: [.sortedKeys])
+                    let (bytes, response) = try await makeSession(for: provider).bytes(for: request)
+                    try await validateStreamingResponse(response, bytes: bytes)
+                    var decoder = MistralConversationDecoder(previousEntries: messages.flatMap { $0.mistralEntries ?? [] })
+                    var eventName = ""
+                    var pending = ""
+                    for try await line in bytes.lines {
+                        try Task.checkCancellation()
+                        if line.hasPrefix("event:") { eventName = String(line.dropFirst(6)).trimmingCharacters(in: .whitespaces); continue }
+                        guard line.hasPrefix("data:") else { continue }
+                        let fragment = String(line.dropFirst(5)).trimmingCharacters(in: .whitespaces)
+                        if fragment == "[DONE]" { break }
+                        pending += (pending.isEmpty ? "" : "\n") + fragment
+                        guard let data = pending.data(using: .utf8),
+                              var object = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+                            if pending.utf8.count > 2_000_000 { throw AIChatServiceError.invalidResponse }
+                            continue
+                        }
+                        pending = ""
+                        if object["type"] == nil { object["type"] = eventName }
+                        for event in try decoder.consume(object) { continuation.yield(event) }
+                        if decoder.finished { break }
+                    }
+                    try Task.checkCancellation()
+                    let calls = try decoder.toolCalls()
+                    for file in decoder.files {
+                        for event in try await mistralFileEvents(file, provider: provider, modelID: modelID, apiKey: apiKey) { continuation.yield(event) }
+                    }
+                    if !calls.isEmpty { continuation.yield(.toolCalls(calls)) }
+                    continuation.finish()
+                } catch is CancellationError { continuation.finish() }
+                catch { continuation.finish(throwing: userFacingStreamError(error, messages: messages)) }
+            }
+            continuation.onTermination = { _ in task.cancel() }
+        }
+    }
+
+    private static func mistralFileEvents(_ file: [String: Any], provider: ProviderConfiguration, modelID: String, apiKey: String) async throws -> [ChatStreamEvent] {
+        let value: String
+        if let id = file["file_id"] as? String {
+            guard id.range(of: #"^[A-Za-z0-9_-]+$"#, options: .regularExpression) != nil else { throw AIChatServiceError.invalidResponse }
+            guard let url = endpoint(baseURL: MistralRequestPolicy.conversationsBaseURL(provider), path: "/files/\(id)/url") else {
+                throw AIChatServiceError.invalidURL
+            }
+            var request = URLRequest(url: url)
+            request.setValue("Bearer \(apiKey)", forHTTPHeaderField: "Authorization")
+            applyCustomHeaders(provider, modelID: modelID, to: &request)
+            let (data, response) = try await makeSession(for: provider).data(for: request, delegate: MistralFileTransfer.delegate)
+            try validate(response, body: data)
+            guard let object = try JSONSerialization.jsonObject(with: data) as? [String: Any],
+                  let signed = object["url"] as? String else { throw AIChatServiceError.invalidResponse }
+            value = signed
+        } else if let signed = file["file_url"] as? String { value = signed }
+        else { throw AIChatServiceError.invalidResponse }
+        guard let url = URL(string: value),
+              url.scheme?.lowercased() == "https", url.host != nil else { throw AIChatServiceError.invalidResponse }
+        let rawName = (file["file_name"] as? String ?? "").replacingOccurrences(of: "\\\\", with: "/")
+        let name = (rawName as NSString).lastPathComponent
+        let type = (file["file_type"] as? String ?? "").lowercased()
+        let ext = (name as NSString).pathExtension.lowercased()
+        let isImage = type.hasPrefix("image/") || ["png", "jpg", "jpeg", "webp", "gif"].contains(ext)
+        // Signed storage uses a fresh request, without the service's credentials.
+        let (temporary, response) = try await makeSession(for: provider).download(
+            for: URLRequest(url: url), delegate: MistralFileTransfer.delegate
+        )
+        do {
+            try Task.checkCancellation()
+            try validate(response)
+            let size = try temporary.resourceValues(forKeys: [.fileSizeKey]).fileSize ?? 0
+            guard size > 0, size <= MistralFileTransfer.maximumBytes else { throw AIChatServiceError.invalidResponse }
+            if isImage {
+                let image = try Data(contentsOf: temporary, options: .mappedIfSafe)
+                try? FileManager.default.removeItem(at: temporary)
+                return [.generatedImage(image, mimeType: response.mimeType ?? (ext == "jpg" ? "image/jpeg" : "image/\\(ext)"))]
+            }
+            let file = GeneratedChatFile(url: temporary, name: name.isEmpty ? ErrorLocalization.lookup("生成的文件") : name,
+                                         mimeType: response.mimeType, byteCount: size)
+            return [.generatedFile(file)]
+        } catch {
+            try? FileManager.default.removeItem(at: temporary)
+            throw error
+        }
+    }
+
+    private static func chatCompletionContentEvents(in delta: [String: Any]) -> [ChatStreamEvent] {
+        let reasoning = visibleReasoningChunks(in: delta)
+        var events = reasoning.map(ChatStreamEvent.reasoning)
+        if let text = delta["content"] as? String, !text.isEmpty { events.append(.text(text)) }
+        else if let blocks = delta["content"] as? [[String: Any]] {
+            for block in blocks {
+                if block["type"] as? String == "text", let text = block["text"] as? String, !text.isEmpty {
+                    events.append(.text(text))
+                } else if block["type"] as? String == "thinking", reasoning.isEmpty {
+                    for part in block["thinking"] as? [[String: Any]] ?? [] {
+                        if part["type"] as? String == "text", let text = part["text"] as? String, !text.isEmpty { events.append(.reasoning(text)) }
+                    }
+                }
+            }
+        }
+        return events
+    }
+
     private static func visibleReasoningChunks(in delta: [String: Any]) -> [String] {
         if let direct = (delta["reasoning_content"] as? String)
             ?? (delta["reasoning"] as? String),

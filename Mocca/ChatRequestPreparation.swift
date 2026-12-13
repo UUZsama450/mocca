@@ -16,9 +16,29 @@ enum ChatRequestPreparation {
         progress: (String) -> Void = { _ in },
         report: (UUID, String) -> Void = { _, _ in }
     ) async throws -> [ChatRequestMessage] {
-        let archiveExpansion = try await ZIPAttachmentPreparation.expand(
-            contextMessages.filter { $0.isPendingUserSend != true }, progress: progress
-        )
+        // Generated documents are available in history. Keep their names in context
+        // without reopening an output PDF or expanding an output ZIP on every turn.
+        let outgoing = contextMessages.compactMap { message -> ChatMessage? in
+            guard message.isPendingUserSend != true else { return nil }
+            guard message.role == .assistant, !message.attachments.isEmpty else { return message }
+            // Exclude automatic reuse before quota, OCR and image-reference selection.
+            // A user explicitly attaching the same image again remains a new upload.
+            var message = message
+            let originals = message.attachments.filter { $0.isGeneratedReplyImage && !$0.allowsGeneratedHistory }
+            if !originals.isEmpty {
+                let omitted = Set(originals.map(\.id))
+                message.attachments.removeAll { omitted.contains($0.id) }
+                message.text += (message.text.isEmpty ? "" : "\n\n") + "[生成图片 \(originals.count) 张，未附原图]"
+            }
+            let files = message.attachments.filter { $0.metadata["source"] == AttachmentStore.generatedFileSource }
+            guard !files.isEmpty else { return message }
+            var copy = message
+            copy.attachments.removeAll { $0.metadata["source"] == AttachmentStore.generatedFileSource }
+            let names = files.map { $0.fileName ?? "文件" }.joined(separator: "、")
+            copy.text += (copy.text.isEmpty ? "" : "\n\n") + "[生成的文件：\(names)]"
+            return copy
+        }
+        let archiveExpansion = try await ZIPAttachmentPreparation.expand(outgoing, progress: progress)
         // Hold temporary files until every document, image and OCR read finishes.
         defer { withExtendedLifetime(archiveExpansion.workspaces) {} }
         let contextMessages = archiveExpansion.messages
@@ -262,6 +282,7 @@ enum ChatRequestPreparation {
 
         let retained = message.toolEvents.enumerated().compactMap { offset, event -> (
             id: String,
+            providerID: String?,
             name: String,
             arguments: [String: Any],
             result: String
@@ -282,12 +303,12 @@ enum ChatRequestPreparation {
             } else {
                 arguments = [:]
             }
-            return (rawID.isEmpty ? fallbackID : rawID, event.name, arguments, rawResult)
+            return (rawID.isEmpty ? fallbackID : rawID, rawID.isEmpty ? nil : rawID, event.name, arguments, rawResult)
         }
         guard !retained.isEmpty else { return [] }
 
         switch providerType {
-        case .openAI:
+        case .openAI, .mistral:
             let calls: [[String: Any]] = retained.map { item in
                 let argumentsJSON: String
                 if let data = try? JSONSerialization.data(
@@ -336,16 +357,17 @@ enum ChatRequestPreparation {
             ]
 
         case .google:
+            let ids = retained.map(\.providerID)
             return [
                 ChatRequestMessage(
                     role: "assistant",
                     content: "",
-                    functionCalls: retained.map { ($0.name, $0.arguments) }
+                    functionCalls: retained.map { ($0.name, $0.arguments) }, geminiFunctionIDs: ids
                 ),
                 ChatRequestMessage(
                     role: "tool",
                     content: "",
-                    functionResponses: retained.map { ($0.name, $0.result) }
+                    functionResponses: retained.map { ($0.name, $0.result) }, geminiFunctionIDs: ids
                 )
             ]
         }
@@ -493,7 +515,7 @@ enum ExternalImageReferencePreparation {
                     toolCallsJSON: message.toolCallsJSON, toolCallID: message.toolCallID,
                     reasoning: message.reasoning, reasoningDetailsJSON: message.reasoningDetailsJSON,
                     contentBlocks: message.contentBlocks, functionCalls: message.functionCalls,
-                    functionResponses: message.functionResponses, responseItems: message.responseItems,
+                    functionResponses: message.functionResponses, geminiFunctionIDs: message.geminiFunctionIDs, responseItems: message.responseItems,
                     geminiParts: message.geminiParts
                 ))
             }

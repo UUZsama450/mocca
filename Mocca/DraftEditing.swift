@@ -1,6 +1,62 @@
 import SwiftUI
 import UIKit
 
+extension Array where Element: Identifiable {
+    func index(ofID id: Element.ID, hint: Int) -> Int? {
+        if indices.contains(hint), self[hint].id == id { return hint }
+        return firstIndex { $0.id == id }
+    }
+}
+
+@MainActor
+func editableDraftRows<Item: Identifiable, Row: View>(
+    _ items: Binding<[Item]>,
+    @ViewBuilder content: @escaping (Int, Binding<Item>) -> Row
+) -> some DynamicViewContent {
+    let displayed = items.wrappedValue
+    let rows = displayed.indices.lazy.map { (index: $0, item: displayed[$0]) }
+    return ForEach(rows, id: \.item.id) { row in
+        content(row.index, draftRowBinding(for: row.item, at: row.index, in: items))
+    }
+}
+
+@MainActor
+func deletableDraftRows<Item: Identifiable, Row: View>(
+    _ items: Binding<[Item]>,
+    @ViewBuilder content: @escaping (Binding<Item>) -> Row
+) -> some DynamicViewContent {
+    let displayed = items.wrappedValue
+    return editableDraftRows(items) { _, item in content(item) }
+        .onDelete { offsets in
+            let current = items.wrappedValue
+            let indices = IndexSet(offsets.compactMap { index in
+                guard displayed.indices.contains(index) else { return nil }
+                return current.index(ofID: displayed[index].id, hint: index)
+            })
+            if !indices.isEmpty { items.wrappedValue.remove(atOffsets: indices) }
+        }
+}
+
+@MainActor
+func draftRowBinding<Item: Identifiable>(
+    for item: Item, at displayedIndex: Int, in items: Binding<[Item]>
+) -> Binding<Item> {
+    let id = item.id
+
+    // SwiftUI can still refresh a control while its row is disappearing.
+    return Binding(
+        get: {
+            let values = items.wrappedValue
+            guard let index = values.index(ofID: id, hint: displayedIndex) else { return item }
+            return values[index]
+        },
+        set: { updated, transaction in
+            guard let index = items.wrappedValue.index(ofID: id, hint: displayedIndex) else { return }
+            items.transaction(transaction).wrappedValue[index] = updated
+        }
+    )
+}
+
 /// Native alert with an explicit order. SwiftUI inserts a bottom Cancel action
 /// when a destructive action has no cancel-role peer, preventing Discard last.
 struct DraftExitConfirmation: UIViewControllerRepresentable {

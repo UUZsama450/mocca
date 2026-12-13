@@ -1,5 +1,102 @@
 import Foundation
 
+/// A bounded, closed face can contain Markdown punctuation. Keep offsets in the
+/// caller's original string; never rewrite chat storage, code or tool arguments.
+enum MarkdownKaomoji {
+    private static let mouths = Set("ω▽∀Дд益ㅅᴥᗜヮ∇ᵕڡ◡ツ_")
+    private static let features = Set("´｀`'‘’^＾・･·•｡。；;:°ﾟ˘￣¬≧≦><＞＜つっ╥ＴTＱQoＯ-＿~～ ́̀\\*๑ˊˋ✧☉≖≡◕≪≫•́•̀")
+
+    static func isFace(_ inside: ArraySlice<Character>) -> Bool {
+        guard (2...23).contains(inside.count) else { return false }
+        // Recognize a single symbolic mouth between accent eyes by shape.
+        // Some mouths (e.g. ︶) are Unicode bracket punctuation, not operators.
+        let hasCheeks = inside.first == "*" && inside.last == "*"
+        let face = hasCheeks ? inside.dropFirst().dropLast() : inside
+        if face.count == 3, face.first == "´", face.last == "`" {
+            let mouth = face[face.startIndex + 1]
+            if !mouth.isASCII, mouth.isPunctuation || mouth.isSymbol { return true }
+        }
+        // A single emphasized variable such as （*ω*） is still Markdown.
+        if inside.count == 3, let edge = inside.first, edge == inside.last,
+           edge == "*" || edge == "_", inside[inside.startIndex + 1].isLetter { return false }
+        var mouth = false
+        var mark = false
+        var previous: Character?
+        for c in inside {
+            if c == previous && (c == "`" || c == "*" || c == "_") { return false }
+            if c == " " { continue }
+            if mouths.contains(c) { mouth = true }
+            else if !features.contains(c) { return false }
+            if !c.isWhitespace && c != "`" && c != "_" { mark = true }
+            previous = c
+        }
+        return mouth && mark
+    }
+
+    // The Japanese sweat gesture ends in `A rather than a closing parenthesis.
+    // Keep the exception narrow: require an accented face ending in Д or ω.
+    static func isSweatFace(_ cheek: ArraySlice<Character>) -> Bool {
+        guard let last = cheek.last, last == "Д" || last == "ω",
+              cheek.contains("´"), cheek.contains("；") || cheek.contains(";") else { return false }
+        return isFace(cheek)
+    }
+
+    static func punctuation(in chars: [Character]) -> Set<Int> {
+        var offsets = Set<Int>()
+        for left in chars.indices where chars[left] == "(" || chars[left] == "（" {
+            let closer: Character = chars[left] == "(" ? ")" : "）"
+            let limit = min(chars.count, left + 25)
+            var right = left + 1
+            while right < limit, chars[right] != closer, chars[right] != "(",
+                  chars[right] != "（", !chars[right].isNewline {
+                if chars[right] == "`", right + 1 < limit, chars[right + 1] == "A",
+                   isSweatFace(chars[(left + 1)..<right]) { offsets.insert(right); break }
+                right += 1
+            }
+            guard right < limit, chars[right] == closer else { continue }
+            let inner = chars[(left + 1)..<right]
+            if isFace(inner) {
+                for i in inner.indices where chars[i] == "`" || chars[i] == "_" || chars[i] == "*" {
+                    offsets.insert(i)
+                }
+            }
+            // Two common poses have their arms outside the parentheses.
+            if left > 0, right + 1 < chars.count, chars[left - 1] == "_", chars[right + 1] == "_" {
+                if inner.elementsEqual(":3」∠") {
+                    offsets.insert(left - 1); offsets.insert(right + 1)
+                } else if inner.elementsEqual("ツ"), left >= 3, right + 3 < chars.count,
+                          chars[left - 3] == "¯", chars[left - 2] == "\\", chars[right + 2] == "/", chars[right + 3] == "¯" {
+                    offsets.insert(left - 2); offsets.insert(left - 1); offsets.insert(right + 1)
+                }
+            }
+        }
+        return offsets
+    }
+
+    // Math delimiters use UTF-16 for attachments and UTF-8 for document ranges.
+    static func maskingAccents<Unit: FixedWidthInteger & UnsignedInteger>(
+        in source: String, units: [Unit]
+    ) -> [Unit] {
+        // Large fenced snippets often contain parentheses but no single
+        // backticks. Avoid making a Character array for the entire message.
+        guard let start = units.firstIndex(of: 96),
+              units[start...].indices.contains(where: { i in
+                  units[i] == 96 && (i == 0 || units[i - 1] != 96)
+                    && (i + 1 == units.count || units[i + 1] != 96)
+              }), source.contains("(") || source.contains("（") else { return units }
+        let chars = Array(source)
+        let positions = punctuation(in: chars)
+        guard !positions.isEmpty else { return units }
+        var result = units
+        var offset = 0
+        for (i, c) in chars.enumerated() {
+            if c == "`", positions.contains(i) { result[offset] = 120 }
+            offset += Unit.bitWidth == 8 ? c.utf8.count : c.utf16.count
+        }
+        return result
+    }
+}
+
 /// Ranges which must stay literal before Markdown rendering. Control codecs use
 /// UTF-16 offsets, just like NSRegularExpression; no replacement is made here.
 struct MarkdownLiteralRanges {
@@ -209,19 +306,43 @@ struct MarkdownLiteralRanges {
         let left = units[segment.lowerBound..<tick]
         let right = units[(tick + 1)..<segment.upperBound]
         let before = left.reversed().first { !Self.isHorizontalSpace($0) }
-        let after = right.first { !Self.isHorizontalSpace($0) }
+        // A kaomoji can decorate the cheek after its grave accent, e.g.
+        // (*´▽`*). The star is part of the face, not an open code span.
+        let after = right.first { !Self.isHorizontalSpace($0) && $0 != 42 }
         func category(_ unit: UInt16?) -> Unicode.GeneralCategory? {
             unit.flatMap(Unicode.Scalar.init)?.properties.generalCategory
         }
-        guard category(after) == .closePunctuation || category(before) == .openPunctuation else { return false }
+        if right.first == 65, let open = left.suffix(48).lastIndex(where: { $0 == 40 || $0 == 0xFF08 }),
+           MarkdownKaomoji.isSweatFace(Array(String(decoding: units[(open + 1)..<tick], as: UTF16.self))[...]) {
+            return true
+        }
+        let atEdge = category(after) == .closePunctuation || category(before) == .openPunctuation
+        guard atEdge || after.map({ $0 > 127 }) == true else { return false }
 
         func isBoundary(_ unit: UInt16) -> Bool {
             let kind = category(unit)
             return unit == 96 || Self.isNewline(unit) || kind == .openPunctuation || kind == .closePunctuation
         }
+        // In (*´︶`*) the mouth itself is Unicode closing punctuation.
+        // Only look past an inner bracket for a short, verified accent face.
+        if left.count >= 2, units[tick - 2] == 0x00B4,
+           category(before) == .closePunctuation || category(before) == .openPunctuation,
+           let start = left.suffix(48).lastIndex(where: { $0 == 40 || $0 == 0xFF08 }),
+           let end = right.prefix(48).firstIndex(where: { $0 == 41 || $0 == 0xFF09 }),
+           end - start <= 48, units[end] == units[start] + 1 {
+            let chars = Array(String(decoding: units[(start + 1)..<end], as: UTF16.self))
+            if MarkdownKaomoji.isFace(chars[...]) { return true }
+        }
         guard let open = left.lastIndex(where: isBoundary), category(units[open]) == .openPunctuation,
               let close = right.firstIndex(where: isBoundary), category(units[close]) == .closePunctuation else { return false }
         let inside = String(decoding: units[(open + 1)..<close], as: UTF16.self)
+        if close - open <= 48, MarkdownKaomoji.isFace(Array(inside)[...]) { return true }
+        if !atEdge {
+            // A face can repeat its opening cheek after the accent, as in (๑´ڡ`๑).
+            // A second backtick or markup inside the parentheses still belongs to code.
+            guard let cheek = units[(open + 1)..<tick].first(where: { !Self.isHorizontalSpace($0) }),
+                  right[..<close].filter({ !Self.isHorizontalSpace($0) }).elementsEqual([cheek]) else { return false }
+        }
         // An unfinished inline example around a tag still owns its contents.
         if inside.contains("<"), inside.range(of: #"<[!/?A-Za-z]"#, options: .regularExpression) != nil { return false }
         let content = inside.unicodeScalars.filter { $0.value != 96 && !$0.properties.isWhitespace }

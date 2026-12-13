@@ -114,7 +114,7 @@ struct AppLanguagePicker: View {
                 } label: {
                     SettingsOverviewRowLabel(title: "语言 / Language", systemImage: "globe")
                 }
-                .pickerStyle(.menu)
+                .settingsMenuPickerStyle()
             } else {
                 Menu {
                     Text(verbatim: L10n.lookup("语言 / Language"))

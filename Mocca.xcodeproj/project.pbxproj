@@ -57,6 +57,7 @@
 				<string>D0C202610250000000000202</string>
 				<string>C49950000000000000000202</string>
 				<string>AA2026102000000000000006</string>
+				<string>F12612110000000000000002</string>
 			</array>
 			<key>productName</key>
 			<string>Mocca</string>
@@ -465,6 +466,9 @@
 				<string>D53368000000000000000002</string>
 				<string>DE7322247C839A373058F03E</string>
 				<string>C7F91797F7F6555781CD4C07</string>
+				<string>128E081A38A8680AB06FF5D5</string>
+				<string>F12612110000000000000005</string>
+				<string>A2C4C3A641BF487490D486FC</string>
 			</array>
 			<key>isa</key>
 			<string>PBXSourcesBuildPhase</string>
@@ -745,6 +749,7 @@
 				<string>D0C202610250000000000203</string>
 				<string>C49950000000000000000203</string>
 				<string>AA2026102000000000000007</string>
+				<string>F12612110000000000000001</string>
 			</array>
 			<key>preferredProjectObjectVersion</key>
 			<string>77</string>
@@ -827,7 +832,7 @@
 				<key>CODE_SIGN_STYLE</key>
 				<string>Automatic</string>
 				<key>CURRENT_PROJECT_VERSION</key>
-				<string>5396</string>
+				<string>5470</string>
 				<key>DEVELOPMENT_TEAM</key>
 				<string>$(MOCCA_DEVELOPMENT_TEAM)</string>
 				<key>GENERATE_INFOPLIST_FILE</key>
@@ -839,7 +844,7 @@
 				<key>LD_RUNPATH_SEARCH_PATHS</key>
 				<string>$(inherited) @executable_path/Frameworks</string>
 				<key>MARKETING_VERSION</key>
-				<string>1.0.11</string>
+				<string>1.0.14</string>
 				<key>PRODUCT_BUNDLE_IDENTIFIER</key>
 				<string>$(MOCCA_BUNDLE_IDENTIFIER)</string>
 				<key>PRODUCT_NAME</key>
@@ -1026,7 +1031,7 @@
 				<key>CODE_SIGN_STYLE</key>
 				<string>Automatic</string>
 				<key>CURRENT_PROJECT_VERSION</key>
-				<string>5396</string>
+				<string>5470</string>
 				<key>DEVELOPMENT_TEAM</key>
 				<string>$(MOCCA_DEVELOPMENT_TEAM)</string>
 				<key>GENERATE_INFOPLIST_FILE</key>
@@ -1038,7 +1043,7 @@
 				<key>LD_RUNPATH_SEARCH_PATHS</key>
 				<string>$(inherited) @executable_path/Frameworks</string>
 				<key>MARKETING_VERSION</key>
-				<string>1.0.11</string>
+				<string>1.0.14</string>
 				<key>PRODUCT_BUNDLE_IDENTIFIER</key>
 				<string>$(MOCCA_BUNDLE_IDENTIFIER)</string>
 				<key>PRODUCT_NAME</key>
@@ -1159,6 +1164,9 @@
 				<string>D53368000000000000000001</string>
 				<string>FB7AE1EB72858775D4C3C4AE</string>
 				<string>2C799938D5C4D7AC85CAF018</string>
+				<string>8A08A659F33985A1C049AEFC</string>
+				<string>F12612110000000000000004</string>
+				<string>3D94F0A5B7284211A91A53BB</string>
 			</array>
 			<key>isa</key>
 			<string>PBXGroup</string>
@@ -1396,7 +1404,7 @@
 				<key>kind</key>
 				<string>exactVersion</string>
 				<key>version</key>
-				<string>1.7.3</string>
+				<string>1.8.0</string>
 			</dict>
 		</dict>
 		<key>AA2026102000000000000008</key>
@@ -1649,7 +1657,7 @@
 				<key>CODE_SIGN_STYLE</key>
 				<string>Automatic</string>
 				<key>CURRENT_PROJECT_VERSION</key>
-				<string>5396</string>
+				<string>5470</string>
 				<key>DEVELOPMENT_TEAM</key>
 				<string>$(MOCCA_DEVELOPMENT_TEAM)</string>
 				<key>GENERATE_INFOPLIST_FILE</key>
@@ -1665,7 +1673,7 @@
 					<string>@executable_path/../../Frameworks</string>
 				</array>
 				<key>MARKETING_VERSION</key>
-				<string>1.0.11</string>
+				<string>1.0.14</string>
 				<key>PRODUCT_BUNDLE_IDENTIFIER</key>
 				<string>$(MOCCA_BUNDLE_IDENTIFIER).GenerationActivityExtension</string>
 				<key>PRODUCT_NAME</key>
@@ -1701,7 +1709,7 @@
 				<key>CODE_SIGN_STYLE</key>
 				<string>Automatic</string>
 				<key>CURRENT_PROJECT_VERSION</key>
-				<string>5396</string>
+				<string>5470</string>
 				<key>DEVELOPMENT_TEAM</key>
 				<string>$(MOCCA_DEVELOPMENT_TEAM)</string>
 				<key>GENERATE_INFOPLIST_FILE</key>
@@ -1717,7 +1725,7 @@
 					<string>@executable_path/../../Frameworks</string>
 				</array>
 				<key>MARKETING_VERSION</key>
-				<string>1.0.11</string>
+				<string>1.0.14</string>
 				<key>PRODUCT_BUNDLE_IDENTIFIER</key>
 				<string>$(MOCCA_BUNDLE_IDENTIFIER).GenerationActivityExtension</string>
 				<key>PRODUCT_NAME</key>
@@ -2790,6 +2798,7 @@ rm -f "${temporary_icon}"
 				<string>AA2026102000000000000005</string>
 				<string>D0C202610250000000000201</string>
 				<string>0F470D14F2CFC89633A2875E</string>
+				<string>F12612110000000000000003</string>
 			</array>
 			<key>isa</key>
 			<string>PBXFrameworksBuildPhase</string>
@@ -2854,6 +2863,90 @@ rm -f "${temporary_icon}"
 			<string>MarkdownLiteralRanges.swift</string>
 			<key>sourceTree</key>
 			<string>&lt;group&gt;</string>
+		</dict>
+		<key>8A08A659F33985A1C049AEFC</key>
+		<dict>
+			<key>isa</key>
+			<string>PBXFileReference</string>
+			<key>lastKnownFileType</key>
+			<string>sourcecode.swift</string>
+			<key>path</key>
+			<string>MistralProtocol.swift</string>
+			<key>sourceTree</key>
+			<string>&lt;group&gt;</string>
+		</dict>
+		<key>128E081A38A8680AB06FF5D5</key>
+		<dict>
+			<key>isa</key>
+			<string>PBXBuildFile</string>
+			<key>fileRef</key>
+			<string>8A08A659F33985A1C049AEFC</string>
+		</dict>
+		<key>F12612110000000000000001</key>
+		<dict>
+			<key>isa</key>
+			<string>XCRemoteSwiftPackageReference</string>
+			<key>repositoryURL</key>
+			<string>https://github.com/swiftlang/swift-markdown.git</string>
+			<key>requirement</key>
+			<dict>
+				<key>kind</key>
+				<string>exactVersion</string>
+				<key>version</key>
+				<string>0.9.0</string>
+			</dict>
+		</dict>
+		<key>F12612110000000000000002</key>
+		<dict>
+			<key>isa</key>
+			<string>XCSwiftPackageProductDependency</string>
+			<key>package</key>
+			<string>F12612110000000000000001</string>
+			<key>productName</key>
+			<string>Markdown</string>
+		</dict>
+		<key>F12612110000000000000003</key>
+		<dict>
+			<key>isa</key>
+			<string>PBXBuildFile</string>
+			<key>productRef</key>
+			<string>F12612110000000000000002</string>
+		</dict>
+		<key>F12612110000000000000004</key>
+		<dict>
+			<key>isa</key>
+			<string>PBXFileReference</string>
+			<key>lastKnownFileType</key>
+			<string>sourcecode.swift</string>
+			<key>path</key>
+			<string>MarkdownDocumentParser.swift</string>
+			<key>sourceTree</key>
+			<string>&lt;group&gt;</string>
+		</dict>
+		<key>F12612110000000000000005</key>
+		<dict>
+			<key>isa</key>
+			<string>PBXBuildFile</string>
+			<key>fileRef</key>
+			<string>F12612110000000000000004</string>
+		</dict>
+		<key>3D94F0A5B7284211A91A53BB</key>
+		<dict>
+			<key>isa</key>
+			<string>PBXFileReference</string>
+			<key>lastKnownFileType</key>
+			<string>sourcecode.swift</string>
+			<key>path</key>
+			<string>MarkdownViewportSlices.swift</string>
+			<key>sourceTree</key>
+			<string>&lt;group&gt;</string>
+		</dict>
+		<key>A2C4C3A641BF487490D486FC</key>
+		<dict>
+			<key>isa</key>
+			<string>PBXBuildFile</string>
+			<key>fileRef</key>
+			<string>3D94F0A5B7284211A91A53BB</string>
 		</dict>
 	</dict>
 	<key>rootObject</key>

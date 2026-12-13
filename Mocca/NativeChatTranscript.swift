@@ -59,12 +59,12 @@ extension EnvironmentValues {
     }
 }
 
-/// Structured content can keep its growing bottom edge attached to the
-/// viewport in the same self-sizing transaction. Prose retains stream easing.
+/// The row's measured bottom can be followed within the self-sizing pass.
 struct NativeChatStableStreamingBottomKey: PreferenceKey {
-    static var defaultValue: Bool { false }
-    static func reduce(value: inout Bool, nextValue: () -> Bool) {
-        value = nextValue() || value
+    enum Source: Equatable { case code, reasoningCollapse }
+    static var defaultValue: Source? { nil }
+    static func reduce(value: inout Source?, nextValue: () -> Source?) {
+        if let next = nextValue(), value != .reasoningCollapse { value = next }
     }
 }
 
@@ -99,6 +99,7 @@ private enum NativeChatRowContentProbe {
 
 struct NativeChatRow {
     let id: UUID
+    let markdownSlice: MarkdownViewportSlice?
     let revision: AnyHashable
     private let contentBox: NativeChatRowContent
     @MainActor var content: AnyView { contentBox.view }
@@ -106,11 +107,12 @@ struct NativeChatRow {
     var sendOrigin: ComposerSendOrigin? = nil
 
     @MainActor
-    init(id: UUID, revision: AnyHashable,
+    init(id: UUID, markdownSlice: MarkdownViewportSlice? = nil, revision: AnyHashable,
          content: @autoclosure @escaping @MainActor () -> AnyView,
          isMessage: Bool = true, sendOrigin: ComposerSendOrigin? = nil) {
         self.id = id
         self.revision = revision
+        self.markdownSlice = markdownSlice
         contentBox = NativeChatRowContent(content)
         self.isMessage = isMessage
         self.sendOrigin = sendOrigin
@@ -121,11 +123,20 @@ struct NativeChatRow {
     }
 }
 
+private struct NativeChatReadingSendOffsetKey: EnvironmentKey {
+    static let defaultValue: CGFloat? = nil
+}
+
 private struct NativeChatSendOffsetKey: EnvironmentKey {
     static let defaultValue: CGFloat? = nil
 }
 
 extension EnvironmentValues {
+    var nativeChatReadingSendOffset: CGFloat? {
+        get { self[NativeChatReadingSendOffsetKey.self] }
+        set { self[NativeChatReadingSendOffsetKey.self] = newValue }
+    }
+
     var nativeChatSendOffset: CGFloat? {
         get { self[NativeChatSendOffsetKey.self] }
         set { self[NativeChatSendOffsetKey.self] = newValue }
@@ -133,9 +144,14 @@ extension EnvironmentValues {
 }
 
 struct NativeChatLayoutConfiguration: Equatable {
+    static let readingTopMargin: CGFloat = 28
+    static let minimumReplyFraction: CGFloat = 0.75
+    var readingComposerHeight: CGFloat = 0
     var top: CGFloat = 22
     var bottom: CGFloat = 22
     var gap: CGFloat = 30
+    var readingTurnID: UUID?
+    var readingTopPadding: CGFloat = 0
     var viewportInsets: UIEdgeInsets = .zero
     var minimumIncludesTopInset = true
     var alignShortContentToBottom = false
@@ -165,6 +181,7 @@ enum NativeChatScrollTarget {
     case row(UUID, UnitPoint)
     case rowBottom(UUID, CGFloat)
     case rowTop(UUID, CGFloat)
+    case readingTurn(UUID)
 }
 
 enum NativeChatScrollTiming: String {
@@ -193,6 +210,10 @@ enum NativeChatScrollTiming: String {
 /// destination can move while cells appear;
 /// join the remaining segment at the last presented position AND velocity.
 private struct NativeChatSendTrajectory {
+    private static let readingEntrance = UnitCurve.bezier(
+        startControlPoint: UnitPoint(x: 0.18, y: 0),
+        endControlPoint: UnitPoint(x: 0.24, y: 1))
+    private var entrance: UnitCurve?
     private var origin: CGFloat
     private var destination: CGFloat
     private var initialVelocity: CGFloat = 0
@@ -203,7 +224,9 @@ private struct NativeChatSendTrajectory {
     private var lastPosition: CGFloat
     private var lastVelocity: CGFloat = 0
 
-    init(origin: CGFloat, destination: CGFloat, start: TimeInterval, duration: TimeInterval) {
+    init(origin: CGFloat, destination: CGFloat, start: TimeInterval, duration: TimeInterval,
+         target: NativeChatScrollTarget) {
+        if case .readingTurn = target { entrance = Self.readingEntrance }
         self.origin = origin
         self.destination = destination
         self.start = start
@@ -216,6 +239,8 @@ private struct NativeChatSendTrajectory {
     mutating func advance(to target: CGFloat, from current: CGFloat, at time: TimeInterval)
         -> (position: CGFloat, velocity: CGFloat, finished: Bool) {
         if target != destination || abs(current - lastPosition) > 0.5 {
+            // Once in flight, rejoin the measured destination at the displayed velocity.
+            if lastTime > start { entrance = nil }
             let distance = target - current
             // Preserve velocity when it still points toward the measured end.
             // If layout has moved the end behind us, braking to zero avoids
@@ -237,12 +262,19 @@ private struct NativeChatSendTrajectory {
         let elapsed = max(0, time - start)
         let t = CGFloat(duration > 0 ? min(1, elapsed / duration) : 1)
         let distance = destination - origin
-        let position = origin + distance * t * t * (3 - 2 * t)
-            + initialVelocity * CGFloat(duration) * t * (1 - t) * (1 - t)
-        let velocity = t < 1 && duration > 0
-            ? distance * 6 * t * (1 - t) / CGFloat(duration)
-                + initialVelocity * (1 - t) * (1 - 3 * t)
-            : 0
+        let position: CGFloat
+        let velocity: CGFloat
+        if let entrance {
+            position = origin + distance * entrance.value(at: t)
+            velocity = t > 0 && t < 1 ? distance * entrance.velocity(at: t) / duration : 0
+        } else {
+            position = origin + distance * t * t * (3 - 2 * t)
+                + initialVelocity * CGFloat(duration) * t * (1 - t) * (1 - t)
+            velocity = t < 1 && duration > 0
+                ? distance * 6 * t * (1 - t) / CGFloat(duration)
+                    + initialVelocity * (1 - t) * (1 - 3 * t)
+                : 0
+        }
         lastTime = time
         lastPosition = position
         lastVelocity = velocity
@@ -251,6 +283,13 @@ private struct NativeChatSendTrajectory {
 }
 
 enum NativeChatRowResizeAnchor { case top, bottom, transcriptBottom }
+
+struct NativeChatReadingEnd {
+    let turnID: UUID
+    let tailID: UUID
+    let requiresKeyboard: Bool
+    var keyboardOpened = false
+}
 
 enum NativeChatScrollPhase: Equatable {
     case idle, tracking, interacting, decelerating, animating
@@ -299,6 +338,7 @@ struct NativeChatViewportLayoutChange {
     let previous: NativeChatViewportMetrics
     let current: NativeChatViewportMetrics
     let presentedOffsetBeforeLayout: CGFloat?
+    let readingKeyboardOffset: CGFloat?
     let composerTranscriptLift: Bool
 }
 
@@ -574,6 +614,18 @@ final class NativeChatScrollDriver {
         return id
     }
 
+    func readingTurnOffset(for id: UUID) -> CGFloat? {
+        controller?.readingTurnOffset(for: id)
+    }
+
+    func animateReadingTurn(to target: NativeChatScrollTarget, duration: TimeInterval, timing: NativeChatScrollTiming) {
+        if UIAccessibility.isReduceMotionEnabled {
+            scroll(to: target)
+        } else {
+            scroll(to: target, duration: duration, timing: timing)
+        }
+    }
+
     /// The cancellation hop carries its own UUID. It cannot release or cancel a
     /// newer command even if the task is cancelled after its completion raced.
     func scrollAndWait(to target: NativeChatScrollTarget, duration: TimeInterval? = nil,
@@ -685,6 +737,12 @@ struct NativeChatTranscript: View {
     var hasLater: Bool
     var initialBottom = true
     var holdsAutomaticBottomFollow = false
+    // The regeneration navigator places an existing row under its transition.
+    // New sends use the native one-shot entrance.
+    var readingSendPlacementID: UUID?
+    var allowsReadingEditFollow = false
+    var readingGestureTurnID: UUID?
+    var onReadingTurnReachedEnd: (NativeChatReadingEnd) -> Void = { _ in }
     var streamingTailID: UUID? = nil
     var mutationLanding: NativeChatMutationLanding?
     var composerHeightPresentation: ComposerHeightPresentation?
@@ -787,6 +845,11 @@ private struct NativeChatHeightIndex {
 private struct NativeChatRowKey: Equatable {
     let id: UUID
     let revision: AnyHashable
+    var markdownSlice: MarkdownViewportSlice? = nil
+
+    static func == (lhs: Self, rhs: Self) -> Bool {
+        lhs.id == rhs.id && lhs.revision == rhs.revision
+    }
 }
 
 private struct NativeChatFrameObservation: Equatable {
@@ -815,6 +878,7 @@ private final class NativeChatAttributes: UICollectionViewLayoutAttributes {
 }
 
 private final class NativeChatInvalidation: UICollectionViewLayoutInvalidationContext {
+    var streamingBottomSlack: CGFloat?
     var rows: [NativeChatRowKey]?
     var configuration: NativeChatLayoutConfiguration?
     var width: CGFloat?
@@ -849,6 +913,7 @@ private final class ReadingCollectionLayout: UICollectionViewLayout {
     private var heights = NativeChatHeightIndex()
     private(set) var width: CGFloat = 0
     private var viewportHeight: CGFloat = 0
+    private(set) var streamingBottomSlack: CGFloat = 0
     private var batchAnchor: (operation: UUID, id: UUID)?
     #if DEBUG
     private let recordsBatchAdjustments = NativeReadingFixtures.requestedName != nil
@@ -857,7 +922,7 @@ private final class ReadingCollectionLayout: UICollectionViewLayout {
     private(set) var applyingChange = false
     var externalViewportMotion: () -> Bool = { false }
     var semanticTarget: () -> NativeChatScrollTarget? = { nil }
-    var streamMeasurementAdjustment: (UUID, CGFloat, Bool) -> CGFloat? = { _, _, _ in nil }
+    var streamMeasurementAdjustment: (UUID, CGFloat, Bool) -> (offset: CGFloat, slack: CGFloat)? = { _, _, _ in nil }
     var onInvalidated: () -> Void = {}
 
     init(keys: [NativeChatRowKey], configuration: NativeChatLayoutConfiguration) {
@@ -877,8 +942,14 @@ private final class ReadingCollectionLayout: UICollectionViewLayout {
     }
     override class var layoutAttributesClass: AnyClass { NativeChatAttributes.self }
     override class var invalidationContextClass: AnyClass { NativeChatInvalidation.self }
-    private var rowsHeight: CGFloat { max(0, heights.total - (keys.isEmpty ? 0 : configuration.gap)) }
-    private var naturalHeight: CGFloat { configuration.top + rowsHeight + configuration.bottom }
+    private var rowsHeight: CGFloat { max(0, heights.total - (keys.last.map { gap(after: $0) } ?? 0)) }
+    private var rowTopPadding: CGFloat {
+        if let id = configuration.readingTurnID, keys.first?.id == id {
+            return max(configuration.top, configuration.readingTopPadding)
+        }
+        return configuration.top
+    }
+    private var naturalHeight: CGFloat { rowTopPadding + rowsHeight + configuration.bottom }
     // Keep the minimum and viewport in the same layout transaction. An outer
     // SwiftUI geometry update can otherwise shrink content before these bounds.
     var minimumHeight: CGFloat {
@@ -888,16 +959,52 @@ private final class ReadingCollectionLayout: UICollectionViewLayout {
     private var shortTop: CGFloat {
         configuration.alignShortContentToBottom ? max(0, minimumHeight - naturalHeight) : 0
     }
+    var readingTopY: CGFloat { configuration.viewportInsets.top + configuration.readingTopPadding }
+    func readingOffset(for row: CGRect) -> CGFloat {
+        // Place short questions below the header. Move a taller question only
+        // far enough for the beginning of the reply to reach its reading area.
+        let headerBottom = max(0, readingTopY - NativeChatLayoutConfiguration.readingTopMargin)
+        let composerTop = viewportHeight - (collectionView?.safeAreaInsets.bottom ?? 0)
+            - configuration.readingComposerHeight
+        let readableHeight = max(0, composerTop - headerBottom)
+        let latestReplyStart = headerBottom + readableHeight * (1 - NativeChatLayoutConfiguration.minimumReplyFraction)
+        return max(row.minY - readingTopY, row.maxY + configuration.gap - latestReplyStart)
+    }
+
+    private var readingExtent: CGFloat {
+        guard let id = configuration.readingTurnID, let row = frame(for: id) else { return 0 }
+        // Reserve only the extent needed for this row to reach the header.
+        // Growing replies consume the same space in their sizing transaction.
+        return readingOffset(for: row) + viewportHeight - configuration.viewportInsets.bottom
+    }
+    var readingRoom: CGFloat {
+        guard configuration.readingTurnID != nil else { return 0 }
+        return max(0, readingExtent - max(minimumHeight, naturalHeight))
+    }
+    var readingContentReachesBottom: Bool {
+        naturalHeight >= (configuration.readingTurnID == nil ? minimumHeight : readingExtent) - 1
+    }
     var spacerFrame: CGRect {
-        CGRect(x: 0, y: configuration.top + shortTop + rowsHeight, width: width, height: configuration.bottom)
+        CGRect(x: 0, y: rowTopPadding + shortTop + rowsHeight, width: width,
+               height: configuration.bottom + streamingBottomSlack + readingRoom)
     }
     override var collectionViewContentSize: CGSize {
-        CGSize(width: width, height: max(minimumHeight, naturalHeight))
+        CGSize(width: width, height: max(minimumHeight, naturalHeight) + streamingBottomSlack + readingRoom)
     }
-    private func estimate(_ key: NativeChatRowKey) -> CGFloat { cache[key.id]?.height ?? 240 }
+    private func gap(after key: NativeChatRowKey) -> CGFloat {
+        guard let slice = key.markdownSlice, !slice.isLast else { return configuration.gap }
+        return slice.sizing.gap
+    }
+    private func estimate(_ key: NativeChatRowKey) -> CGFloat {
+        guard let slice = key.markdownSlice else { return cache[key.id]?.height ?? 240 }
+        if let entry = cache[key.id], entry.revision == key.revision, abs(entry.width - width) < 0.01 {
+            return entry.height
+        }
+        return slice.height(for: width)
+    }
     private func rebuild() {
         indexByID = Dictionary(uniqueKeysWithValues: keys.enumerated().map { ($0.element.id, $0.offset) })
-        heights.reset(keys.map { estimate($0) + configuration.gap })
+        heights.reset(keys.map { estimate($0) + gap(after: $0) })
     }
     private func hasCurrentHost(_ id: UUID, for key: NativeChatRowKey) -> Bool {
         guard let host = measurementHosts[key.id], host.id == id,
@@ -939,8 +1046,8 @@ private final class ReadingCollectionLayout: UICollectionViewLayout {
     }
     func frame(for id: UUID) -> CGRect? {
         guard let index = indexByID[id], heights.values.indices.contains(index) else { return nil }
-        return CGRect(x: 0, y: configuration.top + shortTop + heights.prefix(index), width: width,
-                      height: heights.values[index] - configuration.gap)
+        return CGRect(x: 0, y: rowTopPadding + shortTop + heights.prefix(index), width: width,
+                      height: heights.values[index] - gap(after: keys[index]))
     }
     override func layoutAttributesForItem(at indexPath: IndexPath) -> UICollectionViewLayoutAttributes? {
         guard keys.indices.contains(indexPath.item), let frame = frame(for: keys[indexPath.item].id) else { return nil }
@@ -954,7 +1061,7 @@ private final class ReadingCollectionLayout: UICollectionViewLayout {
     override func layoutAttributesForElements(in rect: CGRect) -> [UICollectionViewLayoutAttributes]? {
         let rect = composerMotionCoverage.map { rect.union($0) } ?? rect
         guard !keys.isEmpty else { return [] }
-        var index = heights.index(containing: max(0, rect.minY - configuration.top - shortTop))
+        var index = heights.index(containing: max(0, rect.minY - rowTopPadding - shortTop))
         var result: [UICollectionViewLayoutAttributes] = []
         while index < keys.count {
             guard let value = layoutAttributesForItem(at: IndexPath(item: index, section: 0)), value.frame.minY <= rect.maxY else { break }
@@ -967,7 +1074,7 @@ private final class ReadingCollectionLayout: UICollectionViewLayout {
         guard !keys.isEmpty, let collectionView else { return nil }
         let top = collectionView.contentOffset.y + collectionView.adjustedContentInset.top
         let bottom = collectionView.bounds.maxY - collectionView.adjustedContentInset.bottom
-        var index = heights.index(containing: max(0, top - configuration.top - shortTop))
+        var index = heights.index(containing: max(0, top - rowTopPadding - shortTop))
         if index + 1 < keys.count, let frame = frame(for: keys[index].id), frame.maxY <= top { index += 1 }
         var first: UUID?
         while index < keys.count, let frame = frame(for: keys[index].id), frame.minY < bottom {
@@ -992,6 +1099,9 @@ private final class ReadingCollectionLayout: UICollectionViewLayout {
         case let .rowBottom(id, bottomY):
             guard let frame = frame(for: id), bottomY.isFinite else { return nil }
             return min(maxY, max(minY, frame.maxY - bottomY))
+        case let .readingTurn(id):
+            guard configuration.readingTurnID == id, let frame = frame(for: id) else { return nil }
+            return min(maxY, max(minY, readingOffset(for: frame)))
         case let .rowTop(id, topY):
             guard let frame = frame(for: id), topY.isFinite else { return nil }
             return min(maxY, max(minY, frame.minY - topY))
@@ -1048,7 +1158,7 @@ private final class ReadingCollectionLayout: UICollectionViewLayout {
         let oldOffset = collectionView?.contentOffset.y ?? 0
         #endif
         let oldViewport = viewportHeight
-        let oldRowOrigin = configuration.top + shortTop
+        let oldRowOrigin = rowTopPadding + shortTop
         // UIKit can measure incoming cells before it commits the structural
         // offset adjustment. Keep that batch's surviving anchor through those
         // measurements; choosing from the half-updated viewport can select a
@@ -1060,12 +1170,20 @@ private final class ReadingCollectionLayout: UICollectionViewLayout {
         var changedFrom: Int?
         var changedMetrics = false
         var measuredContentChanged = false
+        var sliceEstimatesChanged = false
         var needsIndexRebuild = false
         let absoluteTarget = context.bootstrapTarget ?? context.mutationTarget
         let owned = context.rows != nil || context.width != nil || context.viewportHeight != nil
             || context.measurement != nil || context.configuration != nil || absoluteTarget != nil
+            || context.streamingBottomSlack != nil
         if !context.consumed {
             context.consumed = true
+            let slack = context.streamingBottomSlack
+                ?? ((context.structural || context.width != nil || context.viewportHeight != nil) ? 0 : nil)
+            if let slack, slack != streamingBottomSlack {
+                streamingBottomSlack = max(0, slack)
+                changedMetrics = true
+            }
             if let rows = context.rows {
                 // The controller already compared the ordered row identities.
                 // Content revisions keep the same indices and height estimates;
@@ -1078,6 +1196,13 @@ private final class ReadingCollectionLayout: UICollectionViewLayout {
                     needsIndexRebuild = true
                 }
                 for key in rows where cache[key.id]?.revision != key.revision {
+                    if let old = indexByID[key.id], keys[old].markdownSlice !== key.markdownSlice {
+                        // A changed message or typography needs a fresh estimate even while offscreen.
+                        cache[key.id] = nil
+                        sliceEstimatesChanged = true
+                        needsIndexRebuild = true
+                        continue
+                    }
                     if var entry = cache[key.id] { entry.measured = false; entry.revision = key.revision; cache[key.id] = entry }
                 }
                 keys = rows; changedFrom = 0
@@ -1109,7 +1234,7 @@ private final class ReadingCollectionLayout: UICollectionViewLayout {
                sample.height.isFinite, sample.height > 0,
                !isMeasured(sample.key) || abs(estimate(sample.key) - sample.height) > 0.5 {
                 cache[sample.key.id] = HeightEntry(height: sample.height, revision: sample.key.revision, width: width, measured: true, hostID: sample.hostID)
-                heights.replace(index, sample.height + configuration.gap)
+                heights.replace(index, sample.height + gap(after: keys[index]))
                 changedFrom = min(changedFrom ?? index, index)
                 measuredContentChanged = true
             }
@@ -1122,9 +1247,9 @@ private final class ReadingCollectionLayout: UICollectionViewLayout {
         // message frames do not need item invalidation. Short bottom alignment
         // is the exception: a footer, viewport or measurement can move every
         // row, including rows preceding the measured one.
-        if configuration.top + shortTop != oldRowOrigin { changedFrom = 0 }
+        if rowTopPadding + shortTop != oldRowOrigin { changedFrom = 0 }
         if changedFrom != nil || changedMetrics || absoluteTarget != nil {
-            let newHeight = collectionViewContentSize.height
+            var newHeight = collectionViewContentSize.height
             var delta: CGFloat = 0
             // The ordinary keyboard owner sees geometry after this layout pass.
             // Never preempt it on a viewport resize, even before its animation
@@ -1132,7 +1257,7 @@ private final class ReadingCollectionLayout: UICollectionViewLayout {
             // metrics, not message growth. Explicit bootstrap/mutation targets
             // are admitted separately from ordinary viewport changes.
             let mayMove = absoluteTarget != nil
-                || (context.viewportHeight == nil && (context.structural || measuredContentChanged))
+                || (context.viewportHeight == nil && (context.structural || measuredContentChanged || sliceEstimatesChanged))
             if mayMove && (!externalViewportMotion() || context.structural) {
                 if let absoluteTarget, let desired = offset(for: absoluteTarget), let collectionView {
                     delta = desired - collectionView.contentOffset.y
@@ -1145,12 +1270,21 @@ private final class ReadingCollectionLayout: UICollectionViewLayout {
             }
             if absoluteTarget == nil, !context.structural, context.viewportHeight == nil,
                context.width == nil, !changedMetrics, measuredContentChanged, abs(newHeight - oldHeight) > 0.5,
-               case .bottom? = target, let sample = context.measurement,
-               let destination = offset(for: .bottom),
-               let adjustment = streamMeasurementAdjustment(
-                    sample.key.id, destination,
-                    measurementHosts[sample.key.id]?.cell?.prefersStableStreamingBottom == true) {
-                delta = adjustment
+               let sample = context.measurement {
+                let source = measurementHosts[sample.key.id]?.cell?.stableStreamingBottomSource
+                if case .bottom? = target, let bottom = offset(for: .bottom),
+                   let adjustment = streamMeasurementAdjustment(sample.key.id, bottom, source != nil) {
+                    streamingBottomSlack = adjustment.slack
+                    newHeight = collectionViewContentSize.height
+                    delta = adjustment.offset
+                } else if target == nil, source == .reasoningCollapse, newHeight < oldHeight, !externalViewportMotion(),
+                          let collectionView, collectionView.isDragging || collectionView.isDecelerating,
+                          let oldBottom = offset(for: .bottom, height: oldHeight), let bottom = offset(for: .bottom) {
+                    // UIKit applies this adjustment to the pan origin too. Keep
+                    // the reading anchor while it fits, including any existing
+                    // rubber band, as the disclosure shortens the document.
+                    delta = min(delta, bottom - min(collectionView.contentOffset.y, oldBottom))
+                }
             }
             context.contentOffsetAdjustment = CGPoint(x: 0, y: delta)
             context.contentSizeAdjustment = CGSize(width: 0, height: newHeight - oldHeight)
@@ -1215,8 +1349,9 @@ private final class NativeChatCell: UICollectionViewCell {
     }
 
     var sendOffset: CGFloat?
+    var readingSendOffset: CGFloat?
     var didResolveSendOffset = false
-    var prefersStableStreamingBottom = false
+    var stableStreamingBottomSource: NativeChatStableStreamingBottomKey.Source?
     var configuredKey: NativeChatRowKey?
     var configuredPublication: AnyHashable?
     var messageLocalFrame: CGRect?
@@ -1236,19 +1371,21 @@ private final class NativeChatCell: UICollectionViewCell {
         onRetireMeasurementHost?(measurementHostID, previous)
         disclosureMotionID = nil
         sendOffset = nil
+        readingSendOffset = nil
         didResolveSendOffset = false
         measurementHostID = UUID()
-        prefersStableStreamingBottom = false
+        stableStreamingBottomSource = nil
         textFramePublication = nil
         refreshedTextPlacement = nil
     }
     override func prepareForReuse() {
         disclosureMotionID = nil
         sendOffset = nil
+        readingSendOffset = nil
         didResolveSendOffset = false
         if let key = configuredKey { onRetireMeasurementHost?(measurementHostID, key) }
         measurementHostID = UUID()
-        prefersStableStreamingBottom = false
+        stableStreamingBottomSource = nil
         configuredKey = nil; configuredPublication = nil; messageLocalFrame = nil
         textFramePublication = nil; refreshedTextPlacement = nil
         super.prepareForReuse()
@@ -1410,10 +1547,15 @@ final class NativeChatTranscriptController: UIViewController, UICollectionViewDa
         let frameRateRange: CAFrameRateRange?
         static let duration = 0.18
     }
+    static var composerEditDuration: TimeInterval { EditLift.duration }
     private var editLift: EditLift?
     private var consumedComposerInputEdit: UUID?
     private var touching = false
     private var userGesture = false
+    private var pendingReadingPlacementID: UUID?
+    private var readingEndReached: NativeChatReadingEnd?
+    private var lastReadingPanY: CGFloat = 0
+    private var readingPanTowardLatest = false
     private var previousOffset: CGFloat = 0
     private var emissionScheduled = false
     private var needsTextCoverageCheck = false
@@ -1460,9 +1602,10 @@ final class NativeChatTranscriptController: UIViewController, UICollectionViewDa
         // A new controller cannot inherit an edit accepted by an old one.
         initial.mutationLanding = nil
         self.input = initial; rows = input.rows
+        pendingReadingPlacementID = input.readingSendPlacementID
         installedRowsSnapshotID = input.rowsSnapshotID
         rowByID = Dictionary(input.rows.map { ($0.id, $0) }, uniquingKeysWith: { _, new in new })
-        layout = ReadingCollectionLayout(keys: input.rows.map { .init(id: $0.id, revision: $0.revision) }, configuration: input.configuration)
+        layout = ReadingCollectionLayout(keys: input.rows.map { .init(id: $0.id, revision: $0.revision, markdownSlice: $0.markdownSlice) }, configuration: input.configuration)
         collection = NativeChatCollectionView(frame: .zero, collectionViewLayout: layout)
         super.init(nibName: nil, bundle: nil)
         layout.externalViewportMotion = { [weak self] in self.map { $0.input.driver.controller !== $0 || $0.input.driver.externalViewportMotion } ?? true }
@@ -1480,6 +1623,13 @@ final class NativeChatTranscriptController: UIViewController, UICollectionViewDa
                 // measurements until Root acknowledges completion (or takes
                 // over deletion). No surviving row may steal the edit's edge.
                 return landing.target
+            }
+            if let id = self.input.configuration.readingTurnID, self.command == nil,
+               !self.userGesture, !self.touching, let row = self.layout.frame(for: id),
+               abs(self.layout.readingOffset(for: row) - self.collection.contentOffset.y) <= 1 {
+                // A previous reply may still grow above a newly queued batch.
+                // Preserve the question only while the reader is at that row.
+                return .readingTurn(id)
             }
             if self.input.driver.followBottomContentChanges {
                 // The incoming rows and their send owner arrive together.
@@ -1516,7 +1666,9 @@ final class NativeChatTranscriptController: UIViewController, UICollectionViewDa
         }
         collection.dataSource = self; collection.delegate = self
         collection.onContentLayoutCompleted = { [weak self] in
-            guard let self, self.needsTextCoverageCheck else { return }
+            guard let self else { return }
+            self.flushPendingStreamMotion()
+            guard self.needsTextCoverageCheck else { return }
             self.scheduleEmission()
         }
         collection.onViewportLayout = { [weak self] previous, current, presentedOffset in
@@ -1528,10 +1680,18 @@ final class NativeChatTranscriptController: UIViewController, UICollectionViewDa
                 && abs(current.composerBottomClearance - previous.composerBottomClearance) > 0.5
                 && presentation.map { abs($0.bottomClearance - current.composerBottomClearance) <= 0.5 } == true
             if isEditedHeight { self.consumedComposerInputEdit = edit?.id }
+            if self.readingEndReached != nil, current.size.width == previous.size.width,
+               abs(current.insets.bottom - self.layout.configuration.viewportInsets.bottom) <= 0.5,
+               abs(current.viewportHeight - previous.viewportHeight) > 80 {
+                // Keep the finger's measured arrival while its bounce settles.
+                // The keyboard may have moved the edge before idle is delivered.
+                self.readingEndReached?.keyboardOpened = current.viewportHeight < previous.viewportHeight
+            }
             self.input.driver.viewportLayoutEvents.send(.init(
                 scrollView: self.collection, publicationID: self.input.publicationID,
                 sessionID: self.input.sessionID, previous: previous, current: current,
                 presentedOffsetBeforeLayout: presentedOffset,
+                readingKeyboardOffset: self.readingKeyboardOffset(from: previous, to: current, editedHeight: isEditedHeight),
                 composerTranscriptLift: isEditedHeight))
             self.updateStreamMotion(previous: previous, current: current, presented: presentedOffset)
         }
@@ -1730,6 +1890,18 @@ final class NativeChatTranscriptController: UIViewController, UICollectionViewDa
         let newIDs = unchangedRows ? [] : next.rows.map(\.id), newSet = Set(newIDs)
         guard newSet.count == newIDs.count else { return }
         if batchID != nil { pendingInput = next; return }
+        let navigationTakesReadingTurn = next.configuration.readingTurnID != nil
+            && next.readingSendPlacementID == nil && input.readingSendPlacementID != nil
+        if next.configuration.readingTurnID != input.configuration.readingTurnID || navigationTakesReadingTurn {
+            pendingReadingPlacementID = next.readingSendPlacementID
+            readingEndReached = nil
+            if next.configuration.readingTurnID != nil {
+                input.driver.releasePosition()
+                stopStreamMotion(reason: "readingTurn", preserveVisible: true)
+            } else if case .readingTurn? = command?.target {
+                cancelCommand(reason: "readingTurnEnded")
+            }
+        }
         let oldRows = rows
         let oldIDs = unchangedRows ? [] : oldRows.map(\.id)
         let oldSet = Set(oldIDs)
@@ -1750,21 +1922,22 @@ final class NativeChatTranscriptController: UIViewController, UICollectionViewDa
         var unchangedConfiguration = next.configuration
         unchangedConfiguration.bottom = input.configuration.bottom
         unchangedConfiguration.bottomFollowClearance = input.configuration.bottomFollowClearance
+        let sameReadingTurn = next.allowsReadingEditFollow && next.readingSendPlacementID != nil
+            && next.readingSendPlacementID == input.readingSendPlacementID
         let followsComposerHeight = next.composerHeightPresentation != nil && metricsChanged
             && unchangedConfiguration == input.configuration
             && !structural && changed.isEmpty && !contextChanged
-            && next.streamingTailID == nil && !next.holdsAutomaticBottomFollow
-            && command == nil && input.driver.positionCommandID == nil
-            && input.driver.positionIsBottomPinned && !input.driver.positionIsUserOwned
+            && next.streamingTailID == nil && command == nil && input.driver.positionCommandID == nil
             && !input.driver.initialBottomPositionPending && !input.driver.hasActiveScrollCommand
             && !touching && !userGesture && !collection.isTracking
             && !collection.isDragging && !collection.isDecelerating && collection.window != nil
+            && canFollowComposerEdit(next, sameReadingTurn: sameReadingTurn)
 
         // An edit can retarget this same motion. Other publications and owners
         // take the current displayed position before changing their geometry.
         if editLift != nil,
            structural || !changed.isEmpty || contextChanged || next.disclosureOperation != nil
-            || next.streamingTailID != nil || next.holdsAutomaticBottomFollow
+            || next.streamingTailID != nil || (next.holdsAutomaticBottomFollow && !sameReadingTurn)
             || (metricsChanged && (!followsComposerHeight || !next.composerTranscriptLift)) {
             cancelComposerTranscriptLift()
         }
@@ -1835,7 +2008,7 @@ final class NativeChatTranscriptController: UIViewController, UICollectionViewDa
         // that only changes bottom spacing must not resend the identical keys
         // through the layout's per-row cache reconciliation.
         if structural || !changed.isEmpty || contextChanged {
-            context.rows = next.rows.map { .init(id: $0.id, revision: $0.revision) }
+            context.rows = next.rows.map { .init(id: $0.id, revision: $0.revision, markdownSlice: $0.markdownSlice) }
         }
         context.configuration = next.configuration
         context.structural = structural; context.preservedID = anchor
@@ -1845,6 +2018,15 @@ final class NativeChatTranscriptController: UIViewController, UICollectionViewDa
             self.rows = next.rows
             self.rowByID = Dictionary(next.rows.map { ($0.id, $0) }, uniquingKeysWith: { _, new in new })
             self.installedRowsSnapshotID = next.rowsSnapshotID
+        }
+        // Opening the keyboard consumes the temporary reading room. Give the
+        // collection its larger bottom inset before the shorter content size
+        // can clamp the reader's offset against the old inset.
+        if next.configuration.readingTurnID != nil,
+           next.configuration.viewportInsets.bottom > collection.contentInset.bottom {
+            var insets = collection.contentInset
+            insets.bottom = next.configuration.viewportInsets.bottom
+            collection.contentInset = insets
         }
         if structural {
             let operation = UUID(); batchID = operation
@@ -1922,6 +2104,12 @@ final class NativeChatTranscriptController: UIViewController, UICollectionViewDa
         // the atomic message-update block that disables content animations.
         // Use current input in case a batch completion admitted a newer update.
         if collection.contentInset != input.configuration.viewportInsets {
+            if input.configuration.readingTurnID != nil,
+               input.configuration.viewportInsets.bottom < collection.contentInset.bottom {
+                // On dismissal, publish the restored extent before shrinking
+                // the inset. A dragged reading position stays legal as well.
+                collection.layoutIfNeeded()
+            }
             collection.contentInset = input.configuration.viewportInsets
         }
         if followsComposerHeight {
@@ -1996,9 +2184,12 @@ final class NativeChatTranscriptController: UIViewController, UICollectionViewDa
             let top = collection.convert(CGPoint(x: 0, y: frame.minY), to: window).y
                 + collection.contentOffset.y - shown
             let offset = origin.bubbleTop - top
-            // Detached reading and short transcripts keep their established
-            // entrance. Only connect a row already arriving near the composer.
-            if offset.isFinite, offset >= 0, offset <= 160 { cell.sendOffset = offset }
+            if input.configuration.readingTurnID != nil, offset.isFinite {
+                // A row realized below the composer is already moving up with the
+                // list. A negative local offset would pull it past its landing
+                // and then animate it back down.
+                cell.readingSendOffset = max(0, offset)
+            } else if offset.isFinite, offset >= 0, offset <= 160 { cell.sendOffset = offset }
         }
         let measurementHostID = cell.measurementHostID
         cell.isDisclosureHostCurrent = { [weak self, weak cell] in
@@ -2014,9 +2205,11 @@ final class NativeChatTranscriptController: UIViewController, UICollectionViewDa
         cell.configuredKey = key; cell.configuredPublication = publication
         layout.bindMeasurementHost(cell, key: key)
         let sendOffset = cell.sendOffset
+        let readingSendOffset = cell.readingSendOffset
         cell.contentConfiguration = UIHostingConfiguration {
             NativeChatHostedContent(lifetime: hostedContentLifetime, content: row.content)
                 .environment(\.nativeChatSendOffset, sendOffset)
+                .environment(\.nativeChatReadingSendOffset, readingSendOffset)
                 .environment(\.nativeChatRowDisclosureMotion, NativeChatRowDisclosureMotion(
                     begin: { [weak self, weak cell] in
                         guard let self, let cell, !self.detached,
@@ -2079,13 +2272,13 @@ final class NativeChatTranscriptController: UIViewController, UICollectionViewDa
                         self.scheduleEmission()
                     }
                 }
-                .onPreferenceChange(NativeChatStableStreamingBottomKey.self) { [weak self, weak cell] stable in
+                .onPreferenceChange(NativeChatStableStreamingBottomKey.self) { [weak self, weak cell] source in
                     guard let self, let cell, !self.detached,
                           self.input.driver.controller === self,
                           cell.measurementHostID == measurementHostID,
                           cell.configuredKey == key,
                           cell.configuredPublication == self.input.publicationID else { return }
-                    cell.prefersStableStreamingBottom = stable
+                    cell.stableStreamingBottomSource = source
                 }
                 .onPreferenceChange(CodeDisclosureLayoutPreferenceKey.self) { [weak self, weak cell] frames in
                     guard let self, let cell, cell.measurementHostID == measurementHostID,
@@ -2226,6 +2419,9 @@ final class NativeChatTranscriptController: UIViewController, UICollectionViewDa
             self.emissionScheduled = false
             guard !self.detached, self.attachmentReady, self.isViewLoaded,
                   self.input.driver.controller === self else { return }
+            if self.pendingReadingPlacementID != nil { self.placeReadingTurnIfReady() }
+            self.releaseStreamSlackIfPossible()
+            self.finishStreamFollowIfNeeded()
             let sampledCommandID = self.command?.id
             let geometry = self.geometry()
             StreamLayoutWorkProbe.hit("geometry.computed")
@@ -2242,6 +2438,14 @@ final class NativeChatTranscriptController: UIViewController, UICollectionViewDa
             if !self.pendingCodeFrames.isEmpty {
                 let frames = self.pendingCodeFrames; self.pendingCodeFrames = [:]
                 self.input.driver.codeLayoutEvents.send(frames); self.input.onCodeLayout(frames)
+            }
+            if let end = self.readingEndReached, nextPhase == .idle,
+               !self.touching, !self.userGesture, !self.collection.isTracking {
+                self.readingEndReached = nil
+                if self.input.readingGestureTurnID == end.turnID,
+                   !end.requiresKeyboard || (end.keyboardOpened && self.layout.readingContentReachesBottom) {
+                    self.input.onReadingTurnReachedEnd(end)
+                }
             }
             self.completeCommandIfReady(geometry, sampledCommandID: sampledCommandID)
             self.refreshPendingTextCoverage()
@@ -2272,6 +2476,92 @@ final class NativeChatTranscriptController: UIViewController, UICollectionViewDa
         return false
     }
 
+    private func canFollowComposerEdit(_ next: NativeChatTranscript, sameReadingTurn: Bool) -> Bool {
+        if !next.holdsAutomaticBottomFollow {
+            return input.driver.positionIsBottomPinned && !input.driver.positionIsUserOwned
+        }
+        // Editing at the visible end may move that edge without opting the
+        // reader into streamed updates. Measure it before installing the new footer.
+        guard sameReadingTurn, next.composerTranscriptLift,
+              !next.hasLater, pendingReadingPlacementID == nil, next.disclosureOperation == nil,
+              !input.driver.externalViewportMotion, !collection.hasPendingAnimatedViewportResize,
+              let end = layout.offset(for: .bottom) else { return false }
+        return abs(end - collection.contentOffset.y) <= 1
+    }
+
+    fileprivate func readingTurnOffset(for id: UUID) -> CGFloat? {
+        guard layout.configuration.readingTurnID == id, let row = layout.frame(for: id) else { return nil }
+        return layout.readingOffset(for: row)
+    }
+
+    private func readingKeyboardOffset(from previous: NativeChatViewportMetrics,
+                                       to current: NativeChatViewportMetrics,
+                                       editedHeight: Bool) -> CGFloat? {
+        // A real edit can arrive after the keyboard looks settled, while it
+        // still owns the viewport. Continue that motion only at its old edge.
+        let editsUnderKeyboard = editedHeight && input.driver.externalViewportMotion
+            && input.allowsReadingEditFollow && input.streamingTailID == nil
+            && input.disclosureOperation == nil && batchID == nil && !input.driver.initialBottomPositionPending
+            && !touching && !collection.isTracking
+            && !collection.isDragging && !collection.isDecelerating
+            && previous.size == current.size && previous.insets == current.insets
+        guard let id = input.readingSendPlacementID, !input.hasLater,
+              pendingReadingPlacementID == nil, command == nil, !userGesture,
+              previous.size.width == current.size.width,
+              editsUnderKeyboard || abs(current.viewportHeight - previous.viewportHeight) > 80,
+              abs(current.insets.bottom - layout.configuration.viewportInsets.bottom) <= 0.5,
+              let questionOffset = readingTurnOffset(for: id) else { return nil }
+        // Read the measured end of the rows, excluding temporary reading room.
+        // In a short turn, some or all of the keyboard can fit in that room.
+        let end = layout.spacerFrame.minY
+        func edge(in metrics: NativeChatViewportMetrics) -> CGFloat {
+            max(-metrics.insets.top, questionOffset,
+                end + metrics.composerBottomClearance + metrics.insets.bottom - metrics.size.height)
+        }
+        // A reader further up in the transcript keeps their chosen position.
+        let tolerance: CGFloat = editsUnderKeyboard ? 1 : 2
+        guard abs(previous.offset.y - edge(in: previous)) <= tolerance else { return nil }
+        return min(current.bottomOffsetY, edge(in: current))
+    }
+
+    private func placeReadingTurnIfReady() {
+        guard let id = pendingReadingPlacementID, input.configuration.readingTurnID == id,
+              collection.window != nil, collection.bounds.height > 0, batchID == nil,
+              !input.driver.externalViewportMotion, !userGesture, !collection.isTracking,
+              !collection.isDragging, !collection.isDecelerating, layout.frame(for: id) != nil else { return }
+        pendingReadingPlacementID = nil
+        input.driver.animateReadingTurn(to: .readingTurn(id), duration: 0.38, timing: .send)
+    }
+
+    private func observeReadingGesture(_ scroll: UIScrollView, delta: CGFloat, id: UUID) {
+        guard userGesture, !input.hasLater, !layout.applyingChange, batchID == nil else { return }
+        let pan = scroll.panGestureRecognizer
+        if scroll.isTracking && (pan.state == .began || pan.state == .changed) {
+            let panY = pan.translation(in: scroll).y
+            let travel = lastReadingPanY - panY
+            guard abs(travel) >= 1 else { return }
+            lastReadingPanY = panY
+            readingPanTowardLatest = travel > 0
+            if !readingPanTowardLatest { readingEndReached = nil; return }
+        } else if !scroll.isDecelerating || delta <= 0 {
+            return
+        }
+        recordReadingEndIfReached(scroll, id: id)
+    }
+
+    private func recordReadingEndIfReached(_ scroll: UIScrollView, id: UUID) {
+        guard readingPanTowardLatest, !input.hasLater,
+              let bottom = layout.offset(for: .bottom), bottom - scroll.contentOffset.y <= 4,
+              let tail = rows.last(where: \.isMessage),
+              layout.isMeasured(.init(id: tail.id, revision: tail.revision)) else { return }
+        // A short reply may still have room below it. Remember this
+        // edge for a keyboard opening only. A real content edge takes precedence.
+        let requiresKeyboard = !layout.readingContentReachesBottom
+        if readingEndReached?.turnID != id || (readingEndReached?.requiresKeyboard == true && !requiresKeyboard) {
+            readingEndReached = NativeChatReadingEnd(turnID: id, tailID: tail.id, requiresKeyboard: requiresKeyboard)
+        }
+    }
+
     func scrollViewWillBeginDragging(_ scrollView: UIScrollView) {
         guard input.driver.controller === self else { return }
         // Release an external keyboard motion before UIScrollView establishes
@@ -2280,6 +2570,10 @@ final class NativeChatTranscriptController: UIViewController, UICollectionViewDa
         input.driver.userDragWillBeginEvents.send(scrollView)
         cancelHostedDisclosureMotions()
         input.driver.releasePosition(userOwned: true)
+        pendingReadingPlacementID = nil
+        readingEndReached = nil
+        readingPanTowardLatest = false
+        lastReadingPanY = scrollView.panGestureRecognizer.translation(in: scrollView).y
         userGesture = true; previousOffset = scrollView.contentOffset.y
         refreshPhase()
     }
@@ -2292,6 +2586,7 @@ final class NativeChatTranscriptController: UIViewController, UICollectionViewDa
     func scrollViewDidScroll(_ scrollView: UIScrollView) {
         let delta = scrollView.contentOffset.y - previousOffset
         previousOffset = scrollView.contentOffset.y
+        if let id = input.readingGestureTurnID { observeReadingGesture(scrollView, delta: delta, id: id) }
         scheduleEmission()
         guard input.driver.controller === self, visible, userGesture, !layout.applyingChange, batchID == nil,
               scheduledPage == nil, requestedPagePublication != input.publicationID else { return }
@@ -2317,6 +2612,7 @@ final class NativeChatTranscriptController: UIViewController, UICollectionViewDa
     }
     func scrollViewDidEndDragging(_ scrollView: UIScrollView, willDecelerate decelerate: Bool) {
         if !decelerate {
+            if let id = input.readingGestureTurnID { recordReadingEndIfReached(scrollView, id: id) }
             userGesture = false
         }
         refreshPhase()
@@ -2328,6 +2624,7 @@ final class NativeChatTranscriptController: UIViewController, UICollectionViewDa
             FullMotionProbe.shared.nativeViewportMotion = false
             FullMotionProbe.event("native-finish", scroll: collection)
             #endif
+            releaseStreamSlackIfPossible()
         }
         guard scrollView === collection, let id = nativeAnimatedCommandID,
               command?.id == id, input.driver.controller === self else { return }
@@ -2337,6 +2634,7 @@ final class NativeChatTranscriptController: UIViewController, UICollectionViewDa
         refreshPhase()
     }
     func scrollViewDidEndDecelerating(_ scrollView: UIScrollView) {
+        if let id = input.readingGestureTurnID { recordReadingEndIfReached(scrollView, id: id) }
         userGesture = false
         refreshPhase()
     }
@@ -2349,11 +2647,15 @@ final class NativeChatTranscriptController: UIViewController, UICollectionViewDa
     private var streamMotionTailID: UUID?
     private var pendingStreamDestination: CGFloat?
     private var nativeStreamMotionActive = false
+    private var streamFollowDestination: CGFloat?
+    private var streamFollowFinishing = false
 
     private func admitsNativeStreamMotion(tail: UUID) -> Bool {
         guard NativeStreamMotionConfiguration.enabled, !UIAccessibility.isReduceMotionEnabled,
               input.driver.controller === self, !detached, attachmentReady,
-              input.streamingTailID == tail || (nativeStreamMotionActive && streamMotionTailID == tail),
+              input.streamingTailID == tail
+                || ((nativeStreamMotionActive || streamFollowDestination != nil || layout.streamingBottomSlack > 0)
+                    && streamMotionTailID == tail),
               rows.last(where: \.isMessage)?.id == tail,
               input.driver.positionIsBottomPinned, !input.holdsAutomaticBottomFollow,
               !input.hasLater, input.mutationLanding == nil, input.disclosureOperation == nil,
@@ -2411,10 +2713,10 @@ final class NativeChatTranscriptController: UIViewController, UICollectionViewDa
         }
     }
 
-    private func prepareStreamMeasurement(tail: UUID, destination: CGFloat, stableBottom: Bool) -> CGFloat? {
+    private func prepareStreamMeasurement(tail: UUID, destination: CGFloat, stableBottom: Bool) -> (offset: CGFloat, slack: CGFloat)? {
         // The active timeline reads the new bottom on its next frame. Applying
         // another bottom adjustment here would move the viewport twice.
-        if sendScrollLink != nil { return 0 }
+        if sendScrollLink != nil { return (0, layout.streamingBottomSlack) }
         #if DEBUG
         if input.driver.bottomLandingValidationID != nil, command == nil,
            input.streamingTailID == tail, input.driver.positionIsBottomPinned {
@@ -2423,23 +2725,64 @@ final class NativeChatTranscriptController: UIViewController, UICollectionViewDa
         }
         #endif
         guard destination.isFinite, admitsNativeStreamMotion(tail: tail) else { return nil }
+        let baseDestination = destination - layout.streamingBottomSlack
         if stableBottom {
-            // Code height changes discretely with each new line. Leaving an
-            // eased remainder makes its footer repeatedly fall and catch up.
-            // The accepted height and bottom offset commit together instead;
-            // all existing gesture, keyboard and explicit-owner guards apply.
             stopStreamMotion(reason: "structured-growth", preserveVisible: false)
-            return destination - collection.contentOffset.y
+            return (baseDestination - collection.contentOffset.y, 0)
         }
+        if streamMotionTailID != tail { streamFollowDestination = nil }
         streamMotionTailID = tail
-        pendingStreamDestination = destination
+        streamFollowFinishing = false
         let clearance = max(0, input.configuration.bottomFollowClearance)
         let current = collection.contentOffset.y
-        // A collapse commits its negative adjustment as part of resizing.
-        // Growth may lag only inside the existing composer clearance, even
-        // when another measurement arrives before the animation finishes.
-        let visibleStart = min(destination, max(current, destination - clearance))
-        return visibleStart - current
+        // Keep the original distance above the composer. Only a contraction
+        // borrows a bounded, temporary footer: the viewport can stay put while
+        // the shorter text moves away from the composer. Later growth consumes
+        // that slack before continuing the unchanged native easing.
+        let capacity = input.streamingTailID == tail
+            ? min(32, max(0, input.composerHeightPresentation?.additionalMessageClearance ?? 0))
+            : 0
+        let contraction = (streamFollowDestination ?? current) - baseDestination
+        let slack = contraction > 0 && contraction <= capacity ? contraction : 0
+        let target = baseDestination + slack
+        streamFollowDestination = input.streamingTailID == tail ? target : nil
+        pendingStreamDestination = target
+        let visibleStart = min(target, max(current, target - clearance))
+        return (visibleStart - current, slack)
+    }
+
+    private func releaseStreamSlackIfPossible() {
+        guard input.streamingTailID == nil, layout.streamingBottomSlack > 0,
+              let bottom = layout.offset(for: .bottom),
+              collection.contentOffset.y <= bottom - layout.streamingBottomSlack + 0.5 else { return }
+        // The viewport already fits the real content. This footer-only layout
+        // change neither resizes a message nor adjusts the visible offset.
+        let context = NativeChatInvalidation()
+        context.streamingBottomSlack = 0
+        layout.invalidateLayout(with: context)
+        streamFollowFinishing = false
+    }
+
+    private func finishStreamFollowIfNeeded() {
+        guard input.streamingTailID == nil, !streamFollowFinishing,
+              streamFollowDestination != nil || layout.streamingBottomSlack > 0,
+              let tail = streamMotionTailID,
+              let row = rows.last(where: \.isMessage), row.id == tail,
+              layout.isMeasured(.init(id: row.id, revision: row.revision)),
+              admitsNativeStreamMotion(tail: tail),
+              let bottom = layout.offset(for: .bottom) else { return }
+        streamFollowDestination = nil
+        pendingStreamDestination = nil
+        streamFollowFinishing = true
+        startNativeStreamMotion(to: bottom - layout.streamingBottomSlack, tail: tail)
+        releaseStreamSlackIfPossible()
+    }
+
+    private func flushPendingStreamMotion() {
+        guard let destination = pendingStreamDestination else { return }
+        pendingStreamDestination = nil
+        guard let tail = streamMotionTailID, admitsNativeStreamMotion(tail: tail) else { return }
+        startNativeStreamMotion(to: destination, tail: tail)
     }
 
     private func updateStreamMotion(previous: NativeChatViewportMetrics,
@@ -2450,12 +2793,13 @@ final class NativeChatTranscriptController: UIViewController, UICollectionViewDa
             stopStreamMotion(reason: "viewport", preserveVisible: false)
             return
         }
-        guard let destination = pendingStreamDestination else { return }
-        pendingStreamDestination = nil
-        guard let tail = streamMotionTailID, admitsNativeStreamMotion(tail: tail) else { return }
+        flushPendingStreamMotion()
+    }
+
+    private func startNativeStreamMotion(to destination: CGFloat, tail: UUID) {
         let from = collection.contentOffset.y
         guard abs(destination - from) > 0.5 else {
-            stopStreamMotion(reason: "measuredAtBottom", preserveVisible: false)
+            stopStreamMotion(reason: "measuredAtBottom", preserveVisible: false, preserveFollowTarget: true)
             return
         }
         // Retargeting can synchronously finish the old UIKit scroll. Publish
@@ -2472,7 +2816,8 @@ final class NativeChatTranscriptController: UIViewController, UICollectionViewDa
         #endif
     }
 
-    private func stopStreamMotion(reason: String, preserveVisible: Bool) {
+    private func stopStreamMotion(reason: String, preserveVisible: Bool, preserveFollowTarget: Bool = false) {
+        if !preserveFollowTarget { streamFollowDestination = nil; streamFollowFinishing = false }
         pendingStreamDestination = nil
         guard nativeStreamMotionActive else { return }
         nativeStreamMotionActive = false
@@ -2661,14 +3006,19 @@ final class NativeChatTranscriptController: UIViewController, UICollectionViewDa
                     return min(0.6, 0.32 + 0.06 * sqrt(Double(screens - 1.5)))
                 }
             }
-            if timing == .send, case .bottom = target,
-               let duration, duration.isFinite, duration > 0 { return duration }
+            if timing == .send, let duration, duration.isFinite, duration > 0 {
+                switch target {
+                case .bottom: return duration
+                case .readingTurn: return duration
+                default: break
+                }
+            }
             return nil
         }()
         if let duration = drivenDuration, abs(collection.contentOffset.y - y) > 0.5 {
             sendScrollTrajectory = NativeChatSendTrajectory(
                 origin: collection.contentOffset.y, destination: y,
-                start: CACurrentMediaTime(), duration: duration)
+                start: CACurrentMediaTime(), duration: duration, target: target)
             let link = CADisplayLink(target: self, selector: #selector(advanceSendScroll(_:)))
             if (collection.window?.screen.maximumFramesPerSecond ?? 60) >= 120 {
                 link.preferredFrameRateRange = CAFrameRateRange(
@@ -2719,7 +3069,7 @@ final class NativeChatTranscriptController: UIViewController, UICollectionViewDa
                 input.driver.target = nil; input.driver.followBottomContentChanges = false
             } else {
                 switch active.target {
-                case .row, .rowBottom, .rowTop: input.driver.target = nil
+                case .row, .rowBottom, .rowTop, .readingTurn: input.driver.target = nil
                 case .top, .bottom: break
                 }
             }
@@ -2752,7 +3102,7 @@ final class NativeChatTranscriptController: UIViewController, UICollectionViewDa
               geometry.containerSize == collection.bounds.size,
               geometry.contentInsets == collection.adjustedContentInset else { return }
         switch command.target {
-        case let .row(id, _), let .rowBottom(id, _), let .rowTop(id, _):
+        case let .row(id, _), let .rowBottom(id, _), let .rowTop(id, _), let .readingTurn(id):
             guard let row = rowByID[id] else {
                 finishCommand(command.id, success: false, reason: "targetRemoved")
                 return
@@ -2841,6 +3191,8 @@ final class NativeChatTranscriptController: UIViewController, UICollectionViewDa
             case .bottom: event["target"] = "bottom"
             case let .rowBottom(id, bottomY):
                 event["target"] = id.uuidString; event["targetBottomY"] = bottomY
+            case let .readingTurn(id):
+                event["target"] = id.uuidString; event["readingTurn"] = true
             case let .rowTop(id, topY):
                 event["target"] = id.uuidString; event["targetTopY"] = topY
             case let .row(id, anchor):
@@ -3121,5 +3473,3 @@ import Darwin
         return counts
     }
 }
-
-

@@ -69,10 +69,15 @@ enum AssistantSearchMode: String, Codable, CaseIterable, Identifiable, Sendable 
 
     func usesBuiltInSearch(providerType: ProviderType) -> Bool {
         switch self {
-        case .automatic: providerType == .claude || providerType == .google
+        case .automatic: providerType == .claude || providerType == .google || providerType == .mistral
         case .modelBuiltIn: true
         case .searchService: false
         }
+    }
+
+    func usesBuiltInSearch(provider: ProviderConfiguration) -> Bool {
+        if self == .automatic, MistralRequestPolicy.isOfficial(provider) { return true }
+        return usesBuiltInSearch(providerType: provider.type)
     }
 }
 

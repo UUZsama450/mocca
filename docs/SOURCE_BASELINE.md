@@ -1,10 +1,18 @@
 # Source baseline
 
-## Current phone source 1.0.11 (5396)
+## Source release 1.0.14 (5470)
 
-The app and Live Activity extension on `main` declare build 5396. All 169 product files match the source used for the installed iPhone build. [SHA-256 manifest](SOURCE_5396_SHA256.json).
+The app and Live Activity extension use the source from iPhone build 1.0.13 (5467). Of the 174 product files, 173 match byte for byte. Only the version and build numbers in `Mocca.xcodeproj/project.pbxproj` changed. The manifest covers both targets, shared configuration, assets, the shared scheme and the package lockfile. It excludes tests, documentation and local signing settings.
 
-`main` 上的主应用和实时活动扩展均为 1.0.11（5396）。已逐一核对 169 个产品文件，均与 iPhone 安装包的构建源码一致。[SHA-256 校验清单](SOURCE_5396_SHA256.json)。
+本次发布沿用 iPhone 1.0.13（5467）的主应用和实时活动扩展源码。174 个产品文件中有 173 个逐字节一致，工程文件只更新了版本号和构建号。校验清单包含两个目标的源码、共享配置、资源、共享构建方案和依赖锁定文件，测试、文档和本地签名配置另计。
+
+[SHA-256 / 校验清单](SOURCE_5470_SHA256.json) · [Release notes / 更新记录](../CHANGELOG.md)
+
+## Previous phone source 1.0.11 (5396)
+
+The app and Live Activity extension in this snapshot declare build 5396. All 169 product files match the source used for the installed iPhone build. [SHA-256 manifest](SOURCE_5396_SHA256.json).
+
+这份历史快照的主应用和实时活动扩展均为 1.0.11（5396）。已逐一核对 169 个产品文件，均与 iPhone 安装包的构建源码一致。[SHA-256 校验清单](SOURCE_5396_SHA256.json)。
 
 ## Tagged release 1.0.11 (5372)
 

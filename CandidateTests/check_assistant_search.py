@@ -4,7 +4,7 @@ No paid API requests; unrelated AssistantProfile dependencies use empty test typ
 """
 from pathlib import Path
 import http.server,json,subprocess,threading,hashlib
-ROOT=Path(__file__).resolve().parents[1];OUT=ROOT/'work/preview-verification/search';OUT.mkdir(parents=True,exist_ok=True)
+ROOT=Path(__file__).resolve().parents[1];OUT=ROOT.parent/'SearchRegression';OUT.mkdir(parents=True,exist_ok=True)
 def block(source,marker):
  start=source.index(marker);pos=source.index('{',start)+1;depth=1
  while depth:depth+=(source[pos]=='{')-(source[pos]=='}');pos+=1
@@ -21,6 +21,12 @@ struct RecentMemorySettings: Codable, Hashable, Sendable { var isEnabled = false
 struct RecentMemoryState: Codable, Hashable, Sendable {}
 enum AssistantFileService { static func validate(_ files: [AssistantFile]) throws {} }
 '''
+generation=(ROOT/'Mocca/GenerationFeatures.swift').read_text()
+support += block(generation,'enum ExternalImageGenerationAPIStyle:')+'\n'+block(generation,'extension ProviderConfiguration {')+'\n'
+support += '''enum ExternalImageGenerationService {
+ struct Output { let data: Data; let mimeType: String }
+ static func generate(provider: ProviderConfiguration, modelID: String, prompt: String, references: [ImageGenerationReference]) async throws -> [Output] { throw AIChatServiceError.invalidGeneratedImage }
+}\n'''
 (OUT/'Support.swift').write_text(support)
 a=(ROOT/'Mocca/AssistantModels.swift').read_text().replace('import UIKit','');a=a[:a.index('    var trimmedSystemPrompt:')]+ '}\n';(OUT/'Assistant.swift').write_text(a)
 l=(ROOT/'Mocca/AppLocalization.swift').read_text();l=l[:l.index('struct AppLanguagePicker:')]+l[l.index('enum ErrorLocalization {'):];(OUT/'Localization.swift').write_text(l)
@@ -40,6 +46,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
   else:
    if b['model']=='mixed' and not any(m['role']=='tool' for m in b['messages']):
     events=[delta({'tool_calls':[{'index':0,'id':'call_1','type':'function','function':{'name':'calculate','arguments':'{}'}}]})]
+    events[0]['choices'][0]['finish_reason']='tool_calls'
    else:events=[delta({'content':'answer'}),delta({'annotations':[{'type':'url_citation','url_citation':source}]}),delta({'annotations':[{'type':'url_citation','url_citation':source}]})]
   if b.get('model')=='failed':events=[{'type':'response.failed','response':{'error':{'message':'fixture search unavailable'}}}]
   self.send_response(200);self.send_header('Content-Type','text/event-stream');self.end_headers()
@@ -47,7 +54,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
   self.wfile.write(b'data: [DONE]\n\n')
 server=http.server.ThreadingHTTPServer(('127.0.0.1',0),Handler);threading.Thread(target=server.serve_forever,daemon=True).start()
 try:
- files=[ROOT/'Mocca/ProviderModels.swift',OUT/'Service.swift',OUT/'Support.swift',OUT/'Localization.swift',OUT/'Assistant.swift',Path(__file__).with_suffix('.swift')]
+ files=[ROOT/'Mocca/OpenAIRequestPolicy.swift',ROOT/'Mocca/MistralProtocol.swift',ROOT/'Mocca/ImageGenerationProtocol.swift',ROOT/'Mocca/MarkdownLiteralRanges.swift',ROOT/'Mocca/ProviderModels.swift',OUT/'Service.swift',OUT/'Support.swift',OUT/'Localization.swift',OUT/'Assistant.swift',Path(__file__).with_suffix('.swift')]
  subprocess.run(['xcrun','swiftc','-swift-version','5','-parse-as-library',*map(str,files),'-o',str(OUT/'runner')],check=True)
  result=subprocess.run([str(OUT/'runner'),str(server.server_port)],text=True,capture_output=True);print(result.stdout+result.stderr);(OUT/'results.log').write_text(result.stdout+result.stderr);result.check_returncode()
  for request in requests:

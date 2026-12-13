@@ -50,6 +50,111 @@ final class NativeHistoryRecoveryTests: XCTestCase {
         }
     }
 
+    private func damagedStore(in dir: URL, unreadableHeader: Bool) throws -> (ConversationSnapshot, Data) {
+        let seed = fixture(), cid = seed.conversations[0].id
+        let db = dir.appendingPathComponent(databaseName)
+        do {
+            let writer = try ConversationStore(directoryURL: dir)
+            try writer.save(seed)
+            var newer = seed
+            newer.messagesByConversation[cid]![0].text += " (later)"
+            try writer.save(newer)
+        }
+        if unreadableHeader {
+            try Data("damaged primary".utf8).write(to: db, options: .atomic)
+        } else {
+            try execute("UPDATE records SET hash=zeroblob(32) WHERE key='layout'", in: db)
+        }
+        return (seed, try Data(contentsOf: db))
+    }
+
+    func testLateRecoveryCannotRemoveANewerMessageAndCanReload() throws {
+        for unreadableHeader in [false, true] {
+            let dir = try folder()
+            let (seed, damaged) = try damagedStore(in: dir, unreadableHeader: unreadableHeader)
+            let id = seed.conversations[0].id
+            let late = try ConversationStore(directoryURL: dir), first = try ConversationStore(directoryURL: dir)
+            guard case .recoveredFromBackup(var older, _) = try late.load(),
+                  case .recoveredFromBackup(var saved, _) = try first.load() else { return XCTFail("Expected fallback") }
+            XCTAssertEqual(saved.messagesByConversation[id], seed.messagesByConversation[id])
+            saved.messagesByConversation[id]![0].text = "keep this newer edit"
+            let message = ChatMessage(conversationID: id, role: .user, text: "saved after recovery",
+                                      createdAt: stamp, updatedAt: stamp)
+            saved.messagesByConversation[id]!.append(message)
+            try first.save(saved)
+            let files = try databaseFiles(dir)
+            let rejected = dir.appendingPathComponent("conversations_records.rejected.sqlite")
+            XCTAssertEqual(try Data(contentsOf: rejected), damaged)
+            older.messagesByConversation[id]![0].text = "stale edit"
+            for _ in 0..<2 {
+                XCTAssertThrowsError(try late.save(older, authorizedDestructiveReduction: true)) { error in
+                    guard case ConversationStoreError.storedGenerationChanged = error else { return XCTFail("\(error)") }
+                }
+                XCTAssertEqual(try databaseFiles(dir), files)
+                XCTAssertEqual(try Data(contentsOf: rejected), damaged)
+            }
+            var fresh = try primary(late.load())
+            XCTAssertEqual(fresh.messagesByConversation[id], saved.messagesByConversation[id])
+            fresh.messagesByConversation[id]![0].text = "edit after explicit reload"
+            try late.save(fresh)
+            XCTAssertEqual(try primary(ConversationStore(directoryURL: dir).load()).messagesByConversation[id],
+                           fresh.messagesByConversation[id])
+        }
+    }
+
+    func testRecoveryChecksLivePrimaryEvenWhenBackupHasNotAdvanced() throws {
+        for futureFormat in [false, true] {
+            let dir = try folder()
+            let (seed, _) = try damagedStore(in: dir, unreadableHeader: true)
+            let late = try ConversationStore(directoryURL: dir)
+            guard case .recoveredFromBackup(let recovered, _) = try late.load() else { return XCTFail("Expected fallback") }
+            let id = seed.conversations[0].id, other = try folder()
+            var newer = seed
+            newer.messagesByConversation[id]![0].text = "new primary, same number of messages"
+            try ConversationStore(directoryURL: other).save(newer)
+            let db = dir.appendingPathComponent(databaseName)
+            try Data(contentsOf: other.appendingPathComponent(databaseName)).write(to: db, options: .atomic)
+            if futureFormat { try execute("PRAGMA user_version=9", in: db) }
+            let before = try databaseFiles(dir)
+            XCTAssertThrowsError(try late.save(recovered)) { error in
+                if futureFormat {
+                    guard case ConversationStoreError.unsupportedSchemaVersion = error else { return XCTFail("\(error)") }
+                } else {
+                    guard case ConversationStoreError.storedGenerationChanged = error else { return XCTFail("\(error)") }
+                }
+            }
+            XCTAssertEqual(try databaseFiles(dir), before)
+            XCTAssertFalse(FileManager.default.fileExists(atPath: dir.appendingPathComponent("conversations_records.rejected.sqlite").path))
+        }
+    }
+
+    func testRecoveryDefersForBusyDatabasesAndCanRetry() throws {
+        for lockBackup in [false, true] {
+            let dir = try folder()
+            let (seed, _) = try damagedStore(in: dir, unreadableHeader: false)
+            let store = try ConversationStore(directoryURL: dir)
+            guard case .recoveredFromBackup(let recovered, _) = try store.load() else { return XCTFail("Expected fallback") }
+            let db = (lockBackup ? dir.appendingPathComponent("previous-records") : dir).appendingPathComponent(databaseName)
+            var h: OpaquePointer?
+            XCTAssertEqual(sqlite3_open_v2(db.path, &h, SQLITE_OPEN_READWRITE, nil), SQLITE_OK)
+            defer { sqlite3_close(h) }
+            XCTAssertEqual(sqlite3_exec(h, "BEGIN IMMEDIATE", nil, nil, nil), SQLITE_OK)
+            let before = try databaseFiles(dir)
+            XCTAssertThrowsError(try store.save(recovered)) { error in
+                XCTAssertEqual((error as NSError).code & 0xff, Int(SQLITE_BUSY))
+            }
+            XCTAssertEqual(try databaseFiles(dir), before)
+            XCTAssertEqual(sqlite3_exec(h, "ROLLBACK", nil, nil, nil), SQLITE_OK)
+            let interruptedSeed = dir.appendingPathComponent(".recovery-staging")
+            try FileManager.default.createDirectory(at: interruptedSeed, withIntermediateDirectories: true)
+            try Data("unfinished seed".utf8).write(to: interruptedSeed.appendingPathComponent(databaseName))
+            try store.save(recovered)
+            XCTAssertFalse(FileManager.default.fileExists(atPath: interruptedSeed.path))
+            let id = seed.conversations[0].id
+            XCTAssertEqual(try primary(ConversationStore(directoryURL: dir).load()).messagesByConversation[id], seed.messagesByConversation[id])
+        }
+    }
+
     private func editRow(_ row: ChatMessage) throws -> Data {
         let encoder = JSONEncoder()
         encoder.dateEncodingStrategy = .iso8601

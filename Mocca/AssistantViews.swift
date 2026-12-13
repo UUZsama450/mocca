@@ -190,6 +190,7 @@ struct AssistantProfileList<Row: View>: UIViewRepresentable {
     let isEditing: Bool
     let showsDeleteControls: Bool
     let footer: String
+    var underlapsNavigationBar = false
     let onDelete: (AssistantProfile) -> Void
     @ViewBuilder let row: (AssistantProfile) -> Row
 
@@ -198,6 +199,9 @@ struct AssistantProfileList<Row: View>: UIViewRepresentable {
     func makeUIView(context: Context) -> UITableView {
         let table = UITableView(frame: .zero, style: .insetGrouped)
         table.backgroundColor = .clear
+        if underlapsNavigationBar {
+            table.contentInsetAdjustmentBehavior = .always
+        }
         table.dragInteractionEnabled = false
         table.allowsSelectionDuringEditing = true
         table.estimatedRowHeight = 84
@@ -404,8 +408,27 @@ private func samplingParameterText(_ value: Double) -> String {
     return String(value)
 }
 
+/// Files created by this editor belong to its draft across navigation pushes.
+final class AssistantDraftMedia {
+    private var files = Set<String>()
+
+    func replace(_ old: String?, with new: String? = nil) {
+        if let old, files.remove(old) != nil { AssistantMediaStore.remove(old) }
+        if let new { files.insert(new) }
+    }
+
+    func finish(keeping references: [String?] = []) {
+        files.subtract(references.compactMap { $0 })
+        for file in files { AssistantMediaStore.remove(file) }
+        files.removeAll()
+    }
+
+    deinit { for file in files { AssistantMediaStore.remove(file) } }
+}
+
 struct AssistantEditorView: View {
     @Environment(AppModel.self) private var model
+    @Environment(\.colorScheme) private var colorScheme
     @Environment(\.dismiss) private var dismiss
     @State private var profile: AssistantProfile
     @State private var avatarText: String
@@ -423,9 +446,12 @@ struct AssistantEditorView: View {
     @State private var backgroundSelectionSequence: UInt64 = 0
     @State private var pendingBackgroundCrop: BackgroundCropRequest?
     @State private var showBackgroundImportError = false
-    @State private var didSave = false
+    @State private var draftMedia = AssistantDraftMedia()
+    @State private var avatarSelectionTask: Task<Void, Never>?
     @State private var editorIsActive = true
     @State private var selectedTab: AssistantEditorTab = .basic
+    @Namespace private var tabSelectionNamespace
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var activeBasicDetail: AssistantBasicDetail?
     @State private var isChatModelSelectorPresented = false
     @State private var isImageModelSelectorPresented = false
@@ -440,12 +466,12 @@ struct AssistantEditorView: View {
     private let originalAvatar: String?
     private let originalBackground: String?
     private let presentationContext: AssistantEditorPresentationContext
-    let onSave: (AssistantProfile) -> Void
+    let onSave: (AssistantProfile) -> Bool
 
     init(
         profile: AssistantProfile,
         presentationContext: AssistantEditorPresentationContext = .sheet,
-        onSave: @escaping (AssistantProfile) -> Void
+        onSave: @escaping (AssistantProfile) -> Bool
     ) {
         _profile = State(initialValue: profile)
         _avatarText = State(initialValue: profile.emojiAvatar ?? "")
@@ -483,30 +509,10 @@ struct AssistantEditorView: View {
 
     @ViewBuilder
     private var editorTabLayout: some View {
-        if #available(iOS 26.0, *) {
-            // Keep the bar attached to one stable container while the page's
-            // Form changes, preserving the tab strip's horizontal scroll state.
-            ZStack {
-                selectedTabContent
-            }
-            .safeAreaBar(edge: .top, spacing: 0) {
-                tabBar
-                    .background(Color(uiColor: .systemGroupedBackground).ignoresSafeArea(edges: .top))
-            }
-            .scrollEdgeEffectStyle(.soft, for: .top)
-        } else {
-            VStack(spacing: 0) {
-                tabBar
-                    .background(Color(uiColor: .systemGroupedBackground))
-                    .overlay(alignment: .bottom) { Divider().opacity(0.45) }
-                selectedTabContent
-            }
-        }
-    }
-
-    private var editorNavigationBackgroundVisibility: Visibility {
-        if #available(iOS 26.0, *) { return .hidden }
-        return .automatic
+        // A stable container keeps the horizontal tab position while the
+        // vertical scroll content extends beneath the system bars.
+        ZStack { selectedTabContent }
+            .scrollContentTopBar { tabBar }
     }
 
     private var editorContent: some View {
@@ -514,8 +520,8 @@ struct AssistantEditorView: View {
         .background(Color(uiColor: .systemGroupedBackground))
         .navigationTitle(profile.name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? L10n.lookup("助手") : profile.name)
         .navigationBarTitleDisplayMode(.inline)
+        .scrollingNavigationBarBackground()
         .navigationBarBackButtonHidden(presentationContext == .navigation)
-        .toolbarBackground(editorNavigationBackgroundVisibility, for: .navigationBar)
         .toolbar {
             ToolbarItem(placement: .cancellationAction) {
                 Button(action: requestDismissal) {
@@ -598,15 +604,14 @@ struct AssistantEditorView: View {
         .onChange(of: avatarSelection) { _, item in
             guard let item else { return }
             avatarSelection = nil
-            Task { @MainActor in
+            avatarSelectionTask?.cancel()
+            avatarSelectionTask = Task { @MainActor in
                 guard let data = try? await item.loadTransferable(type: Data.self),
-                      editorIsActive,
+                      !Task.isCancelled, editorIsActive,
                       let image = UIImage(data: data),
                       let reference = AssistantMediaStore.saveAvatar(image, assistantID: profile.id)
                 else { return }
-                if profile.avatar != originalAvatar {
-                    AssistantMediaStore.remove(profile.avatar)
-                }
+                draftMedia.replace(profile.avatar, with: reference)
                 profile.avatar = reference
                 avatarText = ""
             }
@@ -650,38 +655,66 @@ struct AssistantEditorView: View {
         .onDisappear {
             editorIsActive = false
             cancelPendingBackgroundSelection()
-            if !didSave {
-                cleanupTemporaryMedia()
-            }
+            avatarSelectionTask?.cancel()
+        }
+    }
+
+    private var usesDefaultTabColors: Bool {
+        model.preferences.themePaletteID == .defaultPalette
+    }
+
+    @ViewBuilder
+    private var tabSelectionBackground: some View {
+        if #available(iOS 26.0, *) {
+            let usesBlackTint = usesDefaultTabColors && colorScheme == .light
+            Color.clear
+                .glassEffect(usesBlackTint ? .regular.tint(.black) : .regular, in: Capsule())
+        } else {
+            let defaultFill: Color = colorScheme == .dark ? Color(uiColor: .secondarySystemFill) : .black
+            Capsule()
+                .fill(usesDefaultTabColors ? defaultFill : themeAccent.opacity(0.12))
+                .overlay {
+                    if usesDefaultTabColors {
+                        Capsule().strokeBorder(.white.opacity(0.24), lineWidth: 0.5)
+                    }
+                }
         }
     }
 
     private var tabBar: some View {
-        ScrollView(.horizontal, showsIndicators: false) {
+        let selectedText: Color = usesDefaultTabColors ? .white : themeAccent
+        return ScrollView(.horizontal, showsIndicators: false) {
             HStack(spacing: 8) {
                 ForEach(AssistantEditorTab.allCases) { tab in
+                    let isSelected = selectedTab == tab
                     Button {
                         model.performCardHaptic()
-                        withAnimation(.easeInOut(duration: 0.18)) {
+                        withAnimation(reduceMotion ? nil : .easeInOut(duration: 0.24)) {
                             selectedTab = tab
                         }
                     } label: {
-                        Text(L10n.lookup(tab.title))
-                            .font(.system(size: 15, weight: selectedTab == tab ? .semibold : .medium))
-                            .foregroundStyle(selectedTab == tab ? themeAccent : .secondary)
+                        Text(tab.title)
+                            .font(.system(size: 15, weight: isSelected ? .semibold : .medium))
+                            .foregroundStyle(isSelected ? selectedText : .secondary)
                             .padding(.horizontal, 14)
                             .frame(height: 38)
-                            .background(
-                                Capsule()
-                                    .fill(selectedTab == tab ? themeAccent.opacity(0.12) : Color.clear)
-                            )
+                            .background {
+                                if isSelected {
+                                    tabSelectionBackground
+                                        .matchedGeometryEffect(id: "selection", in: tabSelectionNamespace, properties: .position)
+                                        .transition(.identity)
+                                }
+                            }
+                            .frame(minHeight: 44)
+                            .contentShape(Rectangle())
                     }
                     .buttonStyle(.plain)
+                    .accessibilityAddTraits(isSelected ? .isSelected : [])
                 }
             }
             .padding(.horizontal, 16)
+            .padding(.vertical, 6)
         }
-        .padding(.vertical, 9)
         .accessibilityIdentifier("assistantEditor.tabs")
     }
 
@@ -739,7 +772,13 @@ struct AssistantEditorView: View {
                     VStack(spacing: 10) {
                         TextField(L10n.lookup("助手名称"), text: $profile.name)
                             .font(.system(size: 18, weight: .medium))
-                        TextField(L10n.lookup("头像（填一个 emoji）"), text: $avatarText)
+                        TextField(L10n.lookup("头像（填一个 emoji）"), text: Binding(
+                            get: { avatarText },
+                            set: { text in
+                                avatarSelectionTask?.cancel()
+                                avatarText = text
+                            }
+                        ))
                             .foregroundStyle(.secondary)
                     }
                 }
@@ -755,9 +794,8 @@ struct AssistantEditorView: View {
                 }
                 if profile.avatar != nil || !avatarText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                     Button(role: .destructive) {
-                        if profile.avatar != originalAvatar {
-                            AssistantMediaStore.remove(profile.avatar)
-                        }
+                        avatarSelectionTask?.cancel()
+                        draftMedia.replace(profile.avatar)
                         profile.avatar = nil
                         avatarText = ""
                     } label: {
@@ -867,9 +905,7 @@ struct AssistantEditorView: View {
                 if hasBackground {
                     Button(role: .destructive) {
                         cancelPendingBackgroundSelection()
-                        if profile.background != originalBackground {
-                            AssistantMediaStore.remove(profile.background)
-                        }
+                        draftMedia.replace(profile.background)
                         profile.background = nil
                     } label: {
                         AssistantEditorIconLabel(title: L10n.lookup("清除背景图片"), systemImage: "trash")
@@ -998,37 +1034,36 @@ struct AssistantEditorView: View {
             AssistantMediaStore.remove(reference)
             return false
         }
-        if profile.background != originalBackground { AssistantMediaStore.remove(profile.background) }
+        draftMedia.replace(profile.background, with: reference)
         profile.background = reference
         return true
     }
 
     private func save() {
-        profile.name = profile.name.trimmingCharacters(in: .whitespacesAndNewlines)
+        avatarSelectionTask?.cancel()
+        cancelPendingBackgroundSelection()
+        var saved = profile
+        saved.name = profile.name.trimmingCharacters(in: .whitespacesAndNewlines)
         let cleanedAvatar = avatarText.trimmingCharacters(in: .whitespacesAndNewlines)
         if !cleanedAvatar.isEmpty {
-            if profile.avatar != originalAvatar {
-                AssistantMediaStore.remove(profile.avatar)
-            }
-            profile.avatar = cleanedAvatar
+            saved.avatar = cleanedAvatar
         }
-        profile.temperature = temperatureEnabled ? temperatureValue : nil
-        profile.topP = topPEnabled ? topPValue : nil
-        profile.thinkingBudget = thinkingEnabled
+        saved.temperature = temperatureEnabled ? temperatureValue : nil
+        saved.topP = topPEnabled ? topPValue : nil
+        saved.thinkingBudget = thinkingEnabled
             ? thinkingBudgetValue
             : (originalProfile.thinkingBudget == 0 && thinkingBudgetValue == 0 ? 0 : nil)
-        profile.maxTokens = maxTokensEnabled
+        saved.maxTokens = maxTokensEnabled
             ? effectiveMaxTokens
             : (originalProfile.maxTokens == 0 && maxTokensValue == 0 ? 0 : nil)
-        profile.schemaVersion = AssistantProfile.currentSchemaVersion
-        if profile.background != originalBackground {
-            AssistantMediaStore.remove(originalBackground)
+        saved.schemaVersion = AssistantProfile.currentSchemaVersion
+        guard onSave(saved) else {
+            model.presentError(L10n.lookup("助手保存失败，请重试。"))
+            return
         }
-        if profile.avatar != originalAvatar {
-            AssistantMediaStore.remove(originalAvatar)
-        }
-        didSave = true
-        onSave(profile)
+        draftMedia.finish(keeping: [saved.avatar, saved.background])
+        if saved.background != originalBackground { AssistantMediaStore.remove(originalBackground) }
+        if saved.avatar != originalAvatar { AssistantMediaStore.remove(originalAvatar) }
         dismiss()
     }
 
@@ -1041,18 +1076,10 @@ struct AssistantEditorView: View {
     }
 
     private func discardChangesAndDismiss() {
-        cleanupTemporaryMedia()
-        didSave = true
+        avatarSelectionTask?.cancel()
+        cancelPendingBackgroundSelection()
+        draftMedia.finish()
         dismiss()
-    }
-
-    private func cleanupTemporaryMedia() {
-        if profile.avatar != originalAvatar {
-            AssistantMediaStore.remove(profile.avatar)
-        }
-        if profile.background != originalBackground {
-            AssistantMediaStore.remove(profile.background)
-        }
     }
 }
 
@@ -1350,62 +1377,43 @@ private struct AssistantBasicDetailSheet: View {
     }
 
     var body: some View {
-        ScrollView(showsIndicators: false) {
-            VStack(alignment: .leading, spacing: 18) {
-                Capsule()
-                    .fill(Color.secondary.opacity(0.28))
-                    .frame(width: 48, height: 5)
-                    .frame(maxWidth: .infinity)
+        SettingsParameterSheet(detents: [.height(preferredHeight), .medium]) {
+            HStack(spacing: 16) {
+                Text(detail == .thinking && officialReasoningModelID != nil ? L10n.lookup("思考强度") : detail.title)
+                    .foregroundStyle(.primary)
 
-                HStack(spacing: 16) {
-                    Text(detail == .thinking && officialReasoningModelID != nil ? L10n.lookup("思考强度") : detail.title)
-                        .font(.system(size: 22, weight: .bold))
-                        .foregroundStyle(.primary)
+                Spacer(minLength: 12)
 
-                    Spacer(minLength: 12)
-
-                    Toggle("", isOn: enabledBinding)
-                        .labelsHidden()
-                        .tint(themeSwitch)
-                        .accessibilityLabel(toggleTitle)
-                }
-
-                if isEnabled {
-                    parameterControl
-                        .transition(.opacity.combined(with: .move(edge: .top)))
-                } else {
-                    Text(disabledMessage)
-                        .font(.system(size: 15))
-                        .foregroundStyle(.secondary)
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                        .padding(.horizontal, 16)
-                        .padding(.vertical, 14)
-                        .background(
-                            RoundedRectangle(cornerRadius: 16, style: .continuous)
-                                .fill(Color.secondary.opacity(0.08))
-                        )
-                }
-
-                if officialReasoningModelID != nil {
-                    HStack {
-                        Text(L10n.lookup("OpenAI 参数说明")).font(.footnote).foregroundStyle(.secondary)
-                        SettingsInfoButton(title: L10n.lookup("OpenAI 参数"), identifier: "assistant.openai.reasoningInfo") {
-                            SettingsInfoText(title: L10n.lookup("自动"), text: L10n.lookup("自动会跟随当前模型默认强度；有些模型默认不思考，有些默认开启思考。关闭只对支持关闭思考的模型生效。"))
-                            SettingsInfoText(title: L10n.lookup("强度与采样"), text: L10n.lookup("客户端会把已有思考设置转换成模型支持的档位；超出支持范围时使用最高支持档位。温度和 Top P 与当前思考模式不兼容时不发送，已设置的数值会保留。自定义 Body 中的思考参数优先。"))
-                        }
-                        Spacer()
-                    }
-                }
-
-                Text(detailDescription)
-                    .font(.system(size: 14))
-                    .foregroundStyle(.secondary)
-                    .fixedSize(horizontal: false, vertical: true)
+                Toggle("", isOn: enabledBinding)
+                    .labelsHidden()
+                    .tint(themeSwitch)
+                    .accessibilityLabel(toggleTitle)
             }
-            .padding(.horizontal, 22)
-            .padding(.top, 10)
-            .padding(.bottom, 24)
-            .animation(.easeInOut(duration: 0.18), value: isEnabled)
+        } content: {
+            if isEnabled {
+                parameterControl
+            } else {
+                Text(disabledMessage)
+                    .font(.system(size: 15))
+                    .foregroundStyle(.secondary)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+            }
+
+            if officialReasoningModelID != nil {
+                HStack {
+                    Text(L10n.lookup("OpenAI 参数说明")).font(.footnote).foregroundStyle(.secondary)
+                    SettingsInfoButton(title: L10n.lookup("OpenAI 参数"), identifier: "assistant.openai.reasoningInfo") {
+                        SettingsInfoText(title: L10n.lookup("自动"), text: L10n.lookup("自动会跟随当前模型默认强度；有些模型默认不思考，有些默认开启思考。关闭只对支持关闭思考的模型生效。"))
+                        SettingsInfoText(title: L10n.lookup("强度与采样"), text: L10n.lookup("客户端会把已有思考设置转换成模型支持的档位；超出支持范围时使用最高支持档位。温度和 Top P 与当前思考模式不兼容时不发送，已设置的数值会保留。自定义 Body 中的思考参数优先。"))
+                    }
+                    Spacer()
+                }
+            }
+
+            Text(detailDescription)
+                .font(.system(size: 14))
+                .foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
         }
         .tint(themeAction)
         .alert(customInputTitle, isPresented: $isCustomInputPresented) {
@@ -1419,10 +1427,6 @@ private struct AssistantBasicDetailSheet: View {
         } message: {
             Text(customInputHelp)
         }
-        .presentationDetents([.height(preferredHeight), .medium])
-        .presentationDragIndicator(.hidden)
-        .presentationBackground(Color(uiColor: .systemBackground))
-        .presentationContentInteraction(.scrolls)
     }
 
     private var isEnabled: Bool {
@@ -1623,7 +1627,8 @@ private struct AssistantBasicDetailSheet: View {
                 set: { position in
                     // The available stops must stay in place while the thumb crosses a preset.
                     lastCustomTokenStop = customStop
-                    let index = min(max(Int(position.rounded()), 0), stops.count - 1)
+                    guard position.isFinite else { return }
+                    let index = Int(min(max(position.rounded(), 0), Double(stops.count - 1)))
                     value.wrappedValue = stops[index]
                 }
             ),
@@ -1788,8 +1793,11 @@ private struct AssistantParameterSliderMark: Identifiable {
     var id: String { "\(value)-\(label)" }
 }
 
+private struct AssistantParameterMarkPosition: LayoutValueKey {
+    static let defaultValue = 0.0
+}
+
 private struct AssistantParameterMarkLayout: Layout {
-    let marks: [AssistantParameterSliderMark]
     let range: ClosedRange<Double>
     private let gap: CGFloat = 5
 
@@ -1813,7 +1821,9 @@ private struct AssistantParameterMarkLayout: Layout {
         var remaining = minimumWidth(of: sizes)
         for index in subviews.indices {
             let size = sizes[index]
-            let fraction = (marks[index].value - range.lowerBound) / (range.upperBound - range.lowerBound)
+            let span = range.upperBound - range.lowerBound
+            let value = subviews[index][AssistantParameterMarkPosition.self]
+            let fraction = span > 0 ? min(max((value - range.lowerBound) / span, 0), 1) : 0
             let center = bounds.minX + inset + CGFloat(fraction) * trackWidth
             // Reserve room for the remaining labels before moving a close pair apart.
             let x = max(left, min(center - size.width / 2, bounds.maxX - remaining))
@@ -1834,29 +1844,25 @@ private struct AssistantParameterSlider: View {
     let marks: [AssistantParameterSliderMark]
     let onValueTap: () -> Void
 
-    private var themeAccent: Color {
-        Color(uiColor: appModel.themeAccentUIColor)
-    }
-
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
             Button(action: onValueTap) {
-                HStack(spacing: 10) {
+                HStack(spacing: 6) {
+                    Text(L10n.lookup("自定义当前值"))
+                    Spacer(minLength: 4)
                     Text(verbatim: valueText)
-                        .font(.system(size: 17, weight: .semibold, design: .rounded))
                         .monospacedDigit()
-                        .foregroundStyle(.primary)
                         .lineLimit(1)
                         .minimumScaleFactor(0.7)
-                    Spacer(minLength: 0)
                     Image(systemName: "pencil")
-                        .font(.system(size: 14, weight: .medium))
+                        .font(.caption)
                         .foregroundStyle(.secondary)
                         .accessibilityHidden(true)
                 }
-                .padding(.horizontal, 14)
-                .frame(maxWidth: .infinity, minHeight: 42)
-                .background(themeAccent.opacity(0.08), in: RoundedRectangle(cornerRadius: 12))
+                .font(.system(size: 14, weight: .semibold))
+                .foregroundStyle(.primary)
+                .frame(minHeight: 44)
+                .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
             .accessibilityLabel(L10n.lookup("自定义当前值"))
@@ -1866,7 +1872,6 @@ private struct AssistantParameterSlider: View {
                 Slider(value: $value, in: range, step: step)
                     .accessibilityLabel(title)
                     .accessibilityValue(valueText)
-                    .controlSize(.large)
                     .tint(Color(uiColor: appModel.themeSliderUIColor))
                 ViewThatFits(in: .horizontal) {
                     markLabels(marks)
@@ -1885,12 +1890,13 @@ private struct AssistantParameterSlider: View {
     }
 
     private func markLabels(_ visibleMarks: [AssistantParameterSliderMark]) -> some View {
-        AssistantParameterMarkLayout(marks: visibleMarks, range: range) {
+        AssistantParameterMarkLayout(range: range) {
             ForEach(visibleMarks) { mark in
                 Text(L10n.lookup(mark.label))
                     .font(.system(size: 11, weight: .medium, design: .rounded))
                     .foregroundStyle(.secondary)
                     .fixedSize()
+                    .layoutValue(key: AssistantParameterMarkPosition.self, value: mark.value)
             }
         }
     }
@@ -2027,19 +2033,18 @@ private struct AssistantPromptSettingsView: View {
             }
 
             Section {
-                ForEach($profile.presetMessages) { $preset in
+                deletableDraftRows($profile.presetMessages) { preset in
                     VStack(alignment: .leading, spacing: 7) {
-                        Picker(L10n.lookup("身份"), selection: $preset.role) {
+                        Picker(L10n.lookup("身份"), selection: preset.role) {
                             Text(L10n.lookup("用户")).tag("user")
                             Text(L10n.lookup("助手")).tag("assistant")
                         }
                         .pickerStyle(.segmented)
-                        TextField(L10n.lookup("消息内容"), text: $preset.content, axis: .vertical)
+                        TextField(L10n.lookup("消息内容"), text: preset.content, axis: .vertical)
                             .lineLimit(1...6)
                     }
                     .padding(.vertical, 3)
                 }
-                .onDelete { profile.presetMessages.remove(atOffsets: $0) }
                 Button(L10n.lookup("添加预设消息"), systemImage: "plus") {
                     profile.presetMessages.append(PresetMessage())
                 }
@@ -2622,7 +2627,7 @@ private struct AssistantRecentMemorySettingsView: View {
                         Text(L10n.lookup(cadence.title)).tag(cadence)
                     }
                 }
-                .pickerStyle(.menu)
+                .settingsMenuPickerStyle()
 
                 Picker(L10n.lookup("来源范围"), selection: sourceSelectionModeBinding) {
                     ForEach(RecentMemorySourceSelectionMode.allCases) { mode in
@@ -2642,7 +2647,7 @@ private struct AssistantRecentMemorySettingsView: View {
                             }
                         }
                     }
-                    .pickerStyle(.menu)
+                    .settingsMenuPickerStyle()
 
                     Button {
                         customConversationLimitText =
@@ -2666,7 +2671,7 @@ private struct AssistantRecentMemorySettingsView: View {
                             }
                         }
                     }
-                    .pickerStyle(.menu)
+                    .settingsMenuPickerStyle()
 
                     Button {
                         customRecentDayCountText =
@@ -2699,7 +2704,7 @@ private struct AssistantRecentMemorySettingsView: View {
                             Text(L10n.format("每 %@ 条消息", [String(describing: count)])).tag(count)
                         }
                     }
-                    .pickerStyle(.menu)
+                    .settingsMenuPickerStyle()
                 }
 
                 Toggle(isOn: pauseBinding) {
@@ -4180,7 +4185,7 @@ private struct AssistantImageGenerationPicker: View {
                                     Text(provider.name).tag(Optional(provider.id))
                                 }
                             }
-                            .pickerStyle(.menu)
+                            .settingsMenuPickerStyle()
                         }
 
                         Section {
@@ -4437,6 +4442,7 @@ struct AssistantLocalToolsView: View {
                         Text(mode.title).tag(mode)
                     }
                 }
+                .settingsMenuPickerStyle()
                 .disabled(!profile.searchEnabled)
                 Toggle(L10n.lookup("图片搜索"), isOn: $profile.imageSearchEnabled)
                     .disabled(profile.searchMode == .modelBuiltIn)

@@ -767,6 +767,12 @@ struct UserBubbleSendAnimationRequest: Identifiable, Equatable, Sendable {
     var origin: ComposerSendOrigin? = nil
 }
 
+struct ChatReadingTurn: Equatable {
+    let firstMessageID: UUID
+    let conversationID: UUID
+    var followsLatest = false
+}
+
 struct UserMessageSendPositionRequest: Identifiable, Equatable, Sendable {
     let id: UUID
     let conversationID: UUID
@@ -787,6 +793,7 @@ struct MessageTargetNavigationRequest: Identifiable, Equatable, Sendable {
     let conversationPositionRequest: Int
     let regenerationSourceMessageID: UUID?
     var sendsEditedMessageAfterLanding = false
+    var readsReplyFromStart = false
     let usesCoveredViewportTransition: Bool
 }
 
@@ -858,12 +865,31 @@ final class AppModel {
     private(set) var pendingUserBubbleSendAnimation: UserBubbleSendAnimationRequest?
     private(set) var pendingUserMessageSendPositionRequest: UserMessageSendPositionRequest?
     private(set) var sendPresentationGate: SendPresentationGate?
+    private(set) var readingTurn: ChatReadingTurn?
+
+    var heldReadingTurn: ChatReadingTurn? {
+        guard let readingTurn, !readingTurn.followsLatest else { return nil }
+        return readingTurn
+    }
+
+    func followReadingTurn(_ firstMessageID: UUID) {
+        guard readingTurn?.firstMessageID == firstMessageID, readingTurn?.followsLatest == false else { return }
+        readingTurn?.followsLatest = true
+    }
+
+    func endReadingTurn(_ firstMessageID: UUID) {
+        if readingTurn?.firstMessageID == firstMessageID { readingTurn = nil }
+    }
+
     private(set) var userBatchSendTokens: [UUID: UUID] = [:]
     @ObservationIgnored private var userBatchSendTasks: [UUID: Task<Void, Never>] = [:]
     private(set) var pendingMessageTargetNavigationRequest: MessageTargetNavigationRequest?
     var selectedConversationID: UUID {
         didSet {
-            if oldValue != selectedConversationID { pauseUserBatch(for: oldValue) }
+            if oldValue != selectedConversationID {
+                pauseUserBatch(for: oldValue)
+                readingTurn = nil
+            }
             unreadReplyConversationIDs.remove(selectedConversationID)
             replyBanners.didOpen(selectedConversationID)
             if pendingUserBubbleSendAnimation?.conversationID != selectedConversationID {
@@ -880,7 +906,9 @@ final class AppModel {
             }
         }
     }
-    var conversationBottomReturnRequest = 0
+    var conversationBottomReturnRequest = 0 {
+        didSet { if readingTurn != nil { readingTurn = nil } }
+    }
     var conversationBottomReturnTargetID: UUID?
     let conversationMessageStore: ConversationMessageStore
     // Value-semantic bulk API for persistence, import and independent rollback
@@ -1002,6 +1030,7 @@ final class AppModel {
     @ObservationIgnored private var replyDisplayProgress: [UUID: ReplySegmentProgress] = [:]
     @ObservationIgnored private var replyPersistenceProgress: [UUID: ReplySegmentProgress] = [:]
     @ObservationIgnored private var rawStreamingTextByMessageID: [UUID: String] = [:]
+    @ObservationIgnored private var reactionRequestedMessageIDs = Set<UUID>()
     @ObservationIgnored private var streamingRevisions: [UUID: UInt64] = [:]
     @ObservationIgnored private var checkpointedStreamingRevisions: [UUID: UInt64] = [:]
     @ObservationIgnored private var preparedStreamingPayloads:
@@ -1027,6 +1056,10 @@ final class AppModel {
     @ObservationIgnored private var searchImageCandidatesByMessageID: [UUID: [SearchImageCandidate]] = [:]
     // Slots reserve gallery height while bytes arrive. Only downloaded files enter ChatMessage.
     private(set) var streamingSearchImageSlots: [UUID: [MessageAttachment]] = [:]
+    // Only visible while a provider is composing arguments. Discard on cancellation.
+    private(set) var toolHints: [UUID: [ToolEvent]] = [:]
+    private(set) var generationHints: [UUID: [ToolEvent]] = [:]
+    @ObservationIgnored private var acceptsGenerationMarkers = Set<UUID>()
     @ObservationIgnored private var streamingSearchDownloads: [UUID: [String: Task<Void, Never>]] = [:]
     @ObservationIgnored private var pendingSearchImageRequestsByMessageID: [UUID: [SearchImageRequest]] = [:]
     @ObservationIgnored private var conversationSummaryRuns: [UUID: ConversationSummaryRun] = [:]
@@ -1712,11 +1745,7 @@ final class AppModel {
                 // A worker may have saved an image whose completion has not
                 // reached the main actor yet. Defer this optional sweep until
                 // a later reload/launch rather than reclaim its new file.
-                let hasPreparingImages = composerPacketsByConversation.values.contains {
-                    $0.attachmentItems.contains { $0.attachment == nil && !$0.didFail }
-                }
-                if !didRecoverFromBackup && !hasPreparingImages && openMessageEdits.isEmpty
-                    && pendingFileImportTask == nil && Self.preparingPastedTextCount == 0 {
+                if !didRecoverFromBackup && !hasActiveAttachmentWork {
                     logAttachmentReclaimResult(
                         AttachmentStore.reclaimUnreferencedFiles(
                             referencedBy: messagesByConversation,
@@ -3173,7 +3202,8 @@ final class AppModel {
 
     /// Saves an editor draft without forcing a newly-created assistant to be
     /// persisted before the user confirms the editor.
-    func upsertAssistant(_ assistant: AssistantProfile) {
+    @discardableResult
+    func upsertAssistant(_ assistant: AssistantProfile) -> Bool {
         var candidate = assistants
         let previousSettings = assistants
             .first(where: { $0.id == assistant.id })?
@@ -3231,12 +3261,13 @@ final class AppModel {
             }
             candidate.append(inserted)
         }
-        guard AssistantPersistence.saveAssistants(candidate) else { return }
+        guard AssistantPersistence.saveAssistants(candidate) else { return false }
         assistants = candidate
         handleRecentMemorySettingsChange(
             assistantID: assistant.id,
             plan: settingsChangePlan
         )
+        return true
     }
 
     @discardableResult
@@ -4166,11 +4197,11 @@ final class AppModel {
             for tool in server.tools where tool.enabled {
                 let parameters = tool.schemaObject ?? Self.parametersObject(from: tool.params)
                 var function: [String: Any] = [
-                    "name": tool.name,
+                    "name": MCPToolRouting.modelName(serverID: server.id, toolName: tool.name),
                     "parameters": parameters
                 ]
                 if let description = tool.description, !description.isEmpty {
-                    function["description"] = description
+                    function["description"] = "[" + server.normalizedName + "] " + description
                 }
                 defs.append(["type": "function", "function": function])
             }
@@ -4184,11 +4215,20 @@ final class AppModel {
         }
         let selected = Set(assistant.mcpServerIDs)
         let anyArgs = args.mapValues(\.anyValue)
-        for server in mcpServers where selected.contains(server.id) && server.enabled {
-            guard let tool = server.tools.first(where: { $0.name == name && $0.enabled }) else { continue }
+        let routes = mcpServers.filter { selected.contains($0.id) && $0.enabled }.flatMap { server in
+            server.tools.filter { $0.enabled }.map { (server, $0) }
+        }
+        let exact = routes.filter { server, tool in
+            MCPToolRouting.modelName(serverID: server.id, toolName: tool.name) == name
+        }
+        let matches = exact.isEmpty ? routes.filter { $0.1.name == name } : exact
+        guard matches.count <= 1 else {
+            return ToolCallExecutor.toolError(error: "ambiguous_tool", message: "Multiple MCP servers provide this tool. Use the server-specific tool name from the available tools.", tool: name)
+        }
+        for (server, tool) in matches {
             if tool.needsApproval {
                 let decision = await requestToolApproval(
-                    kind: .mcp, toolName: name, preview: Self.prettyJSONString(anyArgs), context: context
+                    kind: .mcp, toolName: server.normalizedName + " · " + tool.name, preview: Self.prettyJSONString(anyArgs), context: context
                 )
                 guard decision == .approved else {
                     return ToolCallExecutor.toolError(error: decision.rawValue, message: decision.explanation, tool: name)
@@ -4197,22 +4237,26 @@ final class AppModel {
             guard isToolInvocationCurrent(context),
                   let currentServer = mcpServers.first(where: { $0.id == server.id }),
                   currentServer.hasSameConnection(as: server),
-                  currentServer.tools.first(where: { $0.name == name }) == tool,
+                  currentServer.tools.first(where: { $0.name == tool.name }) == tool,
                   assistants.first(where: { $0.id == assistant.id })?.mcpServerIDs.contains(server.id) == true else {
                 return ToolCallExecutor.toolError(error: "request_expired", message: "The run or tool configuration changed. This call was not executed.", tool: name)
             }
             do {
                 let result = try await MCPHTTPClient.callTool(
                     server: server,
-                    toolName: name,
+                    toolName: tool.name,
                     arguments: anyArgs,
                     timeoutSeconds: mcpRequestTimeoutSeconds
                 )
-                if isToolInvocationCurrent(context), mcpServers.contains(where: { $0 == currentServer }) {
-                    mcpRuntimeStates[server.id] = MCPServerRuntimeState(status: .connected)
+                guard isToolInvocationCurrent(context), mcpServers.contains(where: { $0 == currentServer }) else {
+                    return ToolCallExecutor.toolError(error: "request_expired", message: "The generation was stopped or changed. The remote tool may already have run; do not retry it automatically.", tool: name)
                 }
+                mcpRuntimeStates[server.id] = MCPServerRuntimeState(status: .connected)
                 return result
             } catch {
+                if Task.isCancelled || error is CancellationError || (error as? URLError)?.code == .cancelled {
+                    return ToolCallExecutor.toolError(error: "request_expired", message: "The generation was stopped or changed. The remote tool may already have run; do not retry it automatically.", tool: name)
+                }
                 if isToolInvocationCurrent(context), mcpServers.contains(where: { $0 == currentServer }) {
                     mcpRuntimeStates[server.id] = MCPServerRuntimeState(status: .error, error: error.localizedDescription)
                 }
@@ -5546,6 +5590,7 @@ final class AppModel {
     func updatePreferences(_ transform: (inout UserPreferences) -> Void) {
         let wasBatchEnabled = preferences.batchUserMessages
         transform(&preferences)
+        if !preferences.readsRepliesFromStart, readingTurn != nil { readingTurn = nil }
         if wasBatchEnabled && !preferences.batchUserMessages { pauseAllUserBatches() }
         if !preferences.userBubbleSendAnimationEnabled {
             pendingUserBubbleSendAnimation = nil
@@ -5788,6 +5833,7 @@ final class AppModel {
         targeting messageID: UUID,
         regenerationSourceMessageID: UUID? = nil,
         sendsEditedMessageAfterLanding: Bool = false,
+        readsReplyFromStart: Bool = false,
         usesCoveredViewportTransition: Bool = false,
         closeDrawer: Bool? = nil
     ) -> Bool {
@@ -5863,6 +5909,7 @@ final class AppModel {
             conversationPositionRequest: conversationBottomReturnRequest,
             regenerationSourceMessageID: regenerationSourceMessageID,
             sendsEditedMessageAfterLanding: sendsEditedMessageAfterLanding,
+            readsReplyFromStart: readsReplyFromStart,
             usesCoveredViewportTransition: usesCoveredViewportTransition
         )
 
@@ -6197,6 +6244,13 @@ final class AppModel {
         deleteConversations(Set(conversations.map(\.id)))
     }
 
+    private var hasActiveAttachmentWork: Bool {
+        Self.preparingPastedTextCount > 0 || pendingFileImportTask != nil || !openMessageEdits.isEmpty
+            || composerPacketsByConversation.values.contains { packet in
+                packet.attachmentItems.contains { $0.attachment == nil && !$0.didFail }
+            }
+    }
+
     /// The restore owns one synchronous main-actor turn from file staging to
     /// commit/rollback. Other chat/UI tasks cannot observe half-imported state.
     func performBackupRestoreTransaction(
@@ -6205,6 +6259,9 @@ final class AppModel {
         restore: (Int) throws -> BackupImportSummary
     ) throws -> BackupImportSummary {
         guard prepareForBackupRestore() else { throw BackupServiceError.conversationStoreUnavailable }
+        guard !hasActiveAttachmentWork else {
+            throw BackupServiceError.restoreFailed(L10n.lookup("请先完成附件导入或关闭消息编辑，再恢复备份。"))
+        }
         stopAllStreaming()
         cancelAllMemoryBackgroundWork()
         streamingCheckpoints.cancelPending()
@@ -7564,6 +7621,8 @@ final class AppModel {
         guard !Task.isCancelled,
               conversations.contains(where: { $0.id == conversationID }),
               canCommit() else { return false }
+        Self.preparingPastedTextCount += 1
+        defer { Self.preparingPastedTextCount -= 1 }
         let oversized = largeFileConfirmation.isEnabled ? await Task.detached(priority: .userInitiated) {
             LargeFilePolicy.needsConfirmation(text)
         }.value : false
@@ -7572,8 +7631,6 @@ final class AppModel {
                   !Task.isCancelled, canCommit(),
                   conversations.contains(where: { $0.id == conversationID }) else { return false }
         }
-        Self.preparingPastedTextCount += 1
-        defer { Self.preparingPastedTextCount -= 1 }
         var attachment = try await AttachmentStore.savePastedText(text)
         #if DEBUG
         await didPreparePastedTextForTesting?(attachment)
@@ -7934,6 +7991,13 @@ final class AppModel {
         let conversationsBefore = conversations
         let rowsBefore = conversationMessageStore[conversationID]
         let windowBefore = messageWindowsByConversation[conversationID]
+        // The selected context still excludes queued rows. Append committed copies in
+        // queue order, even when a historical edit is physically last in storage.
+        let requestMessages = selectedContextMessages(for: conversationID) + pending.map { message in
+            var committed = message
+            committed.isPendingUserSend = nil
+            return committed
+        }
         let ids = Set(pending.map(\.id))
         var rows = rowsBefore ?? []
         for index in rows.indices where ids.contains(rows[index].id) {
@@ -7945,10 +8009,6 @@ final class AppModel {
             let firstText = pending.first?.text ?? ""
             conversations[index].title = firstText.isEmpty ? "[附件]" : String(firstText.prefix(22))
         }
-        // Clearing old context while a batch waits must not omit any of the new
-        // messages being explicitly submitted in this transaction.
-        let requestMessages = selectedContextMessages(for: conversationID).filter { !ids.contains($0.id) }
-            + rows.suffix(pending.count)
         let placeholder = stageAssistantStreamMessage(
             conversationID: conversationID, provider: context.provider,
             selection: context.selection, assistant: assistant
@@ -8019,6 +8079,7 @@ final class AppModel {
             messageWindowsByConversation[conversationID]
         let now = Date()
         let providerID = context.provider.id.uuidString
+        let pendingBatch = batchesUserMessages ? pendingUserBatch(for: conversationID) : []
         let userMessage = ChatMessage(
             conversationID: conversationID,
             role: .user,
@@ -8026,7 +8087,7 @@ final class AppModel {
             createdAt: now,
             sentTimeZoneOffsetSeconds: TimeZone.current.secondsFromGMT(for: now),
             updatedAt: now,
-            userSendBatchID: batchesUserMessages ? (pendingUserBatch(for: conversationID).last?.userSendBatchID ?? UUID()) : nil,
+            userSendBatchID: batchesUserMessages ? (pendingBatch.last?.userSendBatchID ?? UUID()) : nil,
             isPendingUserSend: batchesUserMessages ? true : nil,
             attachments: attachments,
             modelID: context.selection.modelID,
@@ -8089,24 +8150,32 @@ final class AppModel {
         // concrete user row to reveal before it hands ownership to streaming;
         // the send request identifies that row independently of conversation
         // selection and keeps its presentation gate tied to the same request.
-        let sendPositionRequest = UserMessageSendPositionRequest(
-            id: UUID(),
-            conversationID: conversationID,
-            messageID: userMessage.id
-        )
-        // Existing one-to-one chats use one ordered presentation lifecycle:
-        // user row layout, initial send positioning, assistant publication,
-        // then streaming follow. Storage and network still own both rows now.
-        if !wasTranscriptEmptyBeforeSend, replyAssistants.count == 1,
-           let preparedInitialAssistantMessage {
-            sendPresentationGate = SendPresentationGate(
-                requestID: sendPositionRequest.id,
+        if preferences.readsRepliesFromStart {
+            // Each pending user batch shares one reading position, including the
+            // interval before its assistant placeholder has been committed.
+            if pendingBatch.isEmpty {
+                readingTurn = ChatReadingTurn(firstMessageID: userMessage.id, conversationID: conversationID)
+            }
+        } else {
+            let sendPositionRequest = UserMessageSendPositionRequest(
+                id: UUID(),
                 conversationID: conversationID,
-                userMessageID: userMessage.id,
-                assistantMessageID: preparedInitialAssistantMessage.id
+                messageID: userMessage.id
             )
+            // Existing one-to-one chats use one ordered presentation lifecycle:
+            // user row layout, initial send positioning, assistant publication,
+            // then streaming follow. Storage and network still own both rows now.
+            if !wasTranscriptEmptyBeforeSend, replyAssistants.count == 1,
+               let preparedInitialAssistantMessage {
+                sendPresentationGate = SendPresentationGate(
+                    requestID: sendPositionRequest.id,
+                    conversationID: conversationID,
+                    userMessageID: userMessage.id,
+                    assistantMessageID: preparedInitialAssistantMessage.id
+                )
+            }
+            pendingUserMessageSendPositionRequest = sendPositionRequest
         }
-        pendingUserMessageSendPositionRequest = sendPositionRequest
 
         if batchesUserMessages {
             if preferences.batchUserMessages {
@@ -8253,7 +8322,7 @@ final class AppModel {
 
     /// Shared by direct saves and the UI's verified edit/send landing. Keeping
     /// dispatch here preserves pending batches and assistant-continuation rules.
-    func sendEditedMessage(_ id: UUID) {
+    func sendEditedMessage(_ id: UUID, readingFrom userMessageID: UUID? = nil) {
         guard let location = messageLocation(for: id),
               let message = conversationMessageStore[location.conversationID]?[location.index] else { return }
         if message.isPendingUserSend == true {
@@ -8261,7 +8330,7 @@ final class AppModel {
         } else if message.role == .assistant {
             continueResponse(after: id)
         } else if message.role == .user {
-            regenerateResponse(around: id, preservingTrailingMessages: true)
+            regenerateResponse(around: id, preservingTrailingMessages: true, readingFrom: userMessageID)
         }
     }
 
@@ -8331,6 +8400,10 @@ final class AppModel {
             )
         touchConversation(location.conversationID)
         if saveImmediately(allowDestructiveMessageReduction: true) {
+            if let turn = readingTurn, turn.conversationID == location.conversationID,
+               !messages.contains(where: { $0.id == turn.firstMessageID }) {
+                endReadingTurn(turn.firstMessageID)
+            }
             requestTranscriptMutationRefreshes(affectedAssistantIDs)
         }
     }
@@ -8414,6 +8487,10 @@ final class AppModel {
             )
         touchConversation(location.conversationID)
         if saveImmediately(allowDestructiveMessageReduction: true) {
+            if let turn = readingTurn, turn.conversationID == location.conversationID,
+               !messages.contains(where: { $0.id == turn.firstMessageID }) {
+                endReadingTurn(turn.firstMessageID)
+            }
             requestTranscriptMutationRefreshes(affectedAssistantIDs)
         }
     }
@@ -8430,6 +8507,20 @@ final class AppModel {
         messages[location.index].updatedAt = .now
         conversationMessageStore[location.conversationID] = messages
         touchConversation(location.conversationID)
+        saveImmediately()
+    }
+
+    func setGeneratedHistory(_ enabled: Bool, messageID: UUID) {
+        guard let location = messageLocation(for: messageID),
+              var messages = conversationMessageStore[location.conversationID],
+              messages.indices.contains(location.index),
+              messages[location.index].role == .assistant,
+              !messages[location.index].isStreaming,
+              !enabled || preferences.resendHistoricalImages else { return }
+        for i in messages[location.index].attachments.indices where messages[location.index].attachments[i].isGeneratedReplyImage {
+            messages[location.index].attachments[i].metadata["generated_history"] = enabled ? "enabled" : nil
+        }
+        conversationMessageStore[location.conversationID] = messages
         saveImmediately()
     }
 
@@ -8459,7 +8550,7 @@ final class AppModel {
         saveImmediately()
     }
 
-    func regenerationUserMessageID(around id: UUID) -> UUID? {
+    func regenerationUserMessageID(around id: UUID, fromBatchStart: Bool = false) -> UUID? {
         guard let location = messageLocation(for: id),
               let rawMessages = conversationMessageStore[location.conversationID],
               rawMessages.indices.contains(location.index),
@@ -8477,19 +8568,29 @@ final class AppModel {
             return nil
         }
 
+        var userIndex: Int
         switch targetMessage.role {
         case .user:
-            return projection[targetLogicalIndex].message.id
+            userIndex = targetLogicalIndex
         case .assistant:
-            return projection[..<targetLogicalIndex].last(where: {
+            guard let preceding = projection[..<targetLogicalIndex].lastIndex(where: {
                 $0.message.role == .user
-            })?.message.id
+            }) else { return nil }
+            userIndex = preceding
         default:
             return nil
         }
+        if fromBatchStart, let batch = projection[userIndex].message.userSendBatchID {
+            while userIndex > 0, projection[userIndex - 1].message.role == .user,
+                  projection[userIndex - 1].message.userSendBatchID == batch {
+                userIndex -= 1
+            }
+        }
+        return projection[userIndex].message.id
     }
 
-    func regenerateResponse(around id: UUID, preservingTrailingMessages: Bool = false) {
+    func regenerateResponse(around id: UUID, preservingTrailingMessages: Bool = false,
+                            readingFrom userMessageID: UUID? = nil) {
         guard let location = messageLocation(for: id),
               let rawMessages = conversationMessageStore[location.conversationID],
               rawMessages.indices.contains(location.index) else { return }
@@ -8596,6 +8697,11 @@ final class AppModel {
             return
         }
 
+        if let userMessageID, preferences.readsRepliesFromStart {
+            // Navigation already positioned this existing user row. Keep its
+            // reading room when the newly generated assistant version arrives.
+            readingTurn = ChatReadingTurn(firstMessageID: userMessageID, conversationID: location.conversationID)
+        }
         startAssistantStream(
             conversationID: location.conversationID,
             requestMessages: requestMessages,
@@ -9102,7 +9208,10 @@ final class AppModel {
         if !attachmentSourceVersions.isEmpty {
             try Task.checkCancellation()
             guard activeStreamingMessageIDsByConversation[conversationID] == assistantMessage.id else { throw CancellationError() }
-            var expected = Dictionary(uniqueKeysWithValues: attachmentSourceVersions)
+            var expected = Dictionary(attachmentSourceVersions, uniquingKeysWith: { first, _ in first })
+            guard expected.count == attachmentSourceVersions.count else {
+                throw AIChatServiceError.invalidResponse
+            }
             for row in conversationMessageStore[conversationID, default: []].reversed() {
                 if expected.isEmpty { break }
                 if let version = expected.removeValue(forKey: row.id), row.updatedAt != version { throw CancellationError() }
@@ -9189,7 +9298,7 @@ final class AppModel {
             externalImageReferenceScope = preparedReferences.scope
         }
 
-        let hasBuiltInSearch = assistant.searchEnabled && assistant.searchMode.usesBuiltInSearch(providerType: provider.type)
+        let hasBuiltInSearch = assistant.searchEnabled && assistant.searchMode.usesBuiltInSearch(provider: provider)
         let needsClientSearch = assistant.searchEnabled && !hasBuiltInSearch
 
         let supportsTools = (provider.models.first(where: { $0.id == selection.modelID })
@@ -9227,6 +9336,7 @@ final class AppModel {
             finalSystemPrompt = finalSystemPrompt.map { $0 + "\n\n" + searchPrompt } ?? searchPrompt
         }
         if reactionContext != nil {
+            reactionRequestedMessageIDs.insert(assistantMessage.id)
             let reactionPrompt = AIMessageReactionCodec.prompt.trimmingCharacters(in: .whitespacesAndNewlines)
             finalSystemPrompt = finalSystemPrompt.map { $0 + "\n\n" + reactionPrompt } ?? reactionPrompt
         }
@@ -9378,6 +9488,7 @@ final class AppModel {
             )
         }
 
+        if usesSelectedImageTool { acceptsGenerationMarkers.insert(assistantMessage.id) }
         var receivedContent = false
         for try await event in stream {
             try Task.checkCancellation()
@@ -9530,6 +9641,7 @@ final class AppModel {
             reasoningArrivals.removeValue(forKey: messageID)
             clearStreamingDisplayState(for: messageID)
             rawStreamingTextByMessageID.removeValue(forKey: messageID)
+            reactionRequestedMessageIDs.remove(messageID)
             pendingImageRequestsByMessageID.removeValue(forKey: messageID)
             searchImageCandidatesByMessageID.removeValue(forKey: messageID)
             pendingSearchImageRequestsByMessageID.removeValue(forKey: messageID)
@@ -9865,11 +9977,12 @@ final class AppModel {
         _ rawText: String, messageID: UUID
     ) -> String {
         let candidates = searchImageCandidatesByMessageID[messageID] ?? []
+        let canReact = reactionRequestedMessageIDs.contains(messageID)
         let prefixes = Self.streamDisplayControlMarkerPrefixes.filter {
-            $0 != "<ks-image>" || !candidates.isEmpty
+            (!$0.hasPrefix("<!--") || canReact) && ($0 != "<ks-image>" || !candidates.isEmpty)
         }
         let safeRawText = MarkdownLiteralRanges.hidingTrailingPrefix(in: rawText, prefixes: prefixes)
-        let reactionDisplayText = AIMessageReactionCodec.stripForDisplay(safeRawText)
+        let reactionDisplayText = AIMessageReactionCodec.stripForDisplay(safeRawText, enabled: canReact)
         let generatedImageDisplayText = ExternalImageGenerationCodec.stripForDisplay(reactionDisplayText)
         return SearchImageSelectionCodec.stripForDisplay(generatedImageDisplayText, candidates: candidates)
     }
@@ -10154,6 +10267,25 @@ final class AppModel {
         )
     }
 
+    private func inlinePosition(_ id: UUID) -> String {
+        String(filteredStreamingDisplayText(rawStreamingTextByMessageID[id] ?? "", messageID: id).utf8.count)
+    }
+
+    private func generationSlots(for id: UUID, text: String, parsed: ExternalImageGenerationCodec.Parsed) -> [ToolEvent] {
+        var seen = Set<ExternalImageGenerationRequest>()
+        var slots: [ToolEvent] = []
+        let existing = generationHints[id] ?? []
+        for (request, start) in zip(parsed.requests, parsed.startsUTF16) where seen.insert(request).inserted {
+            let prefix = (text as NSString).substring(to: start)
+            let offset = filteredStreamingDisplayText(prefix, messageID: id).utf8.count
+            let slotID = slots.count < existing.count ? existing[slots.count].id : UUID()
+            slots.append(ToolEvent(id: slotID, name: "生成图片", status: .pending, metadata: [
+                "source": "external_image_generation", "inline_offset": String(offset)
+            ]))
+        }
+        return slots
+    }
+
     private func appendStreamingEvent(
         _ event: ChatStreamEvent, conversationID: UUID, messageID: UUID,
         publishesContent: Bool = true
@@ -10168,6 +10300,17 @@ final class AppModel {
         IOSBackgroundGenerationManager.shared.recordProgress(runID: messageID)
 
         switch event {
+        case .preparingTool(let slot, let name):
+            guard publishesContent, !name.isEmpty else { return }
+            var hints = toolHints[messageID] ?? []
+            if let i = hints.firstIndex(where: { $0.metadata["hint_slot"] == String(slot) }) {
+                hints[i].name = name
+            } else {
+                hints.append(ToolEvent(name: name, status: .pending, metadata: [
+                    "hint_slot": String(slot), "inline_offset": inlinePosition(messageID)
+                ]))
+            }
+            toolHints[messageID] = hints
         case .text(let chunk):
             guard !chunk.isEmpty else { return }
             rawStreamingTextByMessageID[
@@ -10175,6 +10318,14 @@ final class AppModel {
                 default: conversationMessages[index].text
             ].append(chunk)
             markStreamingProgressDirty(messageID)
+            if publishesContent, acceptsGenerationMarkers.contains(messageID), chunk.utf8.contains(0x3E),
+               let raw = rawStreamingTextByMessageID[messageID], raw.contains("</kg>") {
+                let visible = AIMessageReactionCodec.stripForDisplay(raw, enabled: reactionRequestedMessageIDs.contains(messageID))
+                let parsed = ExternalImageGenerationCodec.parse(visible)
+                if !parsed.requests.isEmpty {
+                    generationHints[messageID] = generationSlots(for: messageID, text: visible, parsed: parsed)
+                }
+            }
             if publishesContent, chunk.utf8.contains(0x3E),
                let candidates = searchImageCandidatesByMessageID[messageID],
                (streamingSearchDownloads[messageID]?.count ?? 0) < 4,
@@ -10242,8 +10393,12 @@ final class AppModel {
             conversationMessages[index].tokenUsage = usage
         case .toolCalls(let calls):
             mergeBufferedStreamingMetadata(into: &conversationMessages[index])
+            var previews = toolHints.removeValue(forKey: messageID) ?? []
+            let fallback = inlinePosition(messageID)
             for call in calls {
+                let preview = previews.firstIndex(where: { $0.name == call.name }).map { previews.remove(at: $0) }
                 var toolEvent = ToolEvent(
+                    id: preview?.id ?? UUID(),
                     providerEventID: call.id,
                     name: call.name,
                     argumentsJSON: {
@@ -10256,6 +10411,10 @@ final class AppModel {
                     }(),
                     status: .running
                 )
+                if let displayName = MCPToolRouting.displayName(for: call.name, servers: mcpServers) {
+                    toolEvent.metadata["mcp_display_name"] = displayName
+                }
+                toolEvent.metadata["inline_offset"] = preview?.metadata["inline_offset"] ?? fallback
                 ToolHistoryContext.recordCall(&toolEvent)
                 conversationMessages[index].toolEvents.append(toolEvent)
             }
@@ -10264,13 +10423,21 @@ final class AppModel {
             for result in results {
                 if let idx = conversationMessages[index].toolEvents.firstIndex(where: { $0.providerEventID == result.id }) {
                     conversationMessages[index].toolEvents[idx].resultText = result.content
-                    conversationMessages[index].toolEvents[idx].status = .complete
+                    let mcpFailure = conversationMessages[index].toolEvents[idx].metadata["mcp_display_name"] != nil
+                        && MCPToolRouting.isErrorResult(result.content)
+                    conversationMessages[index].toolEvents[idx].status = mcpFailure ? .failed : .complete
                     conversationMessages[index].toolEvents[idx].updatedAt = .now
                     ToolHistoryContext.recordResult(&conversationMessages[index].toolEvents[idx])
                 }
             }
         case .imageGenerationProgress(let stage):
             NativeImageReplyPresentation.update(&conversationMessages[index], stage: stage)
+            if let i = conversationMessages[index].toolEvents.firstIndex(where: { $0.metadata["source"] == NativeImageReplyPresentation.source }),
+               conversationMessages[index].toolEvents[i].metadata["inline_offset"] == nil {
+                conversationMessages[index].toolEvents[i].metadata["inline_offset"] = inlinePosition(messageID)
+            }
+        case .generatedFile(let file):
+            conversationMessages[index].attachments.append(try AttachmentStore.storeGeneratedFile(file))
         case .generatedImage(let data, let mimeType):
             guard var attachment = AttachmentStore.saveGeneratedImage(data: data, mimeType: mimeType) else {
                 throw AIChatServiceError.generatedImageSaveFailed
@@ -10278,6 +10445,13 @@ final class AppModel {
             attachment.metadata["source"] = NativeImageReplyPresentation.source
             conversationMessages[index].attachments.append(attachment)
             NativeImageReplyPresentation.update(&conversationMessages[index], stage: "图片已生成", completed: true)
+            if let i = conversationMessages[index].toolEvents.firstIndex(where: { $0.metadata["source"] == NativeImageReplyPresentation.source }),
+               let j = conversationMessages[index].attachments.indices.last {
+                if conversationMessages[index].toolEvents[i].metadata["inline_offset"] == nil {
+                    conversationMessages[index].toolEvents[i].metadata["inline_offset"] = inlinePosition(messageID)
+                }
+                conversationMessages[index].attachments[j].metadata["inline_owner"] = conversationMessages[index].toolEvents[i].id.uuidString
+            }
         }
 
         conversationMessages[index].updatedAt = .now
@@ -10316,7 +10490,8 @@ final class AppModel {
     private func startStreamingSearchImages(
         _ raw: String, candidates: [SearchImageCandidate], conversationID: UUID, messageID: UUID
     ) {
-        let cleaned = ExternalImageGenerationCodec.stripForDisplay(AIMessageReactionCodec.stripForDisplay(raw))
+        let reactionText = AIMessageReactionCodec.stripForDisplay(raw, enabled: reactionRequestedMessageIDs.contains(messageID))
+        let cleaned = ExternalImageGenerationCodec.stripForDisplay(reactionText)
         let selection = SearchImageSelectionCodec.parse(cleaned, candidates: candidates)
         for request in selection.requests {
             let id = request.candidate.id
@@ -10363,6 +10538,9 @@ final class AppModel {
     }
 
     private func clearStreamingSearchDownloads(_ messageID: UUID) {
+        toolHints.removeValue(forKey: messageID)
+        generationHints.removeValue(forKey: messageID)
+        acceptsGenerationMarkers.remove(messageID)
         if let tasks = streamingSearchDownloads.removeValue(forKey: messageID) {
             for task in tasks.values { task.cancel() }
             streamingSearchImageSlots.removeValue(forKey: messageID)
@@ -10437,16 +10615,23 @@ final class AppModel {
             .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
 
         var handled = Set<ExternalImageGenerationRequest>()
+        var pending = message.toolEvents.filter { $0.metadata["source"] == "external_image_generation" && $0.status == .pending }[...]
         for request in requests {
             guard !Task.isCancelled else { break }
             guard handled.insert(request).inserted else { continue }
-            let eventID = UUID()
+            let eventID = pending.popFirst()?.id ?? UUID()
             let argumentsData = try? JSONSerialization.data(
                 withJSONObject: ["prompt": request.prompt, "reference_images": request.referenceImageIDs ?? []],
                 options: [.sortedKeys]
             )
             let argumentsJSON = argumentsData.flatMap { String(data: $0, encoding: .utf8) }
             mutateMessage(message.id) { target in
+                if let i = target.toolEvents.firstIndex(where: { $0.id == eventID }) {
+                    target.toolEvents[i].status = .running
+                    target.toolEvents[i].argumentsJSON = argumentsJSON
+                    target.toolEvents[i].updatedAt = .now
+                    return
+                }
                 target.toolEvents.append(
                     ToolEvent(
                         id: eventID,
@@ -10462,7 +10647,7 @@ final class AppModel {
                 mutateMessage(message.id) { target in
                     guard let index = target.toolEvents.firstIndex(where: { $0.id == eventID }) else { return }
                     target.toolEvents[index].status = .failed
-                    target.toolEvents[index].resultText = "图像模型尚未配置或供应商不可用"
+                    target.toolEvents[index].resultText = L10n.lookup("imageGeneration.modelOrProviderUnavailable")
                     target.toolEvents[index].updatedAt = .now
                 }
                 continue
@@ -10485,6 +10670,7 @@ final class AppModel {
                         mimeType: payload.mimeType
                     ) else { continue }
                     attachment.metadata["source"] = "external_image_generation"
+                    attachment.metadata["inline_owner"] = eventID.uuidString
                     attachment.metadata["provider"] = provider.name
                     attachment.metadata["model"] = modelID
                     attachment.metadata["prompt"] = request.prompt
@@ -10512,6 +10698,10 @@ final class AppModel {
             }
         }
 
+        if !pending.isEmpty {
+            let unstarted = Set(pending.map(\.id))
+            mutateMessage(message.id) { target in target.toolEvents.removeAll { unstarted.contains($0.id) } }
+        }
         return messageLocation(for: message.id).flatMap {
             conversationMessageStore[$0.conversationID]?[$0.index]
         } ?? message
@@ -12441,6 +12631,7 @@ final class AppModel {
             if let messageID = resolvedMessageID {
                 clearStreamingSearchDownloads(messageID)
                 rawStreamingTextByMessageID.removeValue(forKey: messageID)
+                reactionRequestedMessageIDs.remove(messageID)
                 streamingRevisions.removeValue(forKey: messageID)
                 checkpointedStreamingRevisions.removeValue(forKey: messageID)
                 preparedStreamingPayloads.removeValue(forKey: messageID)
@@ -12463,8 +12654,11 @@ final class AppModel {
         mergeBufferedStreamingMetadata(into: &conversationMessages[index])
         // Partial control-marker suppression is display-only. Final persistence keeps
         // the 4582 parsing contract so literal trailing "<" text is never discarded.
-        let reactionResult = AIMessageReactionCodec.parse(rawText)
+        let reactionResult = AIMessageReactionCodec.parse(rawText, enabled: reactionRequestedMessageIDs.contains(messageID))
         let imageResult = ExternalImageGenerationCodec.parse(reactionResult.content)
+        if !cancelled, failureDescription == nil, acceptsGenerationMarkers.contains(messageID), !imageResult.requests.isEmpty {
+            conversationMessages[index].toolEvents += generationSlots(for: messageID, text: reactionResult.content, parsed: imageResult)
+        }
         let searchImageCandidates = searchImageCandidatesByMessageID
             .removeValue(forKey: messageID) ?? []
         let searchImageResult = SearchImageSelectionCodec.parse(
@@ -12504,6 +12698,12 @@ final class AppModel {
             &conversationMessages[index],
             failureDescription: cancelled ? "已停止图片回复" : failureDescription
         )
+        if conversationMessages[index].toolEvents.contains(where: { $0.metadata["inline_offset"] != nil }) {
+            let signature = SearchImageLayout.digest(conversationMessages[index].text)
+            for i in conversationMessages[index].toolEvents.indices where conversationMessages[index].toolEvents[i].metadata["inline_offset"] != nil {
+                conversationMessages[index].toolEvents[i].metadata["inline_digest"] = signature
+            }
+        }
         conversationMessages[index].streamingRevision = (streamingRevisions[messageID] ?? 0) + 1
         if removeIfEmpty && failureDescription == nil && Self.isEmptyAssistantResponse(conversationMessages[index]) {
             let previousMessages = selectedMessages(for: conversationID)
@@ -12806,7 +13006,7 @@ final class AppModel {
             if (rawText as NSString).range(of: "<", options: .literal).location == NSNotFound {
                 message.text = ExternalImageGenerationCodec.cleanedDisplayText(rawText)
             } else {
-                let reaction = AIMessageReactionCodec.parse(rawText, isStreaming: true)
+                let reaction = AIMessageReactionCodec.parse(rawText, isStreaming: true, enabled: reactionRequestedMessageIDs.contains(messageID))
                 let image = ExternalImageGenerationCodec.parse(reaction.content)
                 message.text = SearchImageSelectionCodec.parse(
                     image.displayText, candidates: searchImageCandidatesByMessageID[messageID] ?? []

@@ -1,5 +1,25 @@
 # 更新记录 / Changelog
 
+## 1.0.14 (5470) — 2026-12-13
+
+### 简体中文
+
+- **搜索、记忆和生图进度会出现在回复里。** 助手先更新记忆再回答时，进度会显示在第一段文字前。多次搜索可展开查看，图片生成后会填入原来的位置。
+- **生成的原图默认不随历史消息重发。** 想让模型在后续对话里看到原图，可以为这条回复开启「随历史发送」。仅查看图片不会改变选择，发送范围仍受历史图片设置控制。
+- **聊天里可以直接预览 PDF、Word、文本和 ZIP 附件。** 修复了从备份恢复文件时可能丢失已有聊天附件的问题。
+- **新增 Mistral 服务商。** 使用支持的模型时，可以开启网页搜索和代码执行，在回复中查看引用和生成的文件。
+- **长回复的排版更稳定了。** 减少列表和引用在生成中突然变成大标题、回复结束时整段跳动的情况。表格可以显示常用公式，相邻的金额也能正确分列。
+- 修复了连续发送时偶尔漏发消息、短回复被键盘挡住的问题。改进了中文输入、表情回应，以及 iOS 17 上的侧栏和助手切换体验。
+
+### English
+
+- **Follow searches, memory updates and image generation in the reply.** Memory updates can appear before the first line of text. Expand grouped searches to see individual calls. Each generated image replaces its progress indicator.
+- **Generated images stay out of later requests by default.** Opt in for a specific reply to include the original images according to your history settings. Opening a preview leaves that choice unchanged.
+- **Preview PDFs, Word documents, text files and ZIP archives in chat.** Fixed a restore issue that could remove existing chat attachments.
+- **Mistral is now available as a provider.** Compatible models can search the web and run code. View citations and generated files in the reply.
+- **Long replies shift less as they finish.** Lists and quotes are less likely to flash as headings while streaming. Tables now render common formulas and keep adjacent prices in separate columns.
+- Fixed missed messages when sending in quick succession and short replies slipping behind the keyboard. Improved Chinese input, emoji reactions, and sidebar navigation and assistant switching on iOS 17.
+
 ## 1.0.11 (5372) — 2026-11-23
 
 ### 简体中文

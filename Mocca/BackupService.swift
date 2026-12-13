@@ -440,6 +440,15 @@ struct BackupRestoreSettingsCheckpoint {
 enum BackupService {
     private static let currentNativeBackupSchemaVersion = 3
 
+    private static func validateSettings(_ settings: MoccaBackupSettings) throws {
+        guard settings.schemaVersion <= currentNativeBackupSchemaVersion else {
+            throw BackupServiceError.invalidBackup("设置备份来自更高版本（schema \(settings.schemaVersion)）")
+        }
+        if let servers = settings.mcpServers, Set(servers.map(\.id)).count != servers.count {
+            throw BackupServiceError.invalidBackup("MCP 服务器 ID 重复，请检查备份设置")
+        }
+    }
+
     static func inspectBackup(from sourceURL: URL) throws -> BackupInspection {
         let accessing = sourceURL.startAccessingSecurityScopedResource()
         defer {
@@ -497,11 +506,7 @@ enum BackupService {
 
         if let settingsData = reader.entries["settings.json"] {
             let settings = try decoder.decode(MoccaBackupSettings.self, from: settingsData)
-            guard settings.schemaVersion <= currentNativeBackupSchemaVersion else {
-                throw BackupServiceError.invalidBackup(
-                    "设置备份来自更高版本（schema \(settings.schemaVersion)）"
-                )
-            }
+            try validateSettings(settings)
         }
 
         let snapshot: ConversationSnapshot?
@@ -611,6 +616,11 @@ enum BackupService {
                 preparedSnapshot = prepared.snapshot
                 warnings.append(contentsOf: prepared.warnings)
             } else {
+                guard !capturedSnapshot.messagesByConversation.values.contains(where: { rows in
+                    rows.contains { $0.attachments.contains { $0.localURL != nil } }
+                }) else {
+                    throw BackupServiceError.invalidBackup("聊天中有本地附件，请开启「文件」后再导出聊天记录")
+                }
                 preparedSnapshot = capturedSnapshot
             }
             let unresolvedLegacyImageMarkers = preparedSnapshot.messagesByConversation.values
@@ -731,11 +741,7 @@ enum BackupService {
                 MoccaBackupSettings.self,
                 from: settingsData
             )
-            guard decodedSettings.schemaVersion <= currentNativeBackupSchemaVersion else {
-                throw BackupServiceError.invalidBackup(
-                    "设置备份来自更高版本（schema \(decodedSettings.schemaVersion)）"
-                )
-            }
+            try validateSettings(decodedSettings)
             let prepared = prepareOptionalMediaForRestore(
                 decodedSettings,
                 manifestIncludesFiles: manifest.includeFiles,
@@ -770,12 +776,25 @@ enum BackupService {
                 guard manifest.includeFiles else { return 0 }
                 var count = 0
                 for (prefix, directory) in [("attachments", "Attachments"), ("assistant_media", "AssistantMedia"), ("app_fonts", "AppFonts")] {
+                    let restoringOwner = prefix == "attachments" ? snapshot != nil : settings != nil
                     count += try files.stage(entries: reader.entries, prefix: prefix,
-                        destination: root.appendingPathComponent(directory, isDirectory: true), mode: mode)
+                        destination: root.appendingPathComponent(directory, isDirectory: true),
+                        mode: restoringOwner ? mode : .merge)
                 }
                 return count
             }, restore: { restoredFiles in
-                try model.restoreBackup(settings: settings, snapshot: snapshot, mode: mode, restoredFileCount: restoredFiles)
+                if snapshot == nil && manifest.includeFiles {
+                    for rows in model.messagesByConversation.values {
+                        for message in rows {
+                            for file in message.attachments {
+                                if let url = file.localURL, !FileManager.default.isReadableFile(atPath: url.path) {
+                                    throw BackupServiceError.invalidBackup("保留的聊天附件无法读取：\(file.fileName ?? url.lastPathComponent)")
+                                }
+                            }
+                        }
+                    }
+                }
+                return try model.restoreBackup(settings: settings, snapshot: snapshot, mode: mode, restoredFileCount: restoredFiles)
             })
         }
         summary.warnings.append(contentsOf: importWarnings)
@@ -1241,12 +1260,12 @@ struct BackupImportSummary: Hashable {
     }
 
     var message: String {
-        let action = refreshedLegacyRecords ? "已刷新/导入" : "已导入"
-        var value = "\(action)：供应商 \(importedProviders)，助手 \(importedAssistants)，世界书 \(importedWorldBooks)，快捷短语 \(importedQuickPhrases)，对话 \(importedConversations)，消息 \(importedMessages)，文件 \(importedFiles)"
-        if !warnings.isEmpty {
-            value += "；注意：" + warnings.joined(separator: "；")
-        }
-        return value
+        let key = refreshedLegacyRecords ? "backup.import.summary.refreshed" : "backup.import.summary.imported"
+        let counts = [importedProviders, importedAssistants, importedWorldBooks, importedQuickPhrases,
+                      importedConversations, importedMessages, importedFiles].map(String.init)
+        let summary = ErrorLocalization.format(key, counts)
+        guard !warnings.isEmpty else { return summary }
+        return ErrorLocalization.format("backup.import.summary.warnings", [summary, warnings.joined(separator: "\n")])
     }
 }
 
@@ -1381,6 +1400,7 @@ private enum LegacyKelivoSettingsDecoder {
             let type: ProviderType = switch (raw["providerType"] as? String)?.lowercased() {
             case "google": .google
             case "claude": .claude
+            case "mistral": .mistral
             default: .openAI
             }
             let overrideMap = raw["modelOverrides"] as? [String: Any] ?? [:]

@@ -5,20 +5,32 @@ import SwiftUI
 import UIKit
 import UniformTypeIdentifiers
 
+extension MessageAttachment {
+    var allowsGeneratedHistory: Bool {
+        metadata["generated_history"] == "enabled"
+    }
+    var isGeneratedReplyImage: Bool {
+        guard kind == .image, let source = metadata["source"] else { return false }
+        return ["openai_responses_image_generation", "openrouter_images", "native_image_generation", "external_image_generation"].contains(source)
+    }
+}
+
 enum SearchImageLayout {
     enum Block {
         case text(String)
         case gallery([MessageAttachment])
+        case tools([ToolEvent])
+        case generation(ToolEvent, [MessageAttachment])
     }
 
     static func digest(_ text: String) -> String {
         Data(SHA256.hash(data: Data(text.utf8))).base64EncodedString()
     }
 
-    static func blocks(text: String, segments: [String], images: [MessageAttachment], streaming: Bool = false) -> [Block] {
+    static func blocks(text: String, segments: [String], images: [MessageAttachment], streaming: Bool = false, events: [ToolEvent] = [], generated: [MessageAttachment] = []) -> [Block] {
         let original = segments.map(Block.text)
-        guard !images.isEmpty else { return original }
-        guard images.contains(where: { $0.metadata["search_text_offset"] != nil }) else {
+        guard !images.isEmpty || !events.isEmpty else { return original }
+        guard !events.isEmpty || images.contains(where: { $0.metadata["search_text_offset"] != nil }) else {
             return original + [.gallery(images)]
         }
 
@@ -35,28 +47,56 @@ enum SearchImageLayout {
             }
             groups[index, default: []].append(image)
         }
-        guard !groups.isEmpty else { return footer.isEmpty ? original : original + [.gallery(footer)] }
+        var actions: [String.Index: [ToolEvent]] = [:]
+        var legacy: [ToolEvent] = []
+        for event in events {
+            guard let value = event.metadata["inline_offset"], let offset = Int(value), offset >= 0,
+                  streaming || event.metadata["inline_digest"] == signature else {
+                legacy.append(event)
+                continue
+            }
+            guard let byte = text.utf8.index(text.startIndex, offsetBy: offset, limitedBy: text.endIndex),
+                  let anchor = String.Index(byte, within: text) else {
+                if !streaming { legacy.append(event) }
+                continue
+            }
+            actions[anchor, default: []].append(event)
+        }
+        func items(at index: String.Index) -> [Block] {
+            var result: [Block] = []
+            var batch: [ToolEvent] = []
+            for action in actions[index] ?? [] {
+                if ["external_image_generation", "native_image_generation"].contains(action.metadata["source"] ?? "") {
+                    if !batch.isEmpty { result.append(.tools(batch)); batch = [] }
+                    let pictures = generated.filter { $0.metadata["inline_owner"] == action.id.uuidString }
+                    result.append(.generation(action, pictures))
+                } else { batch.append(action) }
+            }
+            if !batch.isEmpty { result.append(.tools(batch)) }
+            if let pictures = groups[index] { result.append(.gallery(pictures)) }
+            return result
+        }
 
         // Segmentation can trim paragraph separators. Locate each visible
         // segment in order, keeping galleries in those separators in order too.
-        var blocks: [Block] = []
-        var anchors = groups.keys.sorted()[...]
+        var blocks: [Block] = legacy.isEmpty ? [] : [.tools(legacy)]
+        var anchors = Set(groups.keys).union(actions.keys).sorted()[...]
         var cursor = text.startIndex
         for segment in segments where !segment.isEmpty {
             guard let range = text.range(of: segment, options: .literal, range: cursor..<text.endIndex) else {
-                return original + [.gallery(images)]
+                return (events.isEmpty ? [] : [Block.tools(events)]) + original + (images.isEmpty ? [] : [.gallery(images)])
             }
             var start = range.lowerBound
             while let anchor = anchors.first, anchor <= range.upperBound {
                 if anchor > start { appendText(text[start..<anchor], to: &blocks) }
-                blocks.append(.gallery(groups[anchor] ?? []))
+                blocks.append(contentsOf: items(at: anchor))
                 start = max(start, anchor)
                 anchors = anchors.dropFirst()
             }
             appendText(text[start..<range.upperBound], to: &blocks)
             cursor = range.upperBound
         }
-        for anchor in anchors { blocks.append(.gallery(groups[anchor] ?? [])) }
+        for anchor in anchors { blocks.append(contentsOf: items(at: anchor)) }
         if !footer.isEmpty { blocks.append(.gallery(footer)) }
         return blocks
     }
@@ -85,6 +125,7 @@ enum AttachmentStore {
         var removedByteCount: Int64 = 0
     }
 
+    static let generatedFileSource = "mistral_generated_file"
     static let contentSHA256MetadataKey = "content_sha256"
     static let pastedTextMetadataKey = "mocca_pasted_text"
     private static let pastedTextMetadataVersion = "utf8_v1"
@@ -196,6 +237,19 @@ enum AttachmentStore {
             byteCount: Int64(data.count),
             metadata: ["source": "openai_responses_image_generation"]
         )
+    }
+
+    static func storeGeneratedFile(_ file: GeneratedChatFile) throws -> MessageAttachment {
+        let id = UUID()
+        let ext = (file.name as NSString).pathExtension
+        var url = try directory().appendingPathComponent(id.uuidString)
+        if !ext.isEmpty, ext.utf8.count <= 16, ext.allSatisfy({ $0.isLetter || $0.isNumber }) {
+            url.appendPathExtension(ext)
+        }
+        try FileManager.default.moveItem(at: file.url, to: url)
+        return MessageAttachment(id: id, kind: .file, localURL: url, fileName: file.name,
+                                 mimeType: file.mimeType, byteCount: Int64(file.byteCount),
+                                 metadata: ["source": generatedFileSource])
     }
 
     static func savePastedText(_ text: String) async throws -> MessageAttachment {
@@ -591,6 +645,7 @@ struct PendingAttachmentsStrip: View {
                                 }
                             } else if let attachment = item.attachment {
                                 AttachmentThumbnail(attachment: attachment, size: thumbnailSize, fileWidth: thumbnailSize)
+                                    .modifier(AttachmentFilePreview(attachment: attachment))
                             } else {
                                 PendingImagePreparationCard(didFail: item.didFail)
                                     .frame(width: thumbnailSize, height: thumbnailSize)
@@ -672,9 +727,35 @@ struct AttachmentThumbnail: View {
     }
 }
 
-/// 消息气泡里的附件展示。
+/// Shared system preview for generated files and document reading options.
+struct AttachmentFilePreview: ViewModifier {
+    let attachment: MessageAttachment
+    var onError: ((String) -> Void)? = nil
+    @Environment(AppModel.self) private var model
+    @State private var preview: URL?
+    @State private var share = false
+
+    func body(content: Content) -> some View {
+        Button {
+            guard DrawerInlineActionTapGate.allowsAction else { return }
+            guard let url = attachment.localURL, url.isFileURL, FileManager.default.isReadableFile(atPath: url.path) else {
+                let message = L10n.format("无法读取文件“%@”", [attachment.fileName ?? L10n.lookup("文件")])
+                if let onError { onError(message) } else { model.presentError(message) }
+                return
+            }
+            if QLPreviewController.canPreview(url as NSURL) { preview = url } else { share = true }
+        } label: { content }
+        .buttonStyle(.plain)
+        .quickLookPreview($preview)
+        .sheet(isPresented: $share) {
+            if let url = attachment.localURL { ActivityShareSheet(items: [url]) }
+        }
+    }
+}
+
 struct MessageAttachmentsView: View {
     let attachments: [MessageAttachment]
+    let generatedMessageID: UUID?
     let sourceMessageID: UUID?
     let alignment: HorizontalAlignment
     private let collapsesImages: Bool
@@ -689,6 +770,7 @@ struct MessageAttachmentsView: View {
     init(
         attachments: [MessageAttachment],
         sourceMessageID: UUID? = nil,
+        generatedMessageID: UUID? = nil,
         alignment: HorizontalAlignment = .trailing,
         collapsesImages: Bool = false,
         collapsedImagesAreExcludedFromHistory: Bool = false,
@@ -697,6 +779,7 @@ struct MessageAttachmentsView: View {
     ) {
         self.attachments = attachments
         self.sourceMessageID = sourceMessageID
+        self.generatedMessageID = generatedMessageID
         self.alignment = alignment
         self.collapsesImages = collapsesImages
         self.collapsedImagesAreExcludedFromHistory = collapsedImagesAreExcludedFromHistory
@@ -713,11 +796,11 @@ struct MessageAttachmentsView: View {
     }
 
     private var searchImages: [MessageAttachment] {
-        images.filter { $0.metadata["source"] == "web_search_image" }
+        images.filter { $0.metadata["source"] == "web_search_image" || (!collapsesImages && $0.isGeneratedReplyImage) }
     }
 
     private var gridImages: [MessageAttachment] {
-        images.filter { $0.metadata["source"] != "web_search_image" }
+        images.filter { $0.metadata["source"] != "web_search_image" && (collapsesImages || !$0.isGeneratedReplyImage) }
     }
 
     private var imageRows: [[MessageAttachment]] {
@@ -730,8 +813,24 @@ struct MessageAttachmentsView: View {
         gridImages.map(\.id)
     }
 
+    private var generatedOutputHeader: Bool {
+        generatedMessageID != nil && !gridImages.isEmpty && gridImages.allSatisfy(\.isGeneratedReplyImage)
+    }
+
+    private var awaitingGeneratedOutput: Bool {
+        gridImages.first?.metadata["inline_header"] == "waiting"
+    }
+
+    private var optedIn: Bool {
+        gridImages.allSatisfy(\.allowsGeneratedHistory)
+    }
+
+    private var generatedHistoryLabel: String {
+        (optedIn && model.preferences.resendHistoricalImages) ? "按历史设置发送" : "不随历史发送"
+    }
+
     private var imageCollectionTitle: String {
-        let generatedSources = ["openai_responses_image_generation", "openrouter_images", "native_image_generation"]
+        let generatedSources = ["openai_responses_image_generation", "openrouter_images", "native_image_generation", "external_image_generation"]
         let containsOnlyGeneratedImages = gridImages.allSatisfy {
             guard let source = $0.metadata["source"] else { return false }
             return generatedSources.contains(source)
@@ -762,14 +861,23 @@ struct MessageAttachmentsView: View {
                                     RoundedRectangle(cornerRadius: 14)
                                         .fill(Color.secondary.opacity(0.08))
                                         .frame(width: searchImageTileSize, height: searchImageTileSize)
-                                        .overlay { ProgressView() }
+                                        .overlay {
+                                            VStack(spacing: 10) {
+                                                ProgressView()
+                                                if let label = attachment.metadata["inline_stage"] {
+                                                    Text(label).modifier(ToolChatTypeface(size: 13)).foregroundStyle(.secondary)
+                                                }
+                                            }
+                                        }
                                 } else {
                                     messageImageThumbnail(attachment, size: searchImageTileSize, cornerRadius: 14)
                                 }
                             }
                             .buttonStyle(MessageImageThumbnailButtonStyle())
                             .disabled(attachment.localURL == nil)
-                            .accessibilityLabel(L10n.format("打开第 %@ 张搜索图片，共 %@ 张", [String(describing: index + 1), String(describing: searchImages.count)]))
+                            .accessibilityLabel(attachment.metadata["inline_stage"] ?? (attachment.isGeneratedReplyImage
+                                ? "打开生成图片"
+                                : L10n.format("打开第 %@ 张搜索图片，共 %@ 张", [String(describing: index + 1), String(describing: searchImages.count)])))
                         }
                     }
                     .background(DrawerHorizontalScrollProbe())
@@ -786,15 +894,22 @@ struct MessageAttachmentsView: View {
                         }
                     } label: {
                         HStack(spacing: 8) {
-                            messageImageThumbnail(gridImages[0], size: 38, cornerRadius: 8)
+                            if awaitingGeneratedOutput {
+                                Image(systemName: "photo")
+                                    .foregroundStyle(.secondary)
+                                    .frame(width: 38, height: 38)
+                                    .background(.quaternary, in: RoundedRectangle(cornerRadius: 8))
+                            } else {
+                                messageImageThumbnail(gridImages[0], size: 38, cornerRadius: 8)
+                            }
                             VStack(alignment: .leading, spacing: 1) {
-                                Text(imageCollectionTitle)
-                                    .font(.system(size: 13, weight: .medium))
+                                Text(awaitingGeneratedOutput ? "生成图片" : imageCollectionTitle)
+                                    .modifier(ToolChatTypeface(size: 13))
                                     .foregroundStyle(.primary)
                                     .lineLimit(1)
-                                if collapsedImagesAreExcludedFromHistory && !imagesExpanded {
-                                    Text(L10n.lookup("不随历史发送"))
-                                        .font(.system(size: 10, weight: .medium))
+                                if (collapsedImagesAreExcludedFromHistory && !imagesExpanded) || generatedOutputHeader {
+                                    Text(generatedOutputHeader ? generatedHistoryLabel : L10n.lookup("不随历史发送"))
+                                        .modifier(ToolChatTypeface(size: 11))
                                         .foregroundStyle(.secondary)
                                 }
                             }
@@ -819,14 +934,44 @@ struct MessageAttachmentsView: View {
                         RoundedRectangle(cornerRadius: 11, style: .continuous)
                     )
                     .zIndex(1)
+                    .disabled(awaitingGeneratedOutput)
                     .accessibilityLabel(imagesExpanded ? L10n.format("收起%@", [String(describing: imageCollectionTitle)]) : L10n.format("展开%@", [String(describing: imageCollectionTitle)]))
                     .accessibilityValue(
-                        collapsedImagesAreExcludedFromHistory && !imagesExpanded
+                        generatedOutputHeader ? generatedHistoryLabel : collapsedImagesAreExcludedFromHistory && !imagesExpanded
                             ? L10n.lookup("已折叠，不随历史发送")
                             : (imagesExpanded ? L10n.lookup("已展开") : L10n.lookup("已折叠"))
                     )
                 }
 
+                if generatedOutputHeader, imagesExpanded, !awaitingGeneratedOutput, let id = generatedMessageID {
+                    let selected = optedIn && model.preferences.resendHistoricalImages
+                    Button {
+                        guard DrawerInlineActionTapGate.allowsAction else { return }
+                        model.setGeneratedHistory(!selected, messageID: id)
+                    } label: {
+                        HStack(spacing: 7) {
+                            Image(systemName: selected ? "checkmark.circle.fill" : "circle")
+                                .font(.system(size: 18))
+                                .foregroundStyle(selected ? Color.accentColor : Color.secondary)
+                            Text("随历史发送")
+                                .modifier(ToolChatTypeface(size: 14))
+                        }
+                        .frame(minWidth: 136, minHeight: 44, alignment: .leading)
+                        .padding(.leading, 6)
+                        .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .zIndex(2)
+                    .accessibilityLabel("随历史发送")
+                    .accessibilityValue(selected ? "已选" : "未选")
+                    .accessibilityIdentifier("preview.generated.history")
+                    .disabled(!model.preferences.resendHistoricalImages)
+                    if !model.preferences.resendHistoricalImages {
+                        Text("已关闭「持续发送历史图片」")
+                            .modifier(ToolChatTypeface(size: 12))
+                            .foregroundStyle(.secondary)
+                    }
+                }
                 if !collapsesImages || imagesExpanded {
                     if scrollsMultipleImagesHorizontally && gridImages.count > 1 {
                         ScrollView(.horizontal, showsIndicators: false) {
@@ -898,11 +1043,15 @@ struct MessageAttachmentsView: View {
                 }
             }
             ForEach(files) { attachment in
-                if DocumentAttachmentReader.supports(attachment), let sourceMessageID {
+                if attachment.metadata["source"] == AttachmentStore.generatedFileSource {
+                    fileLabel(attachment).modifier(AttachmentFilePreview(attachment: attachment))
+                } else if DocumentAttachmentReader.supports(attachment), let sourceMessageID {
                     DocumentAttachmentButton(attachment: attachment, messageID: sourceMessageID) {
                         fileLabel(attachment)
                     }
-                } else { fileLabel(attachment) }
+                } else {
+                    fileLabel(attachment).modifier(AttachmentFilePreview(attachment: attachment))
+                }
             }
         }
         .onChange(of: imageIDs) { oldIDs, newIDs in

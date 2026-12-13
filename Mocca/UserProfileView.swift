@@ -102,33 +102,35 @@ struct UserProfileView: View {
                     notesHeader
                 }
             }
-            ForEach($draft.noteTopics) { $topic in
+            editableDraftRows($draft.noteTopics) { _, topic in
+                let displayedTopic = topic.wrappedValue
                 Section {
-                    topicHeader($topic)
+                    topicHeader(displayedTopic)
                         .swipeActions(edge: .trailing, allowsFullSwipe: false) {
-                            Button(L10n.lookup("删除"), role: .destructive) { deleteTopic(topic.id) }
+                            Button(L10n.lookup("删除"), role: .destructive) { deleteTopic(displayedTopic.id) }
                         }
-                        .accessibilityAction(named: Text(L10n.lookup("删除主题"))) { deleteTopic(topic.id) }
-                    if expanded.contains(topic.id) {
-                        if topic.notes.isEmpty {
+                        .accessibilityAction(named: Text(L10n.lookup("删除主题"))) { deleteTopic(displayedTopic.id) }
+                    if expanded.contains(displayedTopic.id) {
+                        if displayedTopic.notes.isEmpty {
                             Text(L10n.lookup("还没有内容，点 ＋ 添加一条"))
                                 .font(.subheadline)
                                 .foregroundStyle(.secondary)
                         }
-                        ForEach($topic.notes) { $note in
+                        editableDraftRows(topic.notes) { index, note in
+                            let noteID = note.wrappedValue.id
                             HStack(alignment: .top, spacing: 8) {
-                                Text("\((topic.notes.firstIndex { $0.id == note.id } ?? 0) + 1)")
+                                Text("\(index + 1)")
                                     .font(.caption)
                                     .foregroundStyle(.secondary)
                                     .frame(width: 16)
                                     .padding(.top, 12)
-                                TextField(L10n.lookup("写下一条具体内容…"), text: $note.content, axis: .vertical)
+                                TextField(L10n.lookup("写下一条具体内容…"), text: note.content, axis: .vertical)
                                     .font(.body)
                                     .padding(.vertical, 9)
-                                    .focused($focusedNote, equals: note.id)
-                                    .accessibilityIdentifier("profile.note.\(note.id)")
+                                    .focused($focusedNote, equals: noteID)
+                                    .accessibilityIdentifier("profile.note.\(noteID)")
                                 Button {
-                                    deleteNote(note.id, topicID: topic.id)
+                                    deleteNote(noteID, topicID: displayedTopic.id)
                                 } label: {
                                     Image(systemName: "minus.circle")
                                         .foregroundStyle(.secondary)
@@ -141,7 +143,7 @@ struct UserProfileView: View {
                         }
                     }
                 } header: {
-                    if topic.id == draft.noteTopics.first?.id {
+                    if displayedTopic.id == draft.noteTopics.first?.id {
                         notesHeader
                     }
                 }
@@ -284,10 +286,8 @@ struct UserProfileView: View {
                     SponsorWearableAvatar(target: .user, badgeSize: 19) {
                         UserProfileAvatarView(profile: draft, size: 70)
                     }
-                    Image(systemName: "pencil.circle.fill")
+                    SettingsCircleBadge(systemName: "pencil.circle.fill")
                         .font(.system(size: 23))
-                        .symbolRenderingMode(.palette)
-                        .foregroundStyle(.white, Color(uiColor: model.themeAccentUIColor))
                 }
             }
             .buttonStyle(.plain)
@@ -322,8 +322,7 @@ struct UserProfileView: View {
         .padding(.vertical, 4)
     }
 
-    private func topicHeader(_ topic: Binding<UserNoteTopic>) -> some View {
-        let value = topic.wrappedValue
+    private func topicHeader(_ value: UserNoteTopic) -> some View {
         let isExpanded = expanded.contains(value.id)
         return HStack(spacing: 0) {
             Button {
@@ -360,8 +359,9 @@ struct UserProfileView: View {
                 .accessibilityLabel(L10n.lookup("修改主题名称"))
             }
             Button {
+                guard let index = draft.noteTopics.firstIndex(where: { $0.id == value.id }) else { return }
                 let note = UserNote(content: "")
-                topic.wrappedValue.notes.append(note)
+                draft.noteTopics[index].notes.append(note)
                 expanded.insert(value.id)
                 focusedNote = note.id
             } label: {
@@ -379,7 +379,8 @@ struct UserProfileView: View {
     private func commitTopicName() {
         let title = topicName.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !title.isEmpty else { return }
-        if let id = topicToRename, let index = draft.noteTopics.firstIndex(where: { $0.id == id }) {
+        if let id = topicToRename {
+            guard let index = draft.noteTopics.firstIndex(where: { $0.id == id }) else { return }
             draft.noteTopics[index].title = title
         } else {
             let topic = UserNoteTopic(title: title)

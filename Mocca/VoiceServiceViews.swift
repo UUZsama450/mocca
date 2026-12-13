@@ -118,8 +118,7 @@ struct VoiceServicesPage: View {
                     }
                     Spacer()
                     if model.preferences.selectedVoiceServiceID == nil {
-                        Image(systemName: "checkmark.circle.fill")
-                            .foregroundStyle(Color(uiColor: model.themeAccentUIColor))
+                        SettingsCircleBadge(systemName: "checkmark.circle.fill")
                     }
                 }
                 .contentShape(Rectangle())
@@ -171,8 +170,7 @@ struct VoiceServicesPage: View {
                 Spacer(minLength: 4)
 
                 if model.preferences.selectedVoiceServiceID == service.id {
-                    Image(systemName: "checkmark.circle.fill")
-                        .foregroundStyle(Color(uiColor: model.themeAccentUIColor))
+                    SettingsCircleBadge(systemName: "checkmark.circle.fill")
                 }
             }
             .contentShape(Rectangle())

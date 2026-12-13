@@ -660,6 +660,7 @@ struct UserPreferences: Codable, Hashable, Sendable {
     var summaryModelSelection: ModelSelection?
     var suggestionModelSelection: ModelSelection?
     var compressionModelSelection: ModelSelection?
+    var readsRepliesFromStart = false
     var autoScrollEnabled: Bool
     var autoScrollIdleSeconds: Int
     var chatFontScale: Double
@@ -1090,6 +1091,7 @@ struct UserPreferences: Codable, Hashable, Sendable {
         summaryModelSelection = try container.decodeIfPresent(ModelSelection.self, forKey: .summaryModelSelection)
         suggestionModelSelection = try container.decodeIfPresent(ModelSelection.self, forKey: .suggestionModelSelection)
         compressionModelSelection = try container.decodeIfPresent(ModelSelection.self, forKey: .compressionModelSelection)
+        readsRepliesFromStart = try container.decodeIfPresent(Bool.self, forKey: .readsRepliesFromStart) ?? false
         autoScrollEnabled = true
         let idleSeconds = try container.decodeIfPresent(Int.self, forKey: .autoScrollIdleSeconds) ?? 8
         autoScrollIdleSeconds = min(max(idleSeconds, 2), 64)
@@ -1417,10 +1419,13 @@ enum AppPreferences {
            let decoded = try? JSONDecoder().decode(UserPreferences.self, from: data) {
             storedPreferences = decoded
         } else {
-            // Only a genuinely fresh installation gets the new default.
+            // Only a genuinely fresh installation gets the new defaults.
             // Existing settings, legacy backups and missing legacy preferences
-            // retain their previous animation behavior.
-            storedPreferences = UserPreferences(composerHeightAnimationEnabled: !usesFreshDefaults)
+            // retain their previous animation and message-navigation behavior.
+            storedPreferences = UserPreferences(
+                composerHeightAnimationEnabled: !usesFreshDefaults,
+                mobileMessageNavButtonsMode: usesFreshDefaults ? .simple : .scroll
+            )
         }
 
         if usesFreshDefaults, let data = try? JSONEncoder().encode(storedPreferences) {

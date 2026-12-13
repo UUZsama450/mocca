@@ -28,7 +28,7 @@ def application_harness(source):
         "struct CodeCopyHarness { let code: String\n",
         section("MessageMarkdownView.swift", "    private var displayCode: String {", "    private var isRunnableHTML").replace("private var", "var", 1),
         "}\n",
-        'final class StreamingHarness { var searchImageCandidatesByMessageID: [UUID: [SearchImageCandidate]] = [:]\n',
+        'final class StreamingHarness { var searchImageCandidatesByMessageID: [UUID: [SearchImageCandidate]] = [:]; var reactionRequestedMessageIDs = Set<UUID>()\n',
         section("AppModel.swift", "    private static let streamDisplayControlMarkerPrefixes", "\n    ]") + "\n    ]",
         section("AppModel.swift", "    private func filteredStreamingDisplayText(", "    private func scheduleStreamingTextDisplay(").replace("private func", "func", 1),
         "}\n",

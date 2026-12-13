@@ -161,6 +161,7 @@ struct ComposerView: View {
     @Environment(\.colorScheme) private var colorScheme
     @State private var isFocused = false
     @GestureState private var isPressingInput = false
+    @State private var pressedLegacyEditor: ComposerInputIdentity?
     @State private var isGroupReplyControlExpanded = false
     @State private var inputResetID = 0
     @State private var sendSource = ComposerSendSource()
@@ -220,6 +221,10 @@ struct ComposerView: View {
         let conversationID = model.selectedConversationID
         let inputRevision = inputResetID
         let inputIdentity = ComposerInputIdentity(conversationID: conversationID, resetRevision: inputRevision)
+        let showsInputPress = isPressingInput || pressedLegacyEditor == inputIdentity
+        let pressScale: CGFloat = showsInputPress && !reduceMotion ? 1.018 : 1
+        let pressAnimation: Animation = showsInputPress ? .easeOut(duration: 0.10) : .spring(duration: 0.22, bounce: 0.08)
+        let wholeComposerScale: CGFloat = if #available(iOS 18.0, *) { pressScale } else { 1 }
         let showsAttachments = !model.pendingAttachmentItems.isEmpty
         let shellShape = RoundedRectangle(cornerRadius: 30, style: .continuous)
         let editorFont = AppFontStore.uiFont(
@@ -276,7 +281,7 @@ struct ComposerView: View {
                 )
             }
 
-            ComposerNativeTextInput(
+            let editor = ComposerNativeTextInput(
                 text: draftBinding,
                 isFocused: Binding(
                     get: { isFocused },
@@ -297,7 +302,14 @@ struct ComposerView: View {
                     updateInputHeight(height, identity: inputIdentity)
                 },
                 currentText: { model.composerDraftText(for: conversationID) },
-                sendSource: sendSource
+                sendSource: sendSource,
+                onLegacyPressChange: { pressed in
+                    if pressed {
+                        pressedLegacyEditor = inputIdentity
+                    } else if pressedLegacyEditor == inputIdentity {
+                        pressedLegacyEditor = nil
+                    }
+                }
             )
                 .id(inputIdentity)
                 // Shell controls may animate independently. Their geometry
@@ -311,17 +323,17 @@ struct ComposerView: View {
                 // Share the existing padding above and below the editor so
                 // text and caret sit lower without moving the toolbar.
                 .padding(.vertical, inputFocusExpansion / 2)
-                .background(
-                    Color.clear
-                        // Extend only into the existing gap above the controls.
-                        // Background geometry does not change editor/shell height.
-                        .padding(.bottom, -8)
-                        .contentShape(Rectangle())
-                        .onTapGesture {
-                            requestInputFocus(inputIdentity)
-                        }
-                )
-                .simultaneousGesture(inputPress)
+
+            // Extend the focus target into the existing gap above the toolbar.
+            let focusPadding = Color.clear
+                .padding(.bottom, -8)
+                .contentShape(Rectangle())
+                .onTapGesture { requestInputFocus(inputIdentity) }
+            if #available(iOS 18.0, *) {
+                editor.background(focusPadding).simultaneousGesture(inputPress)
+            } else {
+                editor.background(focusPadding.simultaneousGesture(inputPress))
+            }
 
             HStack(spacing: showsNamedModelEntry ? 6 : 10) {
                 HStack(spacing: 4) {
@@ -367,9 +379,10 @@ struct ComposerView: View {
                         }
                     } label: {
                         Image(systemName: "bolt")
-                            .font(.system(size: 17, weight: .medium))
-                            .frame(width: controlVisualHeight, height: controlVisualHeight)
+                            .font(.system(size: 14, weight: .medium))
+                            .frame(width: 22, height: 22)
                             .background(Color.primary.opacity(0.055), in: Circle())
+                            .frame(width: controlVisualHeight, height: controlVisualHeight)
                             .contentShape(Circle())
                     }
                     .buttonStyle(.plain)
@@ -454,6 +467,7 @@ struct ComposerView: View {
                     transaction.disablesAnimations = true
                 }
             }
+            .legacyComposerPressScale(pressScale, animation: pressAnimation)
         }
         .padding(.horizontal, 14)
         .padding(.vertical, 12)
@@ -469,10 +483,11 @@ struct ComposerView: View {
             .overlay {
                 shellShape
                     .fill(reduceMotion ? Color.primary : Color.white)
-                    .opacity(isPressingInput ? (reduceMotion ? 0.06 : 0.10) : 0)
-                    .animation(.easeOut(duration: 0.10), value: isPressingInput)
+                    .opacity(showsInputPress ? (reduceMotion ? 0.06 : 0.10) : 0)
+                    .animation(.easeOut(duration: 0.10), value: showsInputPress)
                     .allowsHitTesting(false)
             }
+            .legacyComposerPressScale(pressScale, animation: pressAnimation)
             .contentShape(shellShape)
             .onTapGesture { requestInputFocus(inputIdentity) }
             .simultaneousGesture(inputPress)
@@ -486,8 +501,8 @@ struct ComposerView: View {
         // Resolve keyboard motion once for the whole composer. A replacement
         // editor must enter at the shell's current position, not its endpoint.
         .geometryGroup()
-        .animation(isPressingInput ? .easeOut(duration: 0.10) : .spring(duration: 0.22, bounce: 0.08)) { shell in
-            shell.scaleEffect(isPressingInput && !reduceMotion ? 1.018 : 1)
+        .animation(pressAnimation) { shell in
+            shell.scaleEffect(wholeComposerScale)
         }
         .padding(.bottom, bottomGap)
         .overlay(alignment: .bottom) {
@@ -602,7 +617,7 @@ struct ComposerView: View {
             && model.preferences.userBubbleSendAnimationStyle == .floatUp
             && !reduceMotion && model.composerPendingAttachments(for: conversationID).isEmpty
             ? sendSource.snapshot(for: ComposerInputIdentity(
-                conversationID: conversationID, resetRevision: inputResetID)) : nil
+                conversationID: conversationID, resetRevision: inputResetID), readsFromStart: model.preferences.readsRepliesFromStart) : nil
         guard model.sendDraft(for: conversationID, origin: origin) else { return }
         cancelLongPaste()
         // Clear declarative focus before UIKit starts dismissing. A pending
@@ -768,6 +783,18 @@ private struct ComposerModelBubbleOutline: Shape {
         path.closeSubpath()
         return path.applying(CGAffineTransform(translationX: rect.minX, y: rect.minY)
             .scaledBy(x: rect.width / 24, y: rect.height / 24))
+    }
+}
+
+private extension View {
+    // iOS 17 can reparent the hosted UITextView when an ancestor scales, ending an edit.
+    @ViewBuilder
+    func legacyComposerPressScale(_ scale: CGFloat, animation: Animation) -> some View {
+        if #available(iOS 18.0, *) {
+            self
+        } else {
+            self.animation(animation) { $0.scaleEffect(scale) }
+        }
     }
 }
 

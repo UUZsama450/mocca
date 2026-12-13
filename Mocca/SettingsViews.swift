@@ -105,7 +105,7 @@ private struct SettingsSearchItem: Identifiable {
         .init(title: "模型入口样式", context: "偏好设置 · 输入框", keywords: "模型 名称 气泡 图标 选择", systemImage: "sparkles", destination: .preferenceSheet(.modelEntryStyle)),
         .init(title: "输入框背景透明度", context: "偏好设置", keywords: "输入 透明度 亮 暗", systemImage: "circle.lefthalf.filled", destination: .preferenceSheet(.inputOpacity)),
         .init(title: "图片压缩质量", context: "偏好设置", keywords: "JPEG 图片 质量", systemImage: "photo.on.rectangle", destination: .preferenceSheet(.imageQuality)),
-        .init(title: "聊天气泡", context: "偏好设置", keywords: "气泡样式 气泡颜色 背景色 背景颜色 气泡透明度 发送动画 上浮 bubble style bubble color background color opacity glass send animation", systemImage: "message.fill", destination: .chatBubbles),
+        .init(title: "聊天气泡", context: "偏好设置", keywords: "气泡样式 气泡颜色 背景色 背景颜色 气泡透明度 发送动画 上浮 回复阅读方式 经典 从本轮开头读 实验 自动滚动 reading mode bubble style bubble color background color opacity glass send animation", systemImage: "message.fill", destination: .chatBubbles),
         .init(title: "行为与启动", context: "偏好设置", keywords: "导航 侧栏 回车发送 自动标题", systemImage: "sparkles", destination: .behavior),
         .init(title: "震动反馈", context: "偏好设置", keywords: "触觉 haptic", systemImage: "iphone.radiowaves.left.and.right", destination: .haptics),
         .init(title: "iOS 后台生成", context: "外观与应用", keywords: "后台 生成 通知 实时活动", systemImage: "waveform.path.ecg", destination: .backgroundGeneration),
@@ -297,7 +297,6 @@ struct SettingsView: View {
                 if showsAppearanceAndAppSection {
                     Section {
                     AppLanguagePicker(usesSettingsRowStyle: true)
-                        .tint(.secondary)
                         .settingsOverviewRowStyle()
                     if settingsMatch("颜色模式", keywords: "浅色 深色 跟随系统") {
                     Picker(selection: appearanceBinding) {
@@ -307,8 +306,7 @@ struct SettingsView: View {
                     } label: {
                         SettingsOverviewRowLabel(title: L10n.lookup("颜色模式"), systemImage: "circle.lefthalf.filled")
                     }
-                    .pickerStyle(.menu)
-                    .tint(.secondary)
+                    .settingsMenuPickerStyle()
                     .settingsOverviewRowStyle()
                     }
 
@@ -411,14 +409,9 @@ struct SettingsView: View {
                                             Text(L10n.lookup(mode.title)).tag(mode)
                                         }
                                     } label: {
-                                        SettingsOverviewValueRow(
-                                            title: item.title,
-                                            systemImage: item.systemImage,
-                                            value: L10n.lookup(model.appearanceMode.title),
-                                            showsChevron: false
-                                        )
+                                        SettingsOverviewRowLabel(title: item.title, systemImage: item.systemImage)
                                     }
-                                    .pickerStyle(.menu)
+                                    .settingsMenuPickerStyle()
                                     .settingsOverviewRowStyle()
                                 } else {
                                     NavigationLink(value: item.destination) {
@@ -1247,11 +1240,8 @@ private struct SystemPermissionsPage: View {
     }
 }
 
-private enum DefaultModelRole: String, CaseIterable, Identifiable, Equatable {
-    case chat
-    case title
-    case summary
-    case compression
+private enum DefaultModelRole: String, Identifiable {
+    case chat, title, summary, compression
 
     var id: String { rawValue }
 
@@ -1264,30 +1254,13 @@ private enum DefaultModelRole: String, CaseIterable, Identifiable, Equatable {
         }
     }
 
-    @MainActor var subtitle: String {
+    @MainActor var detail: String? {
         switch self {
-        case .chat:
-            L10n.lookup("全局默认的聊天模型；助手没有单独绑定模型时会使用它。")
-        case .title:
-            L10n.lookup("用于自动生成对话标题，适合选择快速且成本较低的模型。")
-        case .summary:
-            L10n.lookup("用于自动生成跨聊天摘要与手动整理近期上下文。")
-        case .compression:
-            L10n.lookup("用于手动压缩对话上下文，适合选择速度较快的模型。")
+        case .chat: nil
+        case .title: L10n.lookup("自动生成对话标题")
+        case .summary: L10n.lookup("跨聊天摘要与近期上下文整理")
+        case .compression: L10n.lookup("手动压缩对话上下文")
         }
-    }
-
-    var systemImage: String {
-        switch self {
-        case .chat: "bubble.left"
-        case .title: "text.book.closed"
-        case .summary: "doc.text"
-        case .compression: "archivebox"
-        }
-    }
-
-    var isSelectable: Bool {
-        true
     }
 
     @MainActor var inheritedChoiceTitle: String? {
@@ -1300,10 +1273,6 @@ private enum DefaultModelRole: String, CaseIterable, Identifiable, Equatable {
             L10n.lookup("按摘要、标题与对话模型回退")
         }
     }
-
-    @MainActor var inheritedStatusTitle: String {
-        inheritedChoiceTitle ?? L10n.lookup("尚未接入")
-    }
 }
 
 private struct DefaultModelsOverviewView: View {
@@ -1311,43 +1280,39 @@ private struct DefaultModelsOverviewView: View {
     @State private var activePickerRole: DefaultModelRole?
 
     var body: some View {
-        ScrollView {
-            LazyVStack(spacing: 14) {
-                ForEach(DefaultModelRole.allCases) { role in
-                    if role.isSelectable {
-                        Button {
-                            model.performCardHaptic()
-                            activePickerRole = role
-                        } label: {
-                            purposeCard(for: role)
-                        }
-                        .buttonStyle(.plain)
-                    } else {
-                        purposeCard(for: role)
-                    }
-                }
+        List {
+            Section {
+                modelRow(.chat)
+            } header: {
+                Text(L10n.lookup("对话"))
+            } footer: {
+                Text(L10n.lookup("助手未单独指定模型时，会使用此模型。"))
+            }
 
+            Section {
+                ForEach([DefaultModelRole.title, .summary, .compression]) { role in
+                    modelRow(role)
+                }
                 NavigationLink {
                     OCRSettingsPage()
                 } label: {
-                    DefaultModelPurposeCard(
+                    let ocr = ocrModel
+                    DefaultModelRowLabel(
                         title: L10n.lookup("OCR 图片识别模型"),
-                        subtitle: L10n.lookup("用于识别图片中的文字与画面内容；未单独选择时保持关闭。"),
-                        status: ocrStatus,
-                        systemImage: "eye",
-                        statusProvider: ocrProvider,
-                        isAvailable: true,
-                        showsChevron: true,
-                        accent: Color(uiColor: model.themeAccentUIColor)
+                        value: ocr.map { "\($0.model.displayName) · \($0.provider.name)" } ?? L10n.lookup("未启用"),
+                        provider: ocr?.provider
                     )
                 }
-                .buttonStyle(.plain)
+                .accessibilityIdentifier("defaultModels.ocr")
+            } header: {
+                Text(L10n.lookup("辅助模型"))
+            } footer: {
+                if model.preferences.compressionModelSelection == nil {
+                    Text(L10n.lookup("未指定压缩模型时，依次尝试摘要、标题总结和当前对话模型。"))
+                }
             }
-            .padding(.horizontal, 16)
-            .padding(.top, 14)
-            .padding(.bottom, 28)
         }
-        .background(Color(uiColor: .systemGroupedBackground))
+        .settingsGroupedPageStyle()
         .navigationTitle(L10n.lookup("默认模型"))
         .navigationBarTitleDisplayMode(.inline)
         .sheet(item: $activePickerRole) { role in
@@ -1364,17 +1329,28 @@ private struct DefaultModelsOverviewView: View {
         }
     }
 
-    private func purposeCard(for role: DefaultModelRole) -> some View {
-        DefaultModelPurposeCard(
-            title: role.title,
-            subtitle: role.subtitle,
-            status: status(for: role),
-            systemImage: role.systemImage,
-            statusProvider: statusProvider(for: role),
-            isAvailable: role.isSelectable,
-            showsChevron: role.isSelectable,
-            accent: Color(uiColor: model.themeAccentUIColor)
-        )
+    private func modelRow(_ role: DefaultModelRole) -> some View {
+        let selection = selection(for: role)
+        return Button {
+            model.performCardHaptic()
+            activePickerRole = role
+        } label: {
+            HStack(spacing: 8) {
+                DefaultModelRowLabel(
+                    title: role.title,
+                    detail: role.detail,
+                    value: status(for: role),
+                    provider: selection.flatMap { selected in model.providers.first { $0.id == selected.providerID } }
+                )
+                Image(systemName: "chevron.right")
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(.tertiary)
+                    .accessibilityHidden(true)
+            }
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityIdentifier("defaultModels.\(role.rawValue)")
     }
 
     private func selection(for role: DefaultModelRole) -> ModelSelection? {
@@ -1409,7 +1385,7 @@ private struct DefaultModelsOverviewView: View {
             return (model.selectedModelConfiguration?.displayName ?? L10n.lookup("选择模型"))
         }
         guard let selection = selection(for: role) else {
-            return role.inheritedStatusTitle
+            return role == .compression ? L10n.lookup("自动回退") : L10n.lookup("跟随对话")
         }
         return explicitModelTitle(selection)
     }
@@ -1427,142 +1403,62 @@ private struct DefaultModelsOverviewView: View {
         return L10n.lookup("已选模型失效 · 当前自动回退")
     }
 
-    private func statusProvider(for role: DefaultModelRole) -> ProviderConfiguration? {
-        guard role.isSelectable else { return nil }
-        if let explicitSelection = selection(for: role) {
-            return model.providers.first { $0.id == explicitSelection.providerID }
-        }
-
-        switch role {
-        case .title, .summary:
-            return currentConversationProvider
-        case .compression:
-            for fallback in [
-                model.preferences.summaryModelSelection,
-                model.preferences.titleModelSelection
-            ] {
-                if let context = model.resolvedChatModel(for: fallback) {
-                    return context.provider
-                }
-            }
-            return currentConversationProvider
-        case .chat:
-            return nil
-        }
-    }
-
-    private var currentConversationProvider: ProviderConfiguration? {
-        model.modelContext(for: model.selectedConversationDisplayAssistant)?.provider
-    }
-
-    private var ocrProvider: ProviderConfiguration? {
+    private var ocrModel: (provider: ProviderConfiguration, model: ModelConfiguration)? {
         guard model.preferences.ocrEnabled,
-              let providerID = model.preferences.ocrProviderID,
-              let providerUUID = UUID(uuidString: providerID),
+              let providerID = model.preferences.ocrProviderID.flatMap(UUID.init(uuidString:)),
               let modelID = model.preferences.ocrModelID,
-              let provider = model.providers.first(where: { $0.id == providerUUID && $0.enabled }),
-              provider.models.contains(where: { $0.id == modelID }) else {
-            return nil
-        }
-        return provider
-    }
-
-    private var ocrStatus: String {
-        guard model.preferences.ocrEnabled,
-              let providerID = model.preferences.ocrProviderID,
-              let providerUUID = UUID(uuidString: providerID),
-              let modelID = model.preferences.ocrModelID,
-              let provider = model.providers.first(where: { $0.id == providerUUID && $0.enabled }),
-              let configuration = provider.models.first(where: { $0.id == modelID }) else {
-            return L10n.lookup("未启用")
-        }
-        return "\(configuration.displayName) · \(provider.name)"
+              let provider = model.providers.first(where: { $0.id == providerID && $0.enabled }),
+              let configuration = provider.models.first(where: { $0.id == modelID }) else { return nil }
+        return (provider, configuration)
     }
 }
 
-private struct DefaultModelPurposeCard: View {
+private struct DefaultModelRowLabel: View {
     let title: String
-    let subtitle: String
-    let status: String
-    let systemImage: String
-    let statusProvider: ProviderConfiguration?
-    let isAvailable: Bool
-    let showsChevron: Bool
-    let accent: Color
+    var detail: String? = nil
+    let value: String
+    let provider: ProviderConfiguration?
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 13) {
+        let rowTitle = SettingsRowText(title: title, detail: detail)
+        ViewThatFits(in: .horizontal) {
             HStack(spacing: 12) {
-                ZStack {
-                    Circle()
-                        .fill(accent.opacity(0.10))
-                    AppSymbolImage(systemName: systemImage)
-                        .font(.system(size: 18, weight: .semibold))
-                        .foregroundStyle(accent)
-                }
-                .frame(width: 42, height: 42)
-
-                Text(title)
-                    .font(.system(size: 18, weight: .semibold))
-                    .foregroundStyle(.primary)
-
-                Spacer(minLength: 8)
-
-                if showsChevron {
-                    Image(systemName: "chevron.right")
-                        .font(.caption.weight(.bold))
-                        .foregroundStyle(.tertiary)
-                }
-            }
-
-            Text(subtitle)
-                .font(.system(size: 14))
-                .foregroundStyle(.secondary)
-                .fixedSize(horizontal: false, vertical: true)
-
-            HStack(spacing: 9) {
-                if let statusProvider {
-                    ProviderGlyph(provider: statusProvider, size: 24)
-                } else {
-                    Image(systemName: isAvailable ? "arrow.triangle.branch" : "hammer")
-                        .font(.system(size: 13, weight: .semibold))
-                        .foregroundStyle(isAvailable ? accent : .secondary)
-                        .frame(width: 24, height: 24)
-                        .background(
-                            Circle().fill(
-                                isAvailable
-                                    ? accent.opacity(0.10)
-                                    : Color.primary.opacity(0.05)
-                            )
-                        )
-                }
-
-                Text(status)
-                    .font(.system(size: 15, weight: .medium))
-                    .foregroundStyle(isAvailable ? Color.primary : Color.secondary)
-                    .lineLimit(1)
-                    .minimumScaleFactor(0.78)
-
+                rowTitle.fixedSize()
                 Spacer(minLength: 0)
+                selectionLabel.fixedSize()
             }
-            .padding(.horizontal, 12)
-            .frame(minHeight: 44)
-            .background(
-                RoundedRectangle(cornerRadius: 14, style: .continuous)
-                    .fill(Color.primary.opacity(0.035))
-            )
+            VStack(alignment: .leading, spacing: 5) {
+                rowTitle
+                selectionLabel
+            }
+            .fixedSize(horizontal: false, vertical: true)
         }
-        .padding(17)
         .frame(maxWidth: .infinity, alignment: .leading)
-        .background(
-            RoundedRectangle(cornerRadius: 22, style: .continuous)
-                .fill(Color(uiColor: .secondarySystemGroupedBackground))
-        )
-        .overlay(
-            RoundedRectangle(cornerRadius: 22, style: .continuous)
-                .stroke(Color.primary.opacity(0.055), lineWidth: 0.7)
-        )
-        .contentShape(RoundedRectangle(cornerRadius: 22, style: .continuous))
+        .padding(.vertical, 3)
+    }
+
+    private var selectionLabel: some View {
+        HStack(spacing: 6) {
+            if let provider {
+                ProviderGlyph(provider: provider, size: 20)
+                    .accessibilityHidden(true)
+            }
+            Text(value).font(.caption).foregroundStyle(.secondary)
+        }
+    }
+}
+
+struct SettingsRowText: View {
+    let title: String
+    let detail: String?
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 3) {
+            Text(title).foregroundStyle(.primary)
+            if let detail {
+                Text(detail).font(.caption).foregroundStyle(.secondary)
+            }
+        }
     }
 }
 
@@ -1637,6 +1533,12 @@ private struct SettingsOverviewRowBackground: View {
     }
 }
 
+extension View {
+    func settingsMenuPickerStyle() -> some View {
+        pickerStyle(.menu).tint(Color(uiColor: .systemBlue))
+    }
+}
+
 struct LegacyNavigationTintModifier: ViewModifier {
     @ViewBuilder
     func body(content: Content) -> some View {
@@ -1691,6 +1593,28 @@ private extension View {
 }
 
 extension View {
+    @ViewBuilder
+    func scrollContentTopBar<Bar: View>(@ViewBuilder bar: () -> Bar) -> some View {
+        if #available(iOS 26.0, *) {
+            safeAreaBar(edge: .top, spacing: 0, content: bar)
+        } else {
+            safeAreaInset(edge: .top, spacing: 0) {
+                bar().background(.bar, ignoresSafeAreaEdges: [])
+            }
+        }
+    }
+
+    @ViewBuilder
+    func scrollingNavigationBarBackground() -> some View {
+        if #available(iOS 26.0, *) {
+            self
+        } else {
+            self
+                .toolbarBackground(.bar, for: .navigationBar)
+                .toolbarBackground(.visible, for: .navigationBar)
+        }
+    }
+
     func settingsGroupedPageStyle() -> some View {
         listStyle(.insetGrouped)
             .formStyle(.grouped)
@@ -1699,6 +1623,17 @@ extension View {
             .contentMargins(.top, 12, for: .scrollContent)
             .background(Color(uiColor: .systemGroupedBackground))
             .modifier(SettingsSwitchThemeModifier())
+    }
+}
+
+struct SettingsCircleBadge: View {
+    let systemName: String
+    @Environment(\.colorScheme) private var colorScheme
+
+    var body: some View {
+        Image(systemName: systemName)
+            .symbolRenderingMode(.palette)
+            .foregroundStyle(.white, colorScheme == .dark ? Color(uiColor: .systemGray4) : .black)
     }
 }
 
@@ -2141,7 +2076,7 @@ private struct GroupChatSettingsPage: View {
                 } label: {
                     Text(L10n.lookup("气泡样式"))
                 }
-                .pickerStyle(.menu)
+                .settingsMenuPickerStyle()
             }
 
             Section {
@@ -3103,6 +3038,7 @@ private struct UsageStatisticsPage: View {
                 Picker(L10n.lookup("时间范围"), selection: $range) {
                     ForEach(StatsRange.allCases) { Text(L10n.lookup($0.rawValue)).tag($0) }
                 }
+                .settingsMenuPickerStyle()
                 if range == .custom {
                     DatePicker(L10n.lookup("开始"), selection: $customStart, displayedComponents: .date)
                     DatePicker(L10n.lookup("结束"), selection: $customEnd, in: customStart..., displayedComponents: .date)
@@ -3254,6 +3190,7 @@ struct AssistantManagementView: View {
             model: model, assistants: model.assistants, isEditing: editMode == .active,
             showsDeleteControls: false,
             footer: L10n.lookup("点按进入编辑；点击右上角“编辑”可以多选删除或调整顺序。至少保留一个助手。"),
+            underlapsNavigationBar: true,
             onDelete: { pendingDeletionIDs = [$0.id] }
         ) { assistant in
             Button {
@@ -3286,8 +3223,11 @@ struct AssistantManagementView: View {
             .accessibilityIdentifier("assistantManagement.row.\(assistant.id.uuidString)")
         }
         .settingsGroupedPageStyle()
+        // UIKit adjusts the content inset; only the viewport reaches behind the bar.
+        .ignoresSafeArea(.container, edges: .top)
         .navigationTitle(L10n.lookup("助手"))
         .navigationBarTitleDisplayMode(.inline)
+        .scrollingNavigationBarBackground()
         .safeAreaInset(edge: .bottom, spacing: 0) {
             if editMode == .active {
                 HStack(spacing: 12) {
@@ -4962,6 +4902,7 @@ private struct RenderingPreferencesPage: View {
                 } label: {
                     SettingsRowLabel(title: L10n.lookup("代码框颜色"), systemImage: "circle.lefthalf.filled")
                 }
+                .settingsMenuPickerStyle()
 
                 PreferenceToggle(title: L10n.lookup("运行 HTML 小网页"), systemImage: "play.rectangle", keyPath: \.htmlRunnerEnabled)
                 if model.preferences.htmlRunnerEnabled {
@@ -5123,6 +5064,7 @@ private struct BehaviorStartupPreferencesPage: View {
                 } label: {
                     SettingsRowLabel(title: L10n.lookup("消息导航按钮"), systemImage: "chevron.up.chevron.down")
                 }
+                .settingsMenuPickerStyle()
 
                 PreferenceToggle(title: L10n.lookup("会话列表显示日期"), systemImage: "calendar", keyPath: \.showChatListDate)
                 PreferenceToggle(title: L10n.lookup("点击助手后保持侧栏打开"), systemImage: "sidebar.left", keyPath: \.keepSidebarOpenOnAssistantTap)
@@ -5653,9 +5595,24 @@ private struct ChatBubbleRoleSection: View {
             } label: {
                 SettingsRowLabel(title: L10n.lookup("气泡样式"), systemImage: target.icon)
             }
-            .pickerStyle(.menu)
+            .settingsMenuPickerStyle()
 
             if target == .user {
+                Picker(selection: Binding(
+                    get: { model.preferences.readsRepliesFromStart },
+                    set: { enabled in
+                        model.performSwitchHaptic()
+                        model.updatePreferences { $0.readsRepliesFromStart = enabled }
+                    }
+                )) {
+                    Text(L10n.lookup("经典跟随")).tag(false)
+                    Text(L10n.lookup("从本轮开头读（实验）")).tag(true)
+                } label: {
+                    SettingsRowLabel(title: L10n.lookup("回复阅读方式"), systemImage: "text.alignleft")
+                }
+                .settingsMenuPickerStyle()
+                .accessibilityIdentifier("chatReplyReadingMode")
+
                 Toggle(
                     isOn: Binding(
                         get: { model.preferences.userBubbleSendAnimationEnabled },
@@ -5683,7 +5640,7 @@ private struct ChatBubbleRoleSection: View {
                 } label: {
                     SettingsRowLabel(title: L10n.lookup("动画效果"), systemImage: "wand.and.stars")
                 }
-                .pickerStyle(.menu)
+                .settingsMenuPickerStyle()
                 .disabled(!model.preferences.userBubbleSendAnimationEnabled)
 
                 Text(L10n.lookup("只影响之后新发送的用户消息；历史消息与助手消息不会播放。“软弹”和“灵动”只动气泡，“上浮”会让气泡和用户头像一起移动。"))
@@ -5939,6 +5896,29 @@ private struct PreferenceSliderSheet: View {
     }
 }
 
+struct SettingsParameterSheet<Header: View, Content: View>: View {
+    let detents: Set<PresentationDetent>
+    @ViewBuilder var header: Header
+    @ViewBuilder var content: Content
+
+    var body: some View {
+        ScrollView {
+            VStack(alignment: .leading, spacing: 22) {
+                header.font(.system(size: 19, weight: .semibold))
+                content
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .padding(.horizontal, 20)
+            .padding(.top, 24)
+            .padding(.bottom, 20)
+        }
+        .scrollBounceBehavior(.basedOnSize)
+        .presentationDetents(detents)
+        .presentationDragIndicator(.visible)
+        .presentationContentInteraction(.scrolls)
+    }
+}
+
 private struct ChatInputOpacitySheet: View {
     @Environment(AppModel.self) private var model
 
@@ -5965,23 +5945,16 @@ private struct ChatInputOpacitySheet: View {
     }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 22) {
+        SettingsParameterSheet(detents: [.height(330)]) {
             Text(L10n.lookup("输入框背景透明度"))
-                .font(.system(size: 19, weight: .semibold))
-
+        } content: {
             opacitySlider(title: L10n.lookup("浅色模式"), value: lightBinding)
             opacitySlider(title: L10n.lookup("深色模式"), value: darkBinding)
 
             Text(L10n.lookup("分别控制浅色和深色模式下 Composer 浮层的背景强度。"))
                 .font(.system(size: 14))
                 .foregroundStyle(.secondary)
-
-            Spacer(minLength: 0)
         }
-        .padding(.horizontal, 20)
-        .padding(.top, 24)
-        .presentationDetents([.height(330)])
-        .presentationDragIndicator(.visible)
     }
 
     private func opacitySlider(title: String, value: Binding<Double>) -> some View {
@@ -6930,6 +6903,7 @@ struct SearchServiceSettingsView: View {
                         Text(mode.title).tag(mode)
                     }
                 }
+                .settingsMenuPickerStyle()
                 .disabled(!model.currentAssistant.searchEnabled)
                 Toggle(L10n.lookup("图片搜索"), isOn: imageSearchEnabledBinding)
                     .disabled(model.currentAssistant.searchMode == .modelBuiltIn)
@@ -6987,6 +6961,7 @@ struct SearchServiceSettingsView: View {
                         Text(searchRetentionLabel(value)).tag(value)
                     }
                 }
+                .settingsMenuPickerStyle()
 
                 Stepper(
                     L10n.format("搜索结果数量：%@", [String(describing: model.preferences.searchResultCount)]),
@@ -7588,11 +7563,13 @@ private struct SearchServiceEditorView: View {
                     Text("POST (JSON)").tag("POST")
                     Text("GET").tag("GET")
                 }
+                .settingsMenuPickerStyle()
                 Picker(L10n.lookup("鉴权方式"), selection: optionBinding("auth", defaultValue: "bearer")) {
                     Text("Bearer").tag("bearer")
                     Text(L10n.lookup("自定义请求头")).tag("header")
                     Text(L10n.lookup("无")).tag("none")
                 }
+                .settingsMenuPickerStyle()
                 if draft.options["auth"] == "header" {
                     customSearchField("API Key 请求头", key: "keyHeader", fallback: "X-API-Key")
                 }

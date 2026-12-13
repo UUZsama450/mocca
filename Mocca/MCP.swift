@@ -1,5 +1,6 @@
 import Foundation
 import CoreFoundation
+import CryptoKit
 import SwiftUI
 
 enum MCPTransportType: String, Codable, CaseIterable, Identifiable, Sendable {
@@ -111,6 +112,37 @@ struct MCPParamSpec: Codable, Hashable, Sendable {
     var required: Bool
     var type: String?
     var defaultValue: JSONValue?
+}
+
+enum MCPToolRouting {
+    /// Stable provider-safe names keep two servers' identically named tools
+    /// separate, and prevent a remote tool from shadowing a built-in tool.
+    static func modelName(serverID: UUID, toolName: String) -> String {
+        let readable = String(toolName.unicodeScalars.map { scalar -> Character in
+            let value = scalar.value
+            return (value >= 48 && value <= 57) || (value >= 65 && value <= 90)
+                || (value >= 97 && value <= 122) || value == 95 || value == 45
+                ? Character(String(scalar)) : "_"
+        }.prefix(18))
+        let digest = SHA256.hash(data: Data((serverID.uuidString + ":" + toolName).utf8))
+            .map { String(format: "%02x", $0) }.joined()
+        return "mcp_" + readable + "_" + digest.prefix(40)
+    }
+
+    static func displayName(for name: String, servers: [MCPServerConfig]) -> String? {
+        guard name.hasPrefix("mcp_") else { return nil }
+        for server in servers {
+            if let tool = server.tools.first(where: { modelName(serverID: server.id, toolName: $0.name) == name }) {
+                return server.normalizedName + " · " + tool.name
+            }
+        }
+        return nil
+    }
+
+    static func isErrorResult(_ content: String) -> Bool {
+        guard let object = try? JSONSerialization.jsonObject(with: Data(content.utf8)) as? [String: Any] else { return false }
+        return object["type"] as? String == "tool_error"
+    }
 }
 
 struct MCPToolConfig: Codable, Identifiable, Hashable, Sendable {
@@ -281,6 +313,13 @@ enum MCPClientError: LocalizedError {
     case httpStatus(Int, String)
     case invalidResponse
     case rpcError(String)
+    case protocolError(Int, String)
+    case unsupportedVersion(String)
+    case toolsUnavailable
+    case invalidPagination
+    case responseTooLarge
+    case invalidSSEEndpoint
+    case interactionRequired
 
     var errorDescription: String? {
         switch self {
@@ -288,193 +327,309 @@ enum MCPClientError: LocalizedError {
         case .disabled: ErrorLocalization.lookup("MCP 服务器未启用")
         case let .httpStatus(code, body): "MCP HTTP \(code)：\(body)"
         case .invalidResponse: ErrorLocalization.lookup("MCP 服务器返回了无法识别的数据")
-        case let .rpcError(message): message
+        case let .rpcError(message), let .protocolError(_, message): message
+        case let .unsupportedVersion(version): ErrorLocalization.lookup("MCP 协议版本暂不支持") + ": " + version
+        case .toolsUnavailable: ErrorLocalization.lookup("此 MCP 服务器没有提供工具")
+        case .invalidPagination: ErrorLocalization.lookup("MCP 工具列表分页异常，请检查服务器")
+        case .responseTooLarge: ErrorLocalization.lookup("MCP 响应过大，已停止读取")
+        case .invalidSSEEndpoint: ErrorLocalization.lookup("MCP SSE 消息地址无效或与服务器来源不同")
+        case .interactionRequired: ErrorLocalization.lookup("MCP 工具需要额外交互，当前暂不支持")
         }
+    }
+}
+
+/// Decodes SSE framing as bytes: CRLF is one Swift Character, so splitting a
+/// String on the Character "\n" does not split a CRLF stream.
+private struct MCPEventDecoder {
+    struct Event { let name: String; let data: String }
+    private var line = Data()
+    private var dataLines: [String] = []
+    private var name = "message"
+    private var previousWasCR = false
+    private var firstLine = true
+    private var eventSize = 0
+
+    mutating func append(_ byte: UInt8) throws -> Event? {
+        if byte == 10, previousWasCR { previousWasCR = false; return nil }
+        previousWasCR = byte == 13
+        guard byte == 10 || byte == 13 else {
+            line.append(byte)
+            guard line.count + eventSize <= 16 * 1024 * 1024 else { throw MCPClientError.responseTooLarge }
+            return nil
+        }
+        guard var value = String(data: line, encoding: .utf8) else { throw MCPClientError.invalidResponse }
+        line.removeAll(keepingCapacity: true)
+        if firstLine { firstLine = false; if value.hasPrefix("\u{FEFF}") { value.removeFirst() } }
+        if value.isEmpty {
+            defer { dataLines.removeAll(keepingCapacity: true); name = "message"; eventSize = 0 }
+            return dataLines.isEmpty ? nil : Event(name: name, data: dataLines.joined(separator: "\n"))
+        }
+        if value.hasPrefix(":") { return nil }
+        let parts = value.split(separator: ":", maxSplits: 1, omittingEmptySubsequences: false)
+        let field = String(parts[0])
+        var content = parts.count > 1 ? String(parts[1]) : ""
+        if content.hasPrefix(" ") { content.removeFirst() }
+        switch field {
+        case "data": dataLines.append(content); eventSize += content.utf8.count + 1
+        case "event": name = content
+        default: break // id/retry are relevant to resumable subscriptions, not this request.
+        }
+        return nil
     }
 }
 
 @MainActor
 enum MCPHTTPClient {
     static func listTools(server: MCPServerConfig, timeoutSeconds: Int) async throws -> [MCPToolConfig] {
-        var sessionID: String?
-        _ = try await sendRPC(
-            method: "initialize",
-            params: [
-                "protocolVersion": "2025-03-26",
-                "capabilities": [:] as [String: Any],
-                "clientInfo": ["name": "Mocca", "version": "1.0.0"]
-            ],
-            id: 1,
-            server: server,
-            sessionID: &sessionID,
-            timeoutSeconds: timeoutSeconds
-        )
-        try? await sendNotification(
-            method: "notifications/initialized",
-            server: server,
-            sessionID: sessionID,
-            timeoutSeconds: timeoutSeconds
-        )
-        let result = try await sendRPC(
-            method: "tools/list",
-            params: nil,
-            id: 2,
-            server: server,
-            sessionID: &sessionID,
-            timeoutSeconds: timeoutSeconds
-        )
-        guard let tools = result["tools"] as? [[String: Any]] else { return [] }
-        return tools.compactMap(parseTool)
+        let connection = try Connection(server: server, timeoutSeconds: timeoutSeconds)
+        defer { connection.close() }
+        try await connection.initialize()
+        var cursor: String?
+        var seenCursors = Set<String>()
+        var tools: [MCPToolConfig] = []
+        var names = Set<String>()
+        for _ in 0..<100 {
+            try Task.checkCancellation()
+            let result = try await connection.rpc("tools/list", params: cursor.map { ["cursor": $0] })
+            guard let page = result["tools"] as? [[String: Any]] else { throw MCPClientError.invalidResponse }
+            for raw in page {
+                guard let tool = parseTool(raw) else { throw MCPClientError.invalidResponse }
+                if names.insert(tool.name).inserted { tools.append(tool) }
+            }
+            guard tools.count <= 10_000 else { throw MCPClientError.invalidPagination }
+            guard let next = result["nextCursor"], !(next is NSNull) else { return tools }
+            guard let next = next as? String, !next.isEmpty, seenCursors.insert(next).inserted else {
+                throw MCPClientError.invalidPagination
+            }
+            cursor = next
+        }
+        throw MCPClientError.invalidPagination
     }
 
-    static func callTool(
-        server: MCPServerConfig,
-        toolName: String,
-        arguments: [String: Any],
-        timeoutSeconds: Int
-    ) async throws -> String {
-        var sessionID: String?
-        _ = try await sendRPC(
-            method: "initialize",
-            params: [
-                "protocolVersion": "2025-03-26",
-                "capabilities": [:] as [String: Any],
-                "clientInfo": ["name": "Mocca", "version": "1.0.0"]
-            ],
-            id: 1,
-            server: server,
-            sessionID: &sessionID,
-            timeoutSeconds: timeoutSeconds
-        )
-        try? await sendNotification(
-            method: "notifications/initialized",
-            server: server,
-            sessionID: sessionID,
-            timeoutSeconds: timeoutSeconds
-        )
-        let result = try await sendRPC(
-            method: "tools/call",
-            params: [
-                "name": toolName,
-                "arguments": arguments
-            ],
-            id: 2,
-            server: server,
-            sessionID: &sessionID,
-            timeoutSeconds: timeoutSeconds
-        )
+    static func callTool(server: MCPServerConfig, toolName: String, arguments: [String: Any], timeoutSeconds: Int) async throws -> String {
+        let connection = try Connection(server: server, timeoutSeconds: timeoutSeconds)
+        defer { connection.close() }
+        try await connection.initialize()
+        // Never retry tools/call automatically: the remote action may already have run.
+        let result = try await connection.rpc("tools/call", params: ["name": toolName, "arguments": arguments])
         return renderToolResult(result)
     }
 
-    private static func sendNotification(
-        method: String,
-        server: MCPServerConfig,
-        sessionID: String?,
-        timeoutSeconds: Int
-    ) async throws {
-        var ignoredSessionID = sessionID
-        _ = try await postJSON(
-            [
-                "jsonrpc": "2.0",
-                "method": method
-            ],
-            server: server,
-            sessionID: &ignoredSessionID,
-            timeoutSeconds: timeoutSeconds,
-            allowsEmptyResponse: true
-        )
-    }
+    @MainActor private final class Connection {
+        let server: MCPServerConfig
+        let url: URL
+        let session: URLSession
+        var sessionID: String?
+        var version = "2025-11-25"
+        var modern = false
+        var nextID = 0
+        var endpoint: URL?
+        var legacyBytes: URLSession.AsyncBytes?
+        var legacyIterator: URLSession.AsyncBytes.AsyncIterator?
+        var legacyDecoder = MCPEventDecoder()
 
-    private static func sendRPC(
-        method: String,
-        params: [String: Any]?,
-        id: Int,
-        server: MCPServerConfig,
-        sessionID: inout String?,
-        timeoutSeconds: Int
-    ) async throws -> [String: Any] {
-        var payload: [String: Any] = [
-            "jsonrpc": "2.0",
-            "id": id,
-            "method": method
-        ]
-        if let params {
-            payload["params"] = params
-        }
-        let response = try await postJSON(
-            payload,
-            server: server,
-            sessionID: &sessionID,
-            timeoutSeconds: timeoutSeconds,
-            allowsEmptyResponse: false
-        )
-        if let error = response["error"] as? [String: Any] {
-            let message = error["message"] as? String ?? "MCP JSON-RPC error"
-            throw MCPClientError.rpcError(message)
-        }
-        guard let result = response["result"] as? [String: Any] else {
-            throw MCPClientError.invalidResponse
-        }
-        return result
-    }
-
-    private static func postJSON(
-        _ payload: [String: Any],
-        server: MCPServerConfig,
-        sessionID: inout String?,
-        timeoutSeconds: Int,
-        allowsEmptyResponse: Bool
-    ) async throws -> [String: Any] {
-        guard server.enabled else { throw MCPClientError.disabled }
-        guard let url = URL(string: server.normalizedURLString), !server.normalizedURLString.isEmpty else {
-            throw MCPClientError.invalidURL
-        }
-        var request = URLRequest(url: url, timeoutInterval: TimeInterval(max(3, timeoutSeconds)))
-        request.httpMethod = "POST"
-        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
-        request.setValue("application/json, text/event-stream", forHTTPHeaderField: "Accept")
-        if let sessionID {
-            request.setValue(sessionID, forHTTPHeaderField: "Mcp-Session-Id")
-        }
-        for (key, value) in server.headers where !key.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-            request.setValue(value, forHTTPHeaderField: key)
-        }
-        request.httpBody = try JSONSerialization.data(withJSONObject: payload)
-
-        let (data, response) = try await URLSession.shared.data(for: request)
-        guard let http = response as? HTTPURLResponse else { throw MCPClientError.invalidResponse }
-        if let value = http.value(forHTTPHeaderField: "Mcp-Session-Id"), !value.isEmpty {
-            sessionID = value
-        }
-        guard (200..<300).contains(http.statusCode) else {
-            let body = String(data: data, encoding: .utf8) ?? ""
-            throw MCPClientError.httpStatus(http.statusCode, body)
-        }
-        if data.isEmpty, allowsEmptyResponse {
-            return [:]
-        }
-        guard !data.isEmpty else { throw MCPClientError.invalidResponse }
-        return try parseResponseData(data)
-    }
-
-    private static func parseResponseData(_ data: Data) throws -> [String: Any] {
-        if let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
-            return object
-        }
-        guard let text = String(data: data, encoding: .utf8) else {
-            throw MCPClientError.invalidResponse
-        }
-        for line in text.split(separator: "\n") {
-            let trimmed = line.trimmingCharacters(in: .whitespacesAndNewlines)
-            guard trimmed.hasPrefix("data:") else { continue }
-            let jsonText = String(trimmed.dropFirst(5)).trimmingCharacters(in: .whitespacesAndNewlines)
-            guard jsonText != "[DONE]", let jsonData = jsonText.data(using: .utf8),
-                  let object = try? JSONSerialization.jsonObject(with: jsonData) as? [String: Any] else {
-                continue
+        init(server: MCPServerConfig, timeoutSeconds: Int) throws {
+            guard server.enabled else { throw MCPClientError.disabled }
+            guard let url = URL(string: server.normalizedURLString),
+                  ["https", "http"].contains(url.scheme?.lowercased() ?? ""), url.host != nil else {
+                throw MCPClientError.invalidURL
             }
-            return object
+            self.server = server
+            self.url = url
+            let configuration = URLSessionConfiguration.ephemeral
+            configuration.timeoutIntervalForRequest = TimeInterval(max(3, timeoutSeconds))
+            configuration.timeoutIntervalForResource = TimeInterval(max(3, timeoutSeconds))
+            session = URLSession(configuration: configuration)
         }
-        throw MCPClientError.invalidResponse
+
+        func close() {
+            legacyBytes?.task.cancel()
+            legacyIterator = nil
+            legacyBytes = nil
+            session.invalidateAndCancel()
+        }
+
+        func initialize() async throws {
+            if server.transport == .sse { try await openLegacyStream() }
+            do {
+                let result = try await rpc("initialize", params: [
+                    "protocolVersion": version,
+                    "capabilities": [:] as [String: Any],
+                    "clientInfo": ["name": "Mocca", "version": "1.0.12"]
+                ])
+                guard let negotiated = result["protocolVersion"] as? String else { throw MCPClientError.invalidResponse }
+                guard ["2024-11-05", "2025-03-26", "2025-06-18", "2025-11-25"].contains(negotiated) else {
+                    throw MCPClientError.unsupportedVersion(negotiated)
+                }
+                version = negotiated
+                guard (result["capabilities"] as? [String: Any])?["tools"] != nil else { throw MCPClientError.toolsUnavailable }
+                try await post(["jsonrpc": "2.0", "method": "notifications/initialized"], expectedID: nil)
+            } catch MCPClientError.protocolError(let code, _) where endpoint == nil && (code == -32601 || code == -32022) {
+                // A modern-only server explicitly rejects the old handshake. Probe
+                // discovery before any tool execution; ordinary server errors do not retry.
+                modern = true
+                version = "2026-07-28"
+                sessionID = nil
+                let result = try await rpc("server/discover", params: nil)
+                guard (result["supportedVersions"] as? [String])?.contains(version) == true else {
+                    throw MCPClientError.unsupportedVersion((result["supportedVersions"] as? [String] ?? []).joined(separator: ", "))
+                }
+                guard (result["capabilities"] as? [String: Any])?["tools"] != nil else { throw MCPClientError.toolsUnavailable }
+            }
+        }
+
+        @discardableResult
+        func rpc(_ method: String, params: [String: Any]?) async throws -> [String: Any] {
+            try Task.checkCancellation()
+            nextID += 1
+            let id = nextID
+            var payload: [String: Any] = ["jsonrpc": "2.0", "id": id, "method": method]
+            var parameters = params ?? [:]
+            if modern {
+                parameters["_meta"] = [
+                    "io.modelcontextprotocol/protocolVersion": version,
+                    "io.modelcontextprotocol/clientInfo": ["name": "Mocca", "version": "1.0.12"],
+                    "io.modelcontextprotocol/clientCapabilities": [:] as [String: Any]
+                ] as [String: Any]
+            }
+            if !parameters.isEmpty { payload["params"] = parameters }
+            return try await withTaskCancellationHandler {
+                if endpoint != nil {
+                    try await post(payload, expectedID: nil)
+                    while let event = try await nextLegacyEvent() {
+                        if let result = try await result(from: Data(event.data.utf8), expectedID: id) { return result }
+                    }
+                    throw MCPClientError.invalidResponse
+                }
+                return try await post(payload, expectedID: id)
+            } onCancel: { [session] in
+                session.invalidateAndCancel()
+            }
+        }
+
+        private func request(to target: URL, method: String) -> URLRequest {
+            var request = URLRequest(url: target)
+            request.httpMethod = method
+            for (key, value) in server.headers where !key.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                request.setValue(value, forHTTPHeaderField: key)
+            }
+            request.setValue("application/json, text/event-stream", forHTTPHeaderField: "Accept")
+            request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+            request.setValue(version, forHTTPHeaderField: "MCP-Protocol-Version")
+            if let sessionID { request.setValue(sessionID, forHTTPHeaderField: "Mcp-Session-Id") }
+            return request
+        }
+
+        @discardableResult
+        private func post(_ payload: [String: Any], expectedID: Int?) async throws -> [String: Any] {
+            try Task.checkCancellation()
+            var request = request(to: endpoint ?? url, method: "POST")
+            request.httpBody = try JSONSerialization.data(withJSONObject: payload)
+            let (bytes, response) = try await session.bytes(for: request)
+            defer { bytes.task.cancel() }
+            guard let http = response as? HTTPURLResponse else { throw MCPClientError.invalidResponse }
+            if let value = http.value(forHTTPHeaderField: "Mcp-Session-Id"), !value.isEmpty { sessionID = value }
+            guard (200..<300).contains(http.statusCode) else {
+                var body = Data()
+                for try await byte in bytes {
+                    if body.count == 8192 { break }
+                    body.append(byte)
+                }
+                if let expectedID, let object = try? JSONSerialization.jsonObject(with: body) as? [String: Any],
+                   matches(object["id"], expectedID), let error = object["error"] as? [String: Any],
+                   let code = error["code"] as? Int, code == -32022 || code == -32601 {
+                    throw MCPClientError.protocolError(code, error["message"] as? String ?? "MCP JSON-RPC error")
+                }
+                throw MCPClientError.httpStatus(http.statusCode, String(data: body, encoding: .utf8) ?? "")
+            }
+            guard let expectedID else { return [:] }
+            let eventStream = http.value(forHTTPHeaderField: "Content-Type")?.lowercased().contains("text/event-stream") == true
+            var decoder = MCPEventDecoder()
+            var data = Data()
+            var received = 0
+            for try await byte in bytes {
+                try Task.checkCancellation()
+                received += 1
+                guard received <= 32 * 1024 * 1024 else { throw MCPClientError.responseTooLarge }
+                if eventStream {
+                    if let event = try decoder.append(byte), let result = try await result(from: Data(event.data.utf8), expectedID: expectedID) {
+                        return result
+                    }
+                } else { data.append(byte) }
+            }
+            if !eventStream, let result = try await result(from: data, expectedID: expectedID) { return result }
+            throw MCPClientError.invalidResponse
+        }
+
+        private func matches(_ value: Any?, _ expected: Int) -> Bool {
+            guard let number = value as? NSNumber, CFGetTypeID(number) != CFBooleanGetTypeID() else { return false }
+            return number.doubleValue == Double(expected)
+        }
+
+        private func result(from data: Data, expectedID: Int) async throws -> [String: Any]? {
+            guard let value = try? JSONSerialization.jsonObject(with: data) else { throw MCPClientError.invalidResponse }
+            let messages: [[String: Any]]
+            if let object = value as? [String: Any] { messages = [object] }
+            else if let batch = value as? [[String: Any]] { messages = batch }
+            else { throw MCPClientError.invalidResponse }
+            for message in messages {
+                guard message["jsonrpc"] as? String == "2.0" else { throw MCPClientError.invalidResponse }
+                if let method = message["method"] as? String {
+                    if let id = message["id"], !(id is NSNull) {
+                        var reply: [String: Any] = ["jsonrpc": "2.0", "id": id]
+                        if method == "ping" { reply["result"] = [:] as [String: Any] }
+                        else { reply["error"] = ["code": -32601, "message": "Client capability not supported"] }
+                        try await post(reply, expectedID: nil)
+                    }
+                    continue
+                }
+                guard matches(message["id"], expectedID) else { continue }
+                if let error = message["error"] as? [String: Any] {
+                    throw MCPClientError.protocolError(error["code"] as? Int ?? -32603, error["message"] as? String ?? "MCP JSON-RPC error")
+                }
+                guard let result = message["result"] as? [String: Any] else { throw MCPClientError.invalidResponse }
+                if let type = result["resultType"] as? String, type != "complete" {
+                    throw MCPClientError.interactionRequired
+                }
+                return result
+            }
+            return nil
+        }
+
+        private func openLegacyStream() async throws {
+            var request = request(to: url, method: "GET")
+            request.setValue("text/event-stream", forHTTPHeaderField: "Accept")
+            let (bytes, response) = try await session.bytes(for: request)
+            guard let http = response as? HTTPURLResponse else { bytes.task.cancel(); throw MCPClientError.invalidResponse }
+            if http.statusCode == 405 || http.statusCode == 404 { bytes.task.cancel(); return }
+            guard (200..<300).contains(http.statusCode),
+                  http.value(forHTTPHeaderField: "Content-Type")?.lowercased().contains("text/event-stream") == true else {
+                bytes.task.cancel()
+                throw MCPClientError.httpStatus(http.statusCode, "SSE")
+            }
+            legacyBytes = bytes
+            legacyIterator = bytes.makeAsyncIterator()
+            while let event = try await nextLegacyEvent() {
+                guard event.name == "endpoint" else { continue }
+                guard let target = URL(string: event.data, relativeTo: url)?.absoluteURL,
+                      target.scheme?.lowercased() == url.scheme?.lowercased(),
+                      target.host?.lowercased() == url.host?.lowercased(), target.port == url.port,
+                      target.user == nil, target.password == nil else { throw MCPClientError.invalidSSEEndpoint }
+                endpoint = target
+                return
+            }
+            throw MCPClientError.invalidSSEEndpoint
+        }
+
+        private func nextLegacyEvent() async throws -> MCPEventDecoder.Event? {
+            guard var iterator = legacyIterator else { throw MCPClientError.invalidResponse }
+            defer { legacyIterator = iterator }
+            while let byte = try await iterator.next() {
+                try Task.checkCancellation()
+                if let event = try legacyDecoder.append(byte) { return event }
+            }
+            return nil
+        }
     }
 
     private static func parseTool(_ raw: [String: Any]) -> MCPToolConfig? {
@@ -487,55 +642,48 @@ enum MCPHTTPClient {
             params = properties.map { key, value in
                 let object = value as? [String: Any]
                 let typeValue = object?["type"]
-                let type: String?
-                if let rawType = typeValue as? String {
-                    type = rawType
-                } else if let rawTypes = typeValue as? [Any] {
-                    type = rawTypes.map { String(describing: $0) }.joined(separator: "|")
-                } else {
-                    type = nil
-                }
-                return MCPParamSpec(
-                    name: key,
-                    required: required.contains(key),
-                    type: type,
-                    defaultValue: JSONValue.fromAny(object?["default"])
-                )
-            }
-            .sorted { $0.name < $1.name }
+                let type = (typeValue as? String) ?? (typeValue as? [Any]).map { $0.map { String(describing: $0) }.joined(separator: "|") }
+                return MCPParamSpec(name: key, required: required.contains(key), type: type,
+                                    defaultValue: object?["default"].map(JSONValue.fromAny))
+            }.sorted { $0.name < $1.name }
         }
-        return MCPToolConfig(
-            name: name,
-            description: raw["description"] as? String,
-            params: params,
-            schema: schema
-        )
+        return MCPToolConfig(name: name, description: raw["description"] as? String, params: params, schema: schema)
     }
 
     private static func renderToolResult(_ result: [String: Any]) -> String {
-        if let content = result["content"] as? [[String: Any]] {
-            let rendered = content.compactMap { item -> String? in
-                if let text = item["text"] as? String, !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                    return text
-                }
-                if let uri = item["uri"] as? String, !uri.isEmpty {
-                    return "resource: \(uri)"
-                }
-                if let data = item["data"] as? String, !data.isEmpty {
-                    let mime = item["mimeType"] as? String ?? "image/*"
-                    return "[image:\(mime);base64,\(data)]"
-                }
-                return nil
-            }
-            .joined(separator: "\n")
-            if !rendered.isEmpty { return rendered }
-        }
-        if let text = result["text"] as? String { return text }
-        if let data = try? JSONSerialization.data(withJSONObject: result, options: [.prettyPrinted]),
-           let text = String(data: data, encoding: .utf8) {
+        func json(_ value: Any) -> String {
+            guard let data = try? JSONSerialization.data(withJSONObject: value, options: [.sortedKeys, .fragmentsAllowed]),
+                  let text = String(data: data, encoding: .utf8) else { return String(describing: value) }
             return text
         }
-        return String(describing: result)
+        var parts: [String] = []
+        for item in result["content"] as? [[String: Any]] ?? [] {
+            switch item["type"] as? String {
+            case "text": if let text = item["text"] as? String { parts.append(text) }
+            case "resource":
+                if let resource = item["resource"] as? [String: Any] {
+                    parts.append(resource["text"] as? String ?? json(resource))
+                }
+            case "resource_link": parts.append(json(item))
+            case "image", "audio":
+                if let data = item["data"] as? String {
+                    let type = item["type"] as? String ?? "image"
+                    let mime = item["mimeType"] as? String ?? "application/octet-stream"
+                    parts.append("[\(type):\(mime);base64,\(data)]")
+                }
+            default: parts.append(json(item))
+            }
+        }
+        if let structured = result["structuredContent"] {
+            let text = json(structured)
+            if !parts.contains(text) { parts.append(text) }
+        }
+        if parts.isEmpty, let text = result["text"] as? String { parts.append(text) }
+        let text = parts.isEmpty ? json(result) : parts.joined(separator: "\n")
+        if result["isError"] as? Bool == true {
+            return json(["type": "tool_error", "error": "mcp_tool_error", "message": text])
+        }
+        return text
     }
 }
 
@@ -678,13 +826,14 @@ private struct MCPServerEditorView: View {
                         Text(L10n.lookup(transport.title)).tag(transport)
                     }
                 }
+                .settingsMenuPickerStyle()
                 TextField(L10n.lookup("服务器地址"), text: $draft.url)
                     .textInputAutocapitalization(.never)
                     .autocorrectionDisabled()
                     .keyboardType(.URL)
                     .accessibilityIdentifier("mcp.serverURL")
             } footer: {
-                Text(L10n.lookup("移动端优先支持 Streamable HTTP。SSE 服务器如果也接受 JSON-RPC POST，可在这里使用。"))
+                Text(L10n.lookup("支持 Streamable HTTP 和传统 SSE。连接后同步可用工具。"))
             }
 
             Section {
@@ -729,8 +878,8 @@ private struct MCPServerEditorView: View {
                     Text(L10n.lookup("同步后会显示服务器工具"))
                         .foregroundStyle(.secondary)
                 } else {
-                    ForEach(draft.tools.indices, id: \.self) { index in
-                        MCPToolEditorRow(tool: $draft.tools[index])
+                    editableDraftRows($draft.tools) { _, tool in
+                        MCPToolEditorRow(tool: tool)
                     }
                 }
             }
@@ -824,7 +973,7 @@ private struct MCPServerEditorView: View {
 
     private func parseHeaders(_ text: String) -> [String: String] {
         var result: [String: String] = [:]
-        for line in text.split(separator: "\n") {
+        for line in text.components(separatedBy: .newlines) {
             let parts = line.split(separator: ":", maxSplits: 1)
             guard parts.count == 2 else { continue }
             let key = parts[0].trimmingCharacters(in: .whitespacesAndNewlines)

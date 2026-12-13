@@ -1,6 +1,288 @@
 {
   "sourceLanguage": "zh-Hans",
   "strings": {
+    "backup.import.summary.imported": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Import complete. Providers: %@, assistants: %@, lorebooks: %@, quick phrases: %@, chats: %@, messages: %@, files: %@."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "已导入：服务商 %@，助手 %@，世界书 %@，快捷短语 %@，对话 %@，消息 %@，文件 %@"
+          }
+        }
+      }
+    },
+    "backup.import.summary.refreshed": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Import or refresh complete. Providers: %@, assistants: %@, lorebooks: %@, quick phrases: %@, chats: %@, messages: %@, files: %@."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "已刷新/导入：服务商 %@，助手 %@，世界书 %@，快捷短语 %@，对话 %@，消息 %@，文件 %@"
+          }
+        }
+      }
+    },
+    "backup.import.summary.warnings": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%@\nNotes: %@"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%@\n注意：%@"
+          }
+        }
+      }
+    },
+    "imageGeneration.modelOrProviderUnavailable": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "No image model is set, or the provider is unavailable."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "尚未设置图像模型，或服务商不可用。"
+          }
+        }
+      }
+    },
+    "对话": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Conversation"
+          }
+        }
+      }
+    },
+    "辅助模型": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Supporting Models"
+          }
+        }
+      }
+    },
+    "跟随对话": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Use chat model"
+          }
+        }
+      }
+    },
+    "助手未单独指定模型时，会使用此模型。": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Used when an assistant has no model of its own."
+          }
+        }
+      }
+    },
+    "自动生成对话标题": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Automatic chat titles"
+          }
+        }
+      }
+    },
+    "跨聊天摘要与近期上下文整理": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Cross-chat summaries and recent context"
+          }
+        }
+      }
+    },
+    "手动压缩对话上下文": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Manual chat compaction"
+          }
+        }
+      }
+    },
+    "未指定压缩模型时，依次尝试摘要、标题总结和当前对话模型。": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "优先用摘要模型，其次是标题总结模型，都不可用时就用当前对话模型。"
+          }
+        },
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "If no compression model is set, Mocca tries the summary model, title model, then the current chat model."
+          }
+        }
+      }
+    },
+    "从本轮开头读（实验）": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Read from turn start (experimental)"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "从本轮开头读（实验）"
+          }
+        }
+      }
+    },
+    "经典跟随": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Classic follow"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "经典跟随"
+          }
+        }
+      }
+    },
+    "回复阅读方式": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Reply reading mode"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "回复阅读方式"
+          }
+        }
+      }
+    },
+    "Mistral 内置工具": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Mistral Built-in Tools"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Mistral 内置工具"
+          }
+        }
+      }
+    },
+    "在服务商的运行环境中执行 Python 代码。": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Run Python code in the provider’s environment."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "在服务商的运行环境中执行 Python 代码。"
+          }
+        }
+      }
+    },
+    "开启联网搜索后，由 Mistral 提供搜索和来源引用，无需单独配置搜索服务。": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "When web search is enabled, Mistral provides search and source citations without a separate search service."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "开启联网搜索后，由 Mistral 提供搜索和来源引用，无需单独配置搜索服务。"
+          }
+        }
+      }
+    },
+    "联网搜索开启时使用高级新闻搜索，可用性和费用取决于服务商。": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Use premium news search when web search is enabled. Availability and pricing depend on the provider."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "联网搜索开启时使用高级新闻搜索，可用性和费用取决于服务商。"
+          }
+        }
+      }
+    },
+    "高级新闻搜索": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Premium News Search"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "高级新闻搜索"
+          }
+        }
+      }
+    },
     "1 个聊天": {
       "extractionState": "manual",
       "localizations": {
@@ -993,6 +1275,12 @@
             "state": "translated",
             "value": "Claude and Gemini use built-in search. Other providers use Tavily API search; configure a key in Settings."
           }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Claude/Gemini 使用内置搜索；其他服务商通过 Tavily API 搜索（需在设置中配置 Key）"
+          }
         }
       }
     },
@@ -1688,6 +1976,12 @@
             "state": "translated",
             "value": "provider API key credentials"
           }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Provider API Key 密钥 供应商 提供商"
+          }
         }
       }
     },
@@ -1698,6 +1992,12 @@
           "stringUnit": {
             "state": "translated",
             "value": "provider API key credentials image providers"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Provider API Key 密钥 图像服务商 供应商 提供商"
           }
         }
       }
@@ -1869,7 +2169,7 @@
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "供应商"
+            "value": "服务商"
           }
         },
         "en": {
@@ -2527,6 +2827,12 @@
             "state": "translated",
             "value": "Use a separate proxy for this provider"
           }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "为这个服务商单独使用代理"
+          }
         }
       }
     },
@@ -3067,6 +3373,12 @@
             "state": "translated",
             "value": "Shown in provider lists, model lists, and the model picker"
           }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "会显示在服务商列表、模型列表和模型选择器中"
+          }
         }
       }
     },
@@ -3447,6 +3759,12 @@
             "state": "translated",
             "value": "Providers"
           }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "服务商"
+          }
         }
       }
     },
@@ -3458,6 +3776,12 @@
             "state": "translated",
             "value": "Provider Type"
           }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "服务商类型"
+          }
         }
       }
     },
@@ -3468,6 +3792,12 @@
           "stringUnit": {
             "state": "translated",
             "value": "The provider configuration could not be saved safely. The previous avatar was kept. Please try again."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "服务商配置没有安全写入，原头像仍保留。请再试一次。"
           }
         }
       }
@@ -3629,6 +3959,12 @@
           "stringUnit": {
             "state": "translated",
             "value": "Save provider changes?"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "保存对服务商的修改？"
           }
         }
       }
@@ -4419,6 +4755,12 @@
             "state": "translated",
             "value": "In Settings → Providers, choose a preset or add a compatible service and enter your API key."
           }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "前往“设置 → 服务商”，选择预设或添加兼容服务，填写自己的 API Key。"
+          }
         }
       }
     },
@@ -4710,6 +5052,12 @@
           "stringUnit": {
             "state": "translated",
             "value": "When off, the global proxy in Preferences is used. When on, this overrides it for this provider only."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "关闭时跟随偏好设置中的全局代理；打开后仅覆盖这个服务商。"
           }
         }
       }
@@ -5508,6 +5856,12 @@
             "state": "translated",
             "value": "Deleting chats does not remove assistants, lorebooks, or provider settings. This cannot be undone."
           }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "删除聊天窗口不会删除助手、世界书或服务商设置；操作无法撤销。"
+          }
         }
       }
     },
@@ -5595,6 +5949,12 @@
           "stringUnit": {
             "state": "translated",
             "value": "Go to Settings → Providers, choose a preset or add a compatible service, and enter your API key. Keys are stored in Apple Keychain."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "前往“设置 → 服务商”，选择预设或添加兼容服务，填写自己的 API Key。密钥保存在 Apple 钥匙串中。"
           }
         }
       }
@@ -7189,6 +7549,12 @@
             "state": "translated",
             "value": "The image provider API key is empty"
           }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "图像服务商 API Key 为空"
+          }
         }
       }
     },
@@ -7547,6 +7913,12 @@
           "stringUnit": {
             "state": "translated",
             "value": "Show provider in messages"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "在消息中显示服务商"
           }
         }
       }
@@ -8418,6 +8790,12 @@
             "state": "translated",
             "value": "Apply to all providers' model requests (HTTP/HTTPS)"
           }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "对所有服务商的模型请求生效（HTTP/HTTPS）"
+          }
         }
       }
     },
@@ -8862,7 +9240,7 @@
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "展开供应商模型"
+            "value": "展开服务商模型"
           }
         },
         "en": {
@@ -9739,6 +10117,12 @@
           "stringUnit": {
             "state": "translated",
             "value": "When enabled, the assistant uses a separately selected image provider and model. Images appear directly in assistant messages."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "开启后，助手会调用单独选择的图像服务商与模型；图片会直接显示在助手消息里。"
           }
         }
       }
@@ -10737,6 +11121,12 @@
             "state": "translated",
             "value": "Open provider settings"
           }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "打开服务商设置"
+          }
         }
       }
     },
@@ -11033,7 +11423,7 @@
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "折叠供应商模型"
+            "value": "折叠服务商模型"
           }
         },
         "en": {
@@ -11234,6 +11624,12 @@
     "按摘要、标题与对话模型回退": {
       "extractionState": "manual",
       "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "自动选择"
+          }
+        },
         "en": {
           "stringUnit": {
             "state": "translated",
@@ -11421,6 +11817,12 @@
             "state": "translated",
             "value": "The API format follows provider settings. You can enter a model ID manually if the list is unavailable."
           }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "接口格式由服务商设置决定；模型列表不可用时也可以手动填写模型 ID。"
+          }
         }
       }
     },
@@ -11486,6 +11888,12 @@
           "stringUnit": {
             "state": "translated",
             "value": "Provider"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "服务商"
           }
         }
       }
@@ -11739,6 +12147,12 @@
           "stringUnit": {
             "state": "translated",
             "value": "Search Providers"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "搜索服务商"
           }
         }
       }
@@ -12142,6 +12556,12 @@
             "state": "translated",
             "value": "Favorite provider"
           }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "收藏服务商"
+          }
         }
       }
     },
@@ -12163,6 +12583,12 @@
           "stringUnit": {
             "state": "translated",
             "value": "Favorite providers"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "收藏的服务商"
           }
         }
       }
@@ -12970,6 +13396,12 @@
           "stringUnit": {
             "state": "translated",
             "value": "Unable to save provider"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "无法保存服务商"
           }
         }
       }
@@ -14748,6 +15180,12 @@
           "stringUnit": {
             "state": "translated",
             "value": "Original provider not found"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "未找到原服务商"
           }
         }
       }
@@ -17429,6 +17867,12 @@
             "state": "translated",
             "value": "Tap “Add from list” to add models from the provider catalog, or enter a model ID manually."
           }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "点下方“从列表添加”从服务商目录添加，或手动输入模型 ID"
+          }
         }
       }
     },
@@ -18175,6 +18619,12 @@
           "stringUnit": {
             "state": "translated",
             "value": "Changes will be kept in the provider draft. Save the provider to finish."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "确认后会保留到服务商草稿，最后请保存服务商。"
           }
         }
       }
@@ -20042,6 +20492,12 @@
     "自动回退": {
       "extractionState": "manual",
       "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "自动选择"
+          }
+        },
         "en": {
           "stringUnit": {
             "state": "translated",
@@ -21251,6 +21707,12 @@
             "state": "translated",
             "value": "Enable image generation in provider settings and enter the corresponding API key first."
           }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "请先在服务商设置里启用图像生成接口，并填写对应 API Key。"
+          }
         }
       }
     },
@@ -22210,6 +22672,12 @@
             "state": "translated",
             "value": "Enter the full model ID used by the provider."
           }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "输入服务商使用的完整模型 ID。"
+          }
         }
       }
     },
@@ -22706,6 +23174,12 @@
             "state": "translated",
             "value": "No image providers available"
           }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "还没有可用的图像服务商"
+          }
         }
       }
     },
@@ -22849,6 +23323,12 @@
             "state": "translated",
             "value": "This provider does not support the image generation API"
           }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "这个服务商暂不支持图像生成接口"
+          }
         }
       }
     },
@@ -22947,6 +23427,12 @@
           "stringUnit": {
             "state": "translated",
             "value": "These providers are used for app search, and their configuration is shared by all assistants. Model built-in search is handled by the model provider."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "这些服务商用于应用搜索服务，配置由所有助手共用。模型内置搜索由模型服务商提供。"
           }
         }
       }
@@ -25013,6 +25499,12 @@
             "state": "translated",
             "value": "Selected image model: the assistant prepares a prompt and calls your chosen provider and model. Current model capability: uses native image output, or OpenAI’s hosted image tool. These additional generation routes are mutually exclusive."
           }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "指定生图模型：助手整理画图需求，再调用你选的服务商和模型。当前模型能力：使用当前聊天模型的原生图片输出；OpenAI 则调用其官方生图工具。两种额外生图路径不会同时开启。"
+          }
         }
       }
     },
@@ -25699,6 +26191,76 @@
           "stringUnit": {
             "state": "translated",
             "value": "Choose the chat model in Settings → Default Models. Title, summary, and compression models can be set separately or follow the current conversation."
+          }
+        }
+      }
+    },
+    "MCP 协议版本暂不支持": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "This MCP protocol version is not supported yet"
+          }
+        }
+      }
+    },
+    "此 MCP 服务器没有提供工具": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "This MCP server does not provide tools"
+          }
+        }
+      }
+    },
+    "MCP 工具列表分页异常，请检查服务器": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Invalid MCP tool pagination. Check the server."
+          }
+        }
+      }
+    },
+    "MCP 响应过大，已停止读取": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "The MCP response is too large. Reading stopped."
+          }
+        }
+      }
+    },
+    "MCP SSE 消息地址无效或与服务器来源不同": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "The MCP SSE message endpoint is invalid or has a different origin."
+          }
+        }
+      }
+    },
+    "支持 Streamable HTTP 和传统 SSE。连接后同步可用工具。": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Supports Streamable HTTP and legacy SSE. Connect to sync available tools."
+          }
+        }
+      }
+    },
+    "MCP 工具需要额外交互，当前暂不支持": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "This MCP tool requires an additional interaction that is not supported yet."
           }
         }
       }

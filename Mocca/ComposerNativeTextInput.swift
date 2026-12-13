@@ -169,8 +169,9 @@ struct ComposerSendOrigin: Equatable, Sendable {
 final class ComposerSendSource {
     weak var input: ComposerInputTextView?
 
-    func snapshot(for identity: ComposerInputIdentity) -> ComposerSendOrigin? {
-        guard let input, input.identity == identity, input.permitsSendOriginSnapshot,
+    func snapshot(for identity: ComposerInputIdentity, readsFromStart: Bool = false) -> ComposerSendOrigin? {
+        guard let input, input.identity == identity, !input.isRetired,
+              readsFromStart || input.permitsSendOriginSnapshot,
               let window = input.window else { return nil }
         // Align the new bubble's text with the visible editor text. The bubble
         // already supplies 12 points of vertical text padding.
@@ -180,6 +181,49 @@ final class ComposerSendSource {
         guard top.isFinite else { return nil }
         return ComposerSendOrigin(windowID: ObjectIdentifier(window), bubbleTop: top)
     }
+}
+
+// Observes contact for the iOS 17 press effect while UIKit owns text editing gestures.
+private final class LegacyEditorContactObserver: UIGestureRecognizer {
+    var onChange: ((Bool) -> Void)?
+    private var origin: CGPoint?
+
+    override func touchesBegan(_ touches: Set<UITouch>, with event: UIEvent) {
+        guard origin == nil, touches.count == 1, let touch = touches.first else {
+            finishContact()
+            return
+        }
+        origin = touch.location(in: view?.window)
+        onChange?(true)
+    }
+
+    override func touchesMoved(_ touches: Set<UITouch>, with event: UIEvent) {
+        guard let origin, let position = touches.first?.location(in: view?.window) else { return }
+        // Match the SwiftUI long press's default travel tolerance.
+        if hypot(position.x - origin.x, position.y - origin.y) > 10 { finishContact() }
+    }
+
+    override func touchesEnded(_ touches: Set<UITouch>, with event: UIEvent) { finishContact() }
+    override func touchesCancelled(_ touches: Set<UITouch>, with event: UIEvent) { finishContact() }
+
+    override func reset() {
+        super.reset()
+        releaseContact()
+    }
+
+    private func finishContact() {
+        releaseContact()
+        state = .failed
+    }
+
+    private func releaseContact() {
+        guard origin != nil else { return }
+        origin = nil
+        onChange?(false)
+    }
+
+    override func canPrevent(_ other: UIGestureRecognizer) -> Bool { false }
+    override func canBePrevented(by other: UIGestureRecognizer) -> Bool { false }
 }
 
 struct ComposerNativeTextInput: UIViewRepresentable {
@@ -196,6 +240,7 @@ struct ComposerNativeTextInput: UIViewRepresentable {
     var onMeasuredHeight: (CGFloat) -> Void = { _ in }
     var currentText: (() -> String)? = nil
     var sendSource: ComposerSendSource? = nil
+    var onLegacyPressChange: ((Bool) -> Void)? = nil
 
     func makeCoordinator() -> Coordinator {
         Coordinator(parent: self)
@@ -205,6 +250,16 @@ struct ComposerNativeTextInput: UIViewRepresentable {
         let view = ComposerInputTextView(identity: identity)
         view.delegate = context.coordinator
         view.pasteDelegate = context.coordinator
+        if #unavailable(iOS 18.0) {
+            let contact = LegacyEditorContactObserver(target: nil, action: nil)
+            contact.cancelsTouchesInView = false
+            contact.delaysTouchesBegan = false
+            contact.delaysTouchesEnded = false
+            contact.onChange = { [weak coordinator = context.coordinator] pressed in
+                coordinator?.parent.onLegacyPressChange?(pressed)
+            }
+            view.addGestureRecognizer(contact)
+        }
         view.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
         view.setContentCompressionResistancePriority(.defaultLow, for: .vertical)
         configure(view, coordinator: context.coordinator)
@@ -382,12 +437,7 @@ final class ComposerInputTextView: UITextView {
 
     init(identity: ComposerInputIdentity) {
         self.identity = identity
-        let storage = NSTextStorage()
-        let manager = NSLayoutManager()
-        let container = NSTextContainer(size: CGSize(width: 0, height: CGFloat.greatestFiniteMagnitude))
-        storage.addLayoutManager(manager)
-        manager.addTextContainer(container)
-        super.init(frame: .zero, textContainer: container)
+        super.init(frame: .zero, textContainer: nil)
         backgroundColor = .clear
         font = .systemFont(ofSize: 17)
         textColor = .label
@@ -541,17 +591,15 @@ final class ComposerInputTextView: UITextView {
     // content grows. Deleting an overflow line clamps the offset inside
     // setContentSize without updating that memory, so the next new line jumps
     // back to the stale position and skips UIKit's own caret-reveal slide.
-    // Re-record only after such a shrink clamp; typing never takes this path.
     private var contentSizeUpdateDepth = 0
-    private var contentSizeClampedOffset = false
+    private var pendingScrollClamp: (contentHeight: CGFloat, offsetY: CGFloat, previousOffsetY: CGFloat)?
     private var scrollPositionRefreshScheduled = false
 
     override var contentSize: CGSize {
         willSet { contentSizeUpdateDepth += 1 }
         didSet {
             contentSizeUpdateDepth -= 1
-            guard contentSizeUpdateDepth == 0, contentSizeClampedOffset else { return }
-            contentSizeClampedOffset = false
+            guard contentSizeUpdateDepth == 0, pendingScrollClamp != nil else { return }
             scheduleScrollPositionRefresh()
         }
     }
@@ -559,7 +607,7 @@ final class ComposerInputTextView: UITextView {
     override var contentOffset: CGPoint {
         didSet {
             if contentSizeUpdateDepth > 0, contentOffset.y < oldValue.y - 0.5 {
-                contentSizeClampedOffset = true
+                pendingScrollClamp = (contentSize.height, contentOffset.y, oldValue.y)
             }
         }
     }
@@ -570,9 +618,22 @@ final class ComposerInputTextView: UITextView {
         DispatchQueue.main.async { [weak self] in
             guard let self else { return }
             self.scrollPositionRefreshScheduled = false
+            guard let clamp = self.pendingScrollClamp else { return }
+            self.pendingScrollClamp = nil
             guard !self.isRetired, self.window != nil,
                   !self.isTracking, !self.isDragging, !self.isDecelerating else { return }
             let offset = self.contentOffset
+            let clampStillApplies = self.contentSize.height <= clamp.contentHeight + 0.5
+                && abs(offset.y - clamp.offsetY) <= 0.5
+            // Removing marked text from a wrapped paragraph can reflow it twice.
+            // After a real line deletion the final bottom is still above the old
+            // scroll position. A caret partway through revealing a new line is
+            // short of that bottom and must keep its native animation.
+            let insets = self.adjustedContentInset
+            let bottom = max(-insets.top, self.contentSize.height - self.bounds.height + insets.bottom)
+            let settledAtLowerOffset = bottom < clamp.previousOffsetY - 0.5
+                && abs(offset.y - bottom) <= 0.5
+            guard clampStillApplies || settledAtLowerOffset else { return }
             // The public setter records the position. Both assignments land
             // in the same turn, so the half-point step is never rendered.
             UIView.performWithoutAnimation {
@@ -836,6 +897,7 @@ final class ComposerInputTextView: UITextView {
         observedText = ""
         delegate = previousDelegate
         self.identity = identity
+        pendingScrollClamp = nil
         invalidateTextMeasurement()
         lastMeasuredHeight = nil
         pendingHeightMeasurement = nil

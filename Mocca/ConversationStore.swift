@@ -2553,7 +2553,11 @@ final class ConversationRecordDatabase {
 
     func load() throws -> ConversationStore.LoadResult {
         missingHead = false
-        do { return try loadLocal() }
+        do {
+            let result = try loadLocal()
+            replacementRequired = false
+            return result
+        }
         catch {
             if isReplica { throw error }
             let missingMigratedPrimary: Bool
@@ -2575,6 +2579,8 @@ final class ConversationRecordDatabase {
             // not silently cascade to an even older backup of the backup.
             let result = try backup.loadLocal()
             guard case .loaded(let value) = result else { throw error }
+            // The damaged file may be replaced before the next save or reload.
+            closeConnection()
             committed = value
             committedIndex = backup.committedIndex
             replacementRequired = true
@@ -2682,15 +2688,17 @@ final class ConversationRecordDatabase {
     private func readCurrentSnapshot() throws -> (head: Generation, snapshot: ConversationSnapshot, index: SnapshotIndex)? {
         // Pin the head and all its records together. A recovery check must inspect
         // that same generation even if another connection is waiting to write.
-        try withReadTransaction {
-            guard let head = try readGeneration(0) else { return nil }
-            do {
-                let decoded = try decodeSnapshot(head)
-                return (head, decoded.snapshot, decoded.index)
-            } catch {
-                if mayRecover(error) { try rejectNewerRecordSchemas(through: head.id) }
-                throw error
-            }
+        try withReadTransaction { try decodeCurrentHead() }
+    }
+
+    private func decodeCurrentHead() throws -> (head: Generation, snapshot: ConversationSnapshot, index: SnapshotIndex)? {
+        guard let head = try readGeneration(0) else { return nil }
+        do {
+            let decoded = try decodeSnapshot(head)
+            return (head, decoded.snapshot, decoded.index)
+        } catch {
+            if mayRecover(error) { try rejectNewerRecordSchemas(through: head.id) }
+            throw error
         }
     }
 
@@ -2793,6 +2801,97 @@ final class ConversationRecordDatabase {
         return error is DecodingError
     }
 
+    private func closeConnection() {
+        if let connection {
+            sqlite3_close(connection)
+            self.connection = nil
+        }
+    }
+
+    /// Recheck the live path, not the original SQLite handle (which may now
+    /// refer to a quarantined inode). Never interpret I/O, busy or future-format
+    /// errors as evidence of damage.
+    private func replaceDamagedPrimary(at source: URL, with replacement: URL) throws {
+        let probe = try ConversationRecordDatabase(directory: directory, fileManager: fileManager)
+        var handle: OpaquePointer?
+        let rc = sqlite3_open_v2(source.path, &handle, SQLITE_OPEN_READWRITE | SQLITE_OPEN_FULLMUTEX, nil)
+        probe.connection = handle
+        try probe.check(rc)
+        defer { if sqlite3_get_autocommit(handle) == 0 { try? probe.execute("ROLLBACK") } }
+        do {
+            // A usable SQLite file stays locked through the replacement. A file
+            // with a destroyed header cannot accept ordinary SQLite writes.
+            try probe.execute("BEGIN EXCLUSIVE")
+            let version = try probe.statement("PRAGMA user_version")
+            defer { sqlite3_finalize(version) }
+            try probe.check(sqlite3_step(version))
+            let schema = sqlite3_column_int(version, 0)
+            guard schema <= 1 else { throw ConversationStoreError.unsupportedSchemaVersion(Int(schema) + 1000) }
+            guard try probe.decodeCurrentHead() == nil, hasExactLegacyGuard(requireProtection: false) else {
+                throw ConversationStoreError.storedGenerationChanged
+            }
+        } catch where mayRecover(error) {
+            // Same class of corruption accepted by load(); the replica is locked.
+        }
+
+        let journal = directory.appendingPathComponent("conversations_records.sqlite-journal")
+        let rejectedJournal = directory.appendingPathComponent("conversations_records.rejected.sqlite-journal")
+        var journalOwner: NSNumber?
+        if fileManager.fileExists(atPath: journal.path) {
+            guard let inode = try fileManager.attributesOfItem(atPath: source.path)[.systemFileNumber] as? NSNumber else {
+                throw ConversationStoreError.stagedWriteMismatch
+            }
+            journalOwner = inode
+            if fileManager.fileExists(atPath: rejectedJournal.path) { try fileManager.removeItem(at: rejectedJournal) }
+            try fileManager.moveItem(at: journal, to: rejectedJournal)
+        }
+        do {
+            _ = try fileManager.replaceItemAt(source, withItemAt: replacement,
+                                              backupItemName: "conversations_records.rejected.sqlite",
+                                              options: [.usingNewMetadataOnly, .withoutDeletingBackupItem])
+        } catch {
+            // A failed replacement can leave the original in quarantine. Its
+            // journal may only go back next to that same database file.
+            if let journalOwner, let live = try? fileManager.attributesOfItem(atPath: source.path),
+               live[.systemFileNumber] as? NSNumber == journalOwner {
+                try fileManager.moveItem(at: rejectedJournal, to: journal)
+            }
+            throw error
+        }
+    }
+
+    private func promoteRecoveredPrimary(_ recovered: ConversationSnapshot) throws {
+        // The independent backup survives primary replacement. Its existing
+        // SQLite write lock serializes promotions across processes. Release it
+        // before the ordinary save takes the normal primary → backup locks.
+        let backup = try previousStore()
+        try backup.execute("BEGIN IMMEDIATE")
+        defer { try? backup.execute("ROLLBACK") } // no backup rows are changed here
+        guard let head = try backup.readGeneration(0), head.id == backup.generation,
+              head.lineage == nil || head.lineage == backup.lineage else {
+            throw ConversationStoreError.storedGenerationChanged
+        }
+        let source = directory.appendingPathComponent("conversations_records.sqlite")
+
+        // Finish a new database before disturbing the damaged file. A failed
+        // seed leaves both the primary and this instance's fallback usable.
+        // The replica lock gives this directory one owner. A later attempt
+        // reclaims an incomplete seed left by process termination.
+        let scratch = directory.appendingPathComponent(".recovery-staging", isDirectory: true)
+        if fileManager.fileExists(atPath: scratch.path) { try fileManager.removeItem(at: scratch) }
+        defer { try? fileManager.removeItem(at: scratch) }
+        let staged = try ConversationRecordDatabase(directory: scratch, fileManager: fileManager)
+        try staged.write(recovered, authorizedReduction: true, importing: true)
+        staged.closeConnection()
+
+        try replaceDamagedPrimary(at: source, with: scratch.appendingPathComponent(source.lastPathComponent))
+        committed = staged.committed
+        committedIndex = staged.committedIndex
+        generation = staged.generation
+        lineage = staged.lineage
+        replacementRequired = false
+    }
+
     @discardableResult
     func save(_ snapshot: ConversationSnapshot, authorizedReduction: Bool,
               validatingIdentity: ((ConversationSaveIdentity) throws -> Void)? = nil) throws -> ConversationSaveIdentity {
@@ -2805,26 +2904,7 @@ final class ConversationRecordDatabase {
         try validatingIdentity?(identity)
         if !didLoad { _ = try load() }
         if replacementRequired, let recovered = committed {
-            if let connection { sqlite3_close(connection); self.connection = nil }
-            let source = directory.appendingPathComponent("conversations_records.sqlite")
-            let rejected = directory.appendingPathComponent("conversations_records.rejected.sqlite")
-            if fileManager.fileExists(atPath: source.path) {
-                if fileManager.fileExists(atPath: rejected.path) { try fileManager.removeItem(at: rejected) }
-                try fileManager.moveItem(at: source, to: rejected)
-            }
-            // SQLite is closed; any remaining rollback journal belongs to the
-            // rejected database, never to the new file.
-            let journal = directory.appendingPathComponent("conversations_records.sqlite-journal")
-            if fileManager.fileExists(atPath: journal.path) {
-                let rejectedJournal = directory.appendingPathComponent("conversations_records.rejected.sqlite-journal")
-                if fileManager.fileExists(atPath: rejectedJournal.path) { try fileManager.removeItem(at: rejectedJournal) }
-                try fileManager.moveItem(at: journal, to: rejectedJournal)
-            }
-            committed = nil; committedIndex = nil; generation = 0; lineage = UUID()
-            try write(recovered, authorizedReduction: true, importing: true)
-            replacementRequired = false
-            var normalized = recovered
-            normalizeLoaded(&normalized)
+            try promoteRecoveredPrimary(recovered)
         }
         try write(snapshot, authorizedReduction: authorizedReduction, importing: false,
                   preparedIndex: preparedIndex)

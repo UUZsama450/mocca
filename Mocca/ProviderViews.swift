@@ -143,15 +143,8 @@ struct ProviderSettingsView: View {
             } label: {
                 HStack(spacing: 12) {
                     ProviderGlyph(provider: provider)
-                    VStack(alignment: .leading, spacing: 3) {
-                        Text(provider.name)
-                            .foregroundStyle(.primary)
-                            .lineLimit(1)
-                        Text(provider.baseURL)
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-                            .lineLimit(1)
-                    }
+                    SettingsRowText(title: provider.name, detail: provider.baseURL)
+                        .lineLimit(1)
                 }
                 .contentShape(Rectangle())
             }
@@ -535,6 +528,7 @@ struct ProviderEditorView: View {
                             .tag(type)
                     }
                 }
+                .settingsMenuPickerStyle()
                 TextField(L10n.lookup("分组（可选）"), text: $configuration.group)
                 Toggle(L10n.lookup("是否启用"), isOn: $configuration.enabled)
 
@@ -559,6 +553,7 @@ struct ProviderEditorView: View {
                                 Text(L10n.lookup(ttl.title)).tag(ttl)
                             }
                         }
+                        .settingsMenuPickerStyle()
                     }
                 }
 
@@ -584,6 +579,7 @@ struct ProviderEditorView: View {
                             Text(L10n.lookup(tier.title)).tag(tier)
                         }
                     }
+                    .settingsMenuPickerStyle()
                     .accessibilityIdentifier("provider.openai.serviceTier")
                     Picker(L10n.lookup("提示缓存"), selection: $configuration.openAICacheRetention) {
                         ForEach(OpenAICacheRetention.allCases) { retention in
@@ -591,6 +587,7 @@ struct ProviderEditorView: View {
                                 .disabled(retention == .minimum12Hours && !configuration.useResponsesAPI)
                         }
                     }
+                    .settingsMenuPickerStyle()
                     .accessibilityIdentifier("provider.openai.cacheRetention")
                 } header: {
                     HStack(spacing: 5) {
@@ -617,7 +614,7 @@ struct ProviderEditorView: View {
                     .textInputAutocapitalization(.never)
                     .autocorrectionDisabled()
                     .keyboardType(.URL)
-                if configuration.type == .openAI && !configuration.useResponsesAPI {
+                if configuration.type == .mistral || (configuration.type == .openAI && !configuration.useResponsesAPI) {
                     TextField(L10n.lookup("API 路径"), text: $configuration.chatPath)
                         .textInputAutocapitalization(.never)
                         .autocorrectionDisabled()
@@ -630,6 +627,7 @@ struct ProviderEditorView: View {
                         Text(L10n.lookup(mode.title)).tag(mode)
                     }
                 }
+                .settingsMenuPickerStyle()
             } header: {
                 HStack(spacing: 5) {
                     Text(L10n.lookup("图像生成"))
@@ -666,19 +664,16 @@ struct ProviderEditorView: View {
         valuePlaceholder: String
     ) -> some View {
         Section {
-            ForEach(fields) { $field in
+            deletableDraftRows(fields) { field in
                 HStack(spacing: 8) {
-                    TextField(namePlaceholder, text: $field.name)
+                    TextField(namePlaceholder, text: field.name)
                         .textInputAutocapitalization(.never)
                         .autocorrectionDisabled()
                     Divider()
-                    TextField(valuePlaceholder, text: $field.value)
+                    TextField(valuePlaceholder, text: field.value)
                         .textInputAutocapitalization(.never)
                         .autocorrectionDisabled()
                 }
-            }
-            .onDelete { offsets in
-                fields.wrappedValue.remove(atOffsets: offsets)
             }
             Button {
                 fields.wrappedValue.append(KeyValueField())
@@ -864,7 +859,7 @@ private struct ProviderIconPickerView: View {
 
             Section {
                 LazyVGrid(columns: columns, spacing: 10) {
-                    ForEach(ProviderBrandIcon.selectableCases) { icon in
+                    ForEach(ProviderBrandIcon.avatarPickerCases) { icon in
                         Button {
                             selection = icon
                             customAvatar = nil
@@ -1020,18 +1015,17 @@ private struct ProviderMultiKeyView: View {
                         description: Text(L10n.lookup("添加后，每次请求会从已启用的 Key 中随机选择"))
                     )
                 }
-                ForEach($apiKeys) { $item in
+                deletableDraftRows($apiKeys) { item in
                     VStack(alignment: .leading, spacing: 10) {
                         HStack {
-                            TextField(L10n.lookup("备注名称"), text: $item.name)
-                            Toggle(L10n.lookup("启用"), isOn: $item.enabled)
+                            TextField(L10n.lookup("备注名称"), text: item.name)
+                            Toggle(L10n.lookup("启用"), isOn: item.enabled)
                                 .labelsHidden()
                         }
-                        APIKeyField(text: $item.key)
+                        APIKeyField(text: item.key)
                     }
                     .padding(.vertical, 4)
                 }
-                .onDelete { apiKeys.remove(atOffsets: $0) }
             } footer: {
                 Text(L10n.lookup("请求会在已启用且非空的 Key 中随机选择；Key 会存入系统钥匙串。"))
             }
@@ -2905,6 +2899,7 @@ private struct ModelConfigurationEditorSheet: View {
     @State private var customHeaders: [KeyValueField]
     @State private var customBody: [KeyValueField]
     @State private var enabledBuiltInTools: Set<ModelBuiltInTool>
+    @State private var mistralPremiumSearch: Bool
     @State private var openAICacheRetentionOverride: OpenAICacheRetention?
     @State private var isLeaveConfirmationPresented = false
     @State private var isSaveErrorPresented = false
@@ -2926,6 +2921,7 @@ private struct ModelConfigurationEditorSheet: View {
         _customHeaders = State(initialValue: item.model.customHeaders)
         _customBody = State(initialValue: item.model.customBody)
         _enabledBuiltInTools = State(initialValue: Set(item.model.builtInTools))
+        _mistralPremiumSearch = State(initialValue: item.model.mistralPremiumSearch)
         _openAICacheRetentionOverride = State(initialValue: item.model.openAICacheRetentionOverride)
     }
 
@@ -3167,8 +3163,7 @@ private struct ModelConfigurationEditorSheet: View {
                             }
                         }
                         .labelsHidden()
-                        .pickerStyle(.menu)
-                        .tint(themeAction)
+                        .settingsMenuPickerStyle()
                         .lineLimit(1)
                         .minimumScaleFactor(0.8)
                         .accessibilityIdentifier("modelEditor.cache")
@@ -3276,17 +3271,33 @@ private struct ModelConfigurationEditorSheet: View {
 
     private var builtInTools: some View {
         VStack(alignment: .leading, spacing: 16) {
-            fieldLabel("OpenAI Responses API")
-            Text(supportsOfficialOpenAIResponses
+            fieldLabel(usesMistralAPI ? "Mistral 内置工具" : "OpenAI Responses API")
+            Text(usesMistralAPI
+                 ? L10n.lookup("开启联网搜索后，由 Mistral 提供搜索和来源引用，无需单独配置搜索服务。")
+                 : supportsOfficialOpenAIResponses
                  ? L10n.lookup("启用后，这个模型会使用 OpenAI 官方 Responses API。")
                  : L10n.lookup("内置工具仅支持 api.openai.com 的 OpenAI 官方接口。"))
                 .font(.system(size: 14))
                 .foregroundStyle(.secondary)
                 .fixedSize(horizontal: false, vertical: true)
 
-            Text(L10n.lookup("支持生图的模型可直接生成图片；如需使用其他生图模型，可在助手设置中单独指定。"))
+            if usesMistralAPI {
+                Toggle(isOn: $mistralPremiumSearch) {
+                    VStack(alignment: .leading, spacing: 3) {
+                        Text(L10n.lookup("高级新闻搜索"))
+                        Text(L10n.lookup("联网搜索开启时使用高级新闻搜索，可用性和费用取决于服务商。"))
+                            .font(.caption).foregroundStyle(.secondary)
+                    }
+                }
+                .tint(editorSwitchTint)
+                .padding(16)
+                .background(editFieldBackground)
+                .accessibilityIdentifier("modelEditor.mistralPremiumSearch")
+            } else {
+                Text(L10n.lookup("支持生图的模型可直接生成图片；如需使用其他生图模型，可在助手设置中单独指定。"))
                 .font(.footnote)
                 .foregroundStyle(.secondary)
+            }
             ForEach(ModelBuiltInTool.allCases.filter { $0 != .imageGeneration }) { tool in
                 builtInToolSwitch(tool)
             }
@@ -3300,7 +3311,8 @@ private struct ModelConfigurationEditorSheet: View {
                     Text(L10n.lookup(tool.title))
                         .font(.system(size: 17, weight: .semibold))
                         .foregroundStyle(.primary)
-                    Text(L10n.lookup(tool.subtitle))
+                    Text(L10n.lookup(usesMistralAPI && tool == .codeInterpreter
+                                     ? "在服务商的运行环境中执行 Python 代码。" : tool.subtitle))
                         .font(.caption)
                         .foregroundStyle(.secondary)
                 }
@@ -3311,8 +3323,8 @@ private struct ModelConfigurationEditorSheet: View {
             }
         }
         .tint(editorSwitchTint)
-        .disabled(!supportsOfficialOpenAIResponses)
-        .opacity(supportsOfficialOpenAIResponses ? 1 : 0.5)
+        .disabled(!supportsOfficialOpenAIResponses && !usesMistralAPI)
+        .opacity(supportsOfficialOpenAIResponses || usesMistralAPI ? 1 : 0.5)
         .padding(.horizontal, 16)
         .frame(minHeight: 70)
         .background(editFieldBackground)
@@ -3400,6 +3412,8 @@ private struct ModelConfigurationEditorSheet: View {
               let host = URL(string: item.provider.baseURL)?.host?.lowercased() else { return false }
         return host == "api.openai.com"
     }
+
+    private var usesMistralAPI: Bool { MistralRequestPolicy.supportsNativeAPI(item.provider) }
 
     private func builtInToolBinding(_ tool: ModelBuiltInTool) -> Binding<Bool> {
         Binding(
@@ -3644,6 +3658,7 @@ private struct ModelConfigurationEditorSheet: View {
         updated.customHeaders = cleaned(customHeaders)
         updated.customBody = cleaned(customBody)
         updated.builtInTools = ModelBuiltInTool.allCases.filter { enabledBuiltInTools.contains($0) }
+        updated.mistralPremiumSearch = mistralPremiumSearch
         updated.openAICacheRetentionOverride = openAICacheRetentionOverride
         if let onSave {
             guard onSave(updated) else {
@@ -3674,6 +3689,7 @@ private struct ModelConfigurationEditorSheet: View {
                 || customHeaders != item.model.customHeaders
                 || customBody != item.model.customBody
                 || enabledBuiltInTools != Set(item.model.builtInTools)
+                || mistralPremiumSearch != item.model.mistralPremiumSearch
                 || openAICacheRetentionOverride != item.model.openAICacheRetentionOverride
         )
     }

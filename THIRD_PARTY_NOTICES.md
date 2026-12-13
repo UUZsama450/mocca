@@ -53,8 +53,17 @@ Mocca 可以按用户操作加载远程图片或字体。远程内容仍受其�
 
 ## 数学公式显示（1.0.6）
 
-- [SwiftMath](https://github.com/mgriebling/SwiftMath)：固定 1.7.3，用于本地数学公式排版，采用 MIT 许可证。
+- [SwiftMath](https://github.com/mgriebling/SwiftMath)：固定 1.8.0，用于本地数学公式排版，采用 MIT 许可证。
 - 版权与许可证原文保留在 [Mocca/SwiftMath-LICENSE.txt](Mocca/SwiftMath-LICENSE.txt)，并作为应用资源随包分发；固定版本见 `Package.resolved`。
+
+## Markdown 解析（1.0.14）
+
+- [Swift Markdown](https://github.com/swiftlang/swift-markdown) 0.9.0 用于解析 Markdown 文档。[许可证](docs/licenses/swift-markdown-LICENSE.txt) · [上游声明](docs/licenses/swift-markdown-NOTICE.txt)
+- [swift-cmark](https://github.com/swiftlang/swift-cmark) 0.9.0 是 Swift Markdown 使用的解析库。[许可与版权声明](docs/licenses/swift-cmark-COPYING.txt)
+
+## Mistral 标识（1.0.14）
+
+[服务商图标](Mocca/Assets.xcassets/ProviderMistral.imageset/mistral-color.svg) 来自 [Mistral 品牌素材](https://mistral.ai/brand/)，用于标识服务商。相关商标归原权利人所有。
 
 ## ZIPFoundation 0.9.20
 

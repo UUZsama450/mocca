@@ -395,15 +395,20 @@ private struct WorldBookKeywordChip: View {
 }
 
 private struct WorldBookEntryEditorView: View {
+    private struct Keyword: Identifiable {
+        let id = UUID()
+        let text: String
+    }
+
     @Environment(\.dismiss) private var dismiss
     @State private var entry: WorldBookEntry
-    @State private var keywords: [String]
+    @State private var keywords: [Keyword]
     @State private var keywordDraft = ""
     let onSave: (WorldBookEntry) -> Void
 
     init(entry: WorldBookEntry, onSave: @escaping (WorldBookEntry) -> Void) {
         _entry = State(initialValue: entry)
-        _keywords = State(initialValue: Self.splitKeywords(entry.keywords.joined(separator: ",")))
+        _keywords = State(initialValue: Self.splitKeywords(entry.keywords.joined(separator: ",")).map { Keyword(text: $0) })
         self.onSave = onSave
     }
 
@@ -421,9 +426,9 @@ private struct WorldBookEntryEditorView: View {
                         VStack(alignment: .leading, spacing: 12) {
                             if !keywords.isEmpty {
                                 WorldBookKeywordFlowLayout(horizontalSpacing: 8, verticalSpacing: 8) {
-                                    ForEach(Array(keywords.enumerated()), id: \.offset) { index, keyword in
-                                        WorldBookKeywordChip(keyword: keyword) {
-                                            removeKeyword(at: index)
+                                    ForEach(keywords) { keyword in
+                                        WorldBookKeywordChip(keyword: keyword.text) {
+                                            keywords.removeAll { $0.id == keyword.id }
                                         }
                                     }
                                 }
@@ -476,6 +481,7 @@ private struct WorldBookEntryEditorView: View {
                             Text(L10n.lookup(position.title)).tag(position)
                         }
                     }
+                    .settingsMenuPickerStyle()
                     if entry.position == .atDepth {
                         Stepper(L10n.format("深度 %@", [String(describing: entry.injectDepth)]), value: $entry.injectDepth, in: 1...50)
                     }
@@ -486,6 +492,7 @@ private struct WorldBookEntryEditorView: View {
                                 Text(L10n.lookup(role.title)).tag(role)
                             }
                         }
+                        .settingsMenuPickerStyle()
                     }
                     Stepper(L10n.format("优先级 %@", [String(describing: entry.priority)]), value: $entry.priority, in: -100...100)
                 }
@@ -520,7 +527,7 @@ private struct WorldBookEntryEditorView: View {
     }
 
     private var keywordsForSaving: [String] {
-        var result = keywords
+        var result = keywords.map(\.text)
         for keyword in Self.splitKeywords(keywordDraft) where !result.contains(keyword) {
             result.append(keyword)
         }
@@ -530,15 +537,10 @@ private struct WorldBookEntryEditorView: View {
     private func addKeywordDraft() {
         let additions = Self.splitKeywords(keywordDraft)
         guard !additions.isEmpty else { return }
-        for keyword in additions where !keywords.contains(keyword) {
-            keywords.append(keyword)
+        for keyword in additions where !keywords.contains(where: { $0.text == keyword }) {
+            keywords.append(Keyword(text: keyword))
         }
         keywordDraft = ""
-    }
-
-    private func removeKeyword(at index: Int) {
-        guard keywords.indices.contains(index) else { return }
-        keywords.remove(at: index)
     }
 
     private static func splitKeywords(_ text: String) -> [String] {

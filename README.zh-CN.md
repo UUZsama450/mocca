@@ -9,7 +9,7 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/UUZsama450/mocca/releases/tag/v1.0.11">最新版本</a> · <a href="CHANGELOG.md">更新说明</a>
+  <a href="https://github.com/UUZsama450/mocca/releases/tag/v1.0.14">最新版本</a> · <a href="CHANGELOG.md">更新说明</a>
 </p>
 
 <p align="center">
@@ -30,7 +30,8 @@
 - **选择自己的服务商和模型：** 配置 AI 服务，在对话中切换模型。
 - **有上下文的聊天：** 流式回复、助手、群聊，以及助手按标题或消息内容查找历史对话。
 - **不只有文字：** ZIP 压缩包、PDF 文字与页面图片、DOCX 正文与内嵌图片、可配置的 OCR、支持模型的图片回复及语音服务。详见[文档读取说明](docs/DOCUMENT_ATTACHMENTS.md)。
-- **按需使用工具：** 配置网页搜索与工具服务，扩展聊天能力。
+- 流式显示 **Markdown、表格和公式**，可在聊天中预览 PDF、Word、文本和 ZIP 附件。
+- 在回复里查看**搜索、记忆更新和图片生成进度**。支持的 Mistral 模型还可使用网页搜索和代码执行。
 - **本地管理记录：** 聊天存储在设备上，可查看存储占用、管理本机备份，支持备份、恢复及旧版备份的兼容导入。
 - **调整使用习惯：** 外观、字体、头像，以及中文和英文界面。
 
@@ -46,7 +47,7 @@ Mocca 不附带 API Key 或第三方服务额度。模型能力、服务可用�
 
 ## 下载说明
 
-`main` 分支的源码对应 **1.0.11（5396）**，支持 iPhone 和 iPad。[源码校验清单](docs/SOURCE_5396_SHA256.json) · [编译说明](docs/BUILD_CONFIGURATION.md)。[App Store 版本](https://apps.apple.com/us/app/mocca-ai-chat/id6807043522)单独审核和发布。[1.0.5（5237）](docs/RELEASE_1.0.5_5237.md) 提供需要自行签名的旧版 IPA 预览包。
+`main` 分支的源码对应 **1.0.14（5470）**，支持 iPhone 和 iPad。[源码校验清单](docs/SOURCE_5470_SHA256.json) · [编译说明](docs/BUILD_CONFIGURATION.md)。[App Store 版本](https://apps.apple.com/us/app/mocca-ai-chat/id6807043522)单独审核和发布。[1.0.5（5237）](docs/RELEASE_1.0.5_5237.md) 提供需要自行签名的旧版 IPA 预览包。
 
 
 ## 本地构建

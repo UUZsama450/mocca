@@ -1,8 +1,8 @@
 # Build and install / 编译与安装
 
-Download the [1.0.11 source](https://github.com/UUZsama450/mocca/releases/tag/v1.0.11) and open `Mocca.xcodeproj` in Xcode. The deployment target is iOS 17 or iPadOS 17 and later. [Build and signing instructions](BUILD_CONFIGURATION.md).
+Download the [1.0.14 source](https://github.com/UUZsama450/mocca/releases/tag/v1.0.14) and open `Mocca.xcodeproj` in Xcode. The deployment target is iOS 17 or iPadOS 17 and later. [Build and signing instructions](BUILD_CONFIGURATION.md).
 
-下载 [1.0.11 源码](https://github.com/UUZsama450/mocca/releases/tag/v1.0.11)，使用 Xcode 打开 `Mocca.xcodeproj`，可编译安装到 iOS 17、iPadOS 17 或更高版本的设备。[构建与签名说明](BUILD_CONFIGURATION.md)。
+下载 [1.0.14 源码](https://github.com/UUZsama450/mocca/releases/tag/v1.0.14)，使用 Xcode 打开 `Mocca.xcodeproj`，可编译安装到 iOS 17、iPadOS 17 或更高版本的设备。[构建与签名说明](BUILD_CONFIGURATION.md)。
 
 ## Earlier IPA preview / 旧版 IPA 预览
 

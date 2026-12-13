@@ -9,7 +9,7 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/UUZsama450/mocca/releases/tag/v1.0.11">Latest release</a> · <a href="CHANGELOG.md">What’s new</a>
+  <a href="https://github.com/UUZsama450/mocca/releases/tag/v1.0.14">Latest release</a> · <a href="CHANGELOG.md">What’s new</a>
 </p>
 
 <p align="center">
@@ -30,7 +30,8 @@
 - **Your providers and models:** configure AI services and switch models between conversations.
 - **Conversations with context:** streaming replies, assistants, group chats, and assistant history searches by title or message content.
 - **More than text:** ZIP archives, PDF text and page images, DOCX text and embedded images, configurable OCR, image replies with supported models, and voice services. See [document support and limits](docs/DOCUMENT_ATTACHMENTS.md).
-- **Optional tools:** web search and tool integrations, depending on the services you configure.
+- Read **streaming Markdown, tables and math** alongside previews of PDFs, Word documents, text files and ZIP archives.
+- Follow **searches, memory updates and image generation** in the reply. Mistral supports web search and code execution on compatible models.
 - **Your local library:** on-device chat storage, storage usage, local backup management, backup and restore, and compatible imports from older backups.
 - **Make it yours:** appearance, fonts, avatars, and a Chinese or English interface.
 
@@ -46,7 +47,7 @@ Chats and attachments are stored locally. Requests send the data needed for the 
 
 ## Download
 
-The source on `main` is **1.0.11 (5396)** for iPhone and iPad. [Source hashes](docs/SOURCE_5396_SHA256.json) · [Build instructions](docs/BUILD_CONFIGURATION.md). The [App Store edition](https://apps.apple.com/us/app/mocca-ai-chat/id6807043522) follows Apple’s review and release schedule. An older, self-signed IPA preview is available under [1.0.5 (5237)](docs/RELEASE_1.0.5_5237.md).
+The source on `main` is **1.0.14 (5470)** for iPhone and iPad. [Source hashes](docs/SOURCE_5470_SHA256.json) · [Build instructions](docs/BUILD_CONFIGURATION.md). The [App Store edition](https://apps.apple.com/us/app/mocca-ai-chat/id6807043522) follows Apple’s review and release schedule. An older, self-signed IPA preview is available under [1.0.5 (5237)](docs/RELEASE_1.0.5_5237.md).
 
 
 ## Build locally

@@ -192,6 +192,7 @@ enum ExternalImageGenerationCodec {
     struct Parsed: Sendable {
         let displayText: String
         let requests: [ExternalImageGenerationRequest]
+        var startsUTF16: [Int] = []
     }
 
     private static let openingMarker = "<kg>"
@@ -210,6 +211,7 @@ enum ExternalImageGenerationCodec {
             in: text,
             range: NSRange(location: 0, length: nsText.length)
         )
+        var starts: [Int] = []
         var consumed: [NSRange] = []
         let requests = matches.compactMap { match -> ExternalImageGenerationRequest? in
             guard literals.allowsMarker(at: match.range.location), match.numberOfRanges > 1,
@@ -223,11 +225,12 @@ enum ExternalImageGenerationCodec {
             let rawReferences = object["reference_images"]
             let references = (rawReferences as? [String])?.map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
             consumed.append(match.range)
+            starts.append(match.range.location)
             return ExternalImageGenerationRequest(prompt: prompt, referenceImageIDs: references,
                 invalidReferenceSelection: rawReferences != nil && references == nil)
         }
         let stripped = MarkdownLiteralRanges.removing(consumed, from: text)
-        return Parsed(displayText: cleanedDisplayText(stripped), requests: requests)
+        return Parsed(displayText: cleanedDisplayText(stripped), requests: requests, startsUTF16: starts)
     }
 
     /// Hide executable blocks and unfinished controls outside literal examples.

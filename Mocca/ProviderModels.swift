@@ -49,6 +49,7 @@ enum ProviderType: String, Codable, CaseIterable, Identifiable, Sendable {
     case openAI = "openai"
     case google
     case claude
+    case mistral
 
     var id: String { rawValue }
 
@@ -57,6 +58,7 @@ enum ProviderType: String, Codable, CaseIterable, Identifiable, Sendable {
         case .openAI: "OpenAI"
         case .google: "Google"
         case .claude: "Claude"
+        case .mistral: "Mistral"
         }
     }
 
@@ -65,6 +67,7 @@ enum ProviderType: String, Codable, CaseIterable, Identifiable, Sendable {
         case .openAI: "sparkles"
         case .google: "diamond"
         case .claude: "sun.max"
+        case .mistral: "square.grid.3x3.fill"
         }
     }
 
@@ -73,6 +76,7 @@ enum ProviderType: String, Codable, CaseIterable, Identifiable, Sendable {
         case .openAI: .openAI
         case .google: .gemini
         case .claude: .claude
+        case .mistral: .mistral
         }
     }
 
@@ -81,6 +85,7 @@ enum ProviderType: String, Codable, CaseIterable, Identifiable, Sendable {
         case .openAI: "https://api.openai.com/v1"
         case .google: "https://generativelanguage.googleapis.com/v1beta"
         case .claude: "https://api.anthropic.com/v1"
+        case .mistral: "https://api.mistral.ai/v1"
         }
     }
 }
@@ -123,6 +128,8 @@ enum ProviderBrandIcon: String, Codable, CaseIterable, Identifiable, Sendable {
     case aiHubMix = "aihubmix"
     case mocca = "moccain"
     case tensdaq
+    // Preserve existing provider-name inference precedence.
+    case mistral
 
     init(from decoder: Decoder) throws {
         let container = try decoder.singleValueContainer()
@@ -152,11 +159,17 @@ enum ProviderBrandIcon: String, Codable, CaseIterable, Identifiable, Sendable {
         allCases.filter { $0 != .mocca }
     }
 
+    /// Retired presets still identify existing and custom providers.
+    static var avatarPickerCases: [ProviderBrandIcon] {
+        selectableCases.filter { ![.alibabaCloud, .byteDance, .aiHubMix, .tensdaq].contains($0) }
+    }
+
     var title: String {
         switch self {
         case .openAI: "OpenAI"
         case .gemini: "Gemini"
         case .claude: "Claude"
+        case .mistral: "Mistral"
         case .deepSeek: "DeepSeek"
         case .grok: "Grok"
         case .openRouter: "OpenRouter"
@@ -175,6 +188,7 @@ enum ProviderBrandIcon: String, Codable, CaseIterable, Identifiable, Sendable {
         case .openAI: "ProviderOpenAI"
         case .gemini: "ProviderGemini"
         case .claude: "ProviderClaude"
+        case .mistral: "ProviderMistral"
         case .deepSeek: "ProviderDeepSeek"
         case .grok: "ProviderGrok"
         case .openRouter: "ProviderOpenRouter"
@@ -224,6 +238,7 @@ enum ProviderBrandIcon: String, Codable, CaseIterable, Identifiable, Sendable {
     private static let modelBrandRules: [(icon: ProviderBrandIcon, pattern: NSRegularExpression)] = [
         (.openAI, #"(^|[^a-z0-9])(gpt($|[-_ .]?([0-9]|oss\b))|chatgpt\b|o[1-9][0-9]*($|[^a-z0-9]))"#),
         (.claude, #"(^|[^a-z0-9])claude($|[^a-z])"#),
+        (.mistral, #"(^|[^a-z0-9])(mistral|ministral|magistral|codestral|devstral|pixtral|voxtral|leanstral)($|[^a-z])"#),
         (.gemini, #"(^|[^a-z0-9])gemini($|[^a-z])"#),
         (.deepSeek, #"(^|[^a-z0-9])deepseek($|[^a-z])"#),
         (.grok, #"(^|[^a-z0-9])grok($|[^a-z])"#),
@@ -264,6 +279,7 @@ enum ProviderBrandIcon: String, Codable, CaseIterable, Identifiable, Sendable {
         case .openAI: ["openai", "chatgpt", "gpt"]
         case .gemini: ["gemini", "google"]
         case .claude: ["claude", "anthropic"]
+        case .mistral: ["mistral", "ministral", "magistral", "codestral", "devstral", "pixtral", "voxtral", "leanstral"]
         case .deepSeek: ["deepseek"]
         case .grok: ["grok", "x.ai", "xai"]
         case .openRouter: ["openrouter"]
@@ -282,6 +298,7 @@ enum ProviderBrandIcon: String, Codable, CaseIterable, Identifiable, Sendable {
         case .openAI: ["api.openai.com"]
         case .gemini: ["generativelanguage.googleapis.com"]
         case .claude: ["api.anthropic.com"]
+        case .mistral: ["api.mistral.ai"]
         case .deepSeek: ["api.deepseek.com"]
         case .grok: ["api.x.ai"]
         case .openRouter: ["openrouter.ai"]
@@ -626,8 +643,9 @@ struct ModelConfiguration: Codable, Identifiable, Hashable, Sendable {
     var customHeaders: [KeyValueField]
     /// 仅覆盖该模型请求 body 的字段；value 可填写 JSON 片段。
     var customBody: [KeyValueField]
-    /// OpenAI Responses API 官方内置工具。
+    /// 服务商内置工具。
     var builtInTools: [ModelBuiltInTool]
+    var mistralPremiumSearch: Bool
     var openAICacheRetentionOverride: OpenAICacheRetention?
     /// Provider catalog protocol metadata, independent of editable capabilities.
     /// Older saved models omit this and use conservative routing fallbacks.
@@ -642,7 +660,8 @@ struct ModelConfiguration: Codable, Identifiable, Hashable, Sendable {
         customBody: [KeyValueField] = [],
         builtInTools: [ModelBuiltInTool] = [],
         openAICacheRetentionOverride: OpenAICacheRetention? = nil,
-        supportedEndpoints: [String]? = nil
+        supportedEndpoints: [String]? = nil,
+        mistralPremiumSearch: Bool = false
     ) {
         self.id = id
         self.displayName = displayName?.trimmingCharacters(in: .whitespacesAndNewlines).nonEmpty ?? id
@@ -651,6 +670,7 @@ struct ModelConfiguration: Codable, Identifiable, Hashable, Sendable {
         self.customHeaders = customHeaders
         self.customBody = customBody
         self.builtInTools = builtInTools
+        self.mistralPremiumSearch = mistralPremiumSearch
         self.openAICacheRetentionOverride = openAICacheRetentionOverride
         self.supportedEndpoints = supportedEndpoints
     }
@@ -664,6 +684,7 @@ struct ModelConfiguration: Codable, Identifiable, Hashable, Sendable {
         customHeaders = try container.decodeIfPresent([KeyValueField].self, forKey: .customHeaders) ?? []
         customBody = try container.decodeIfPresent([KeyValueField].self, forKey: .customBody) ?? []
         builtInTools = try container.decodeIfPresent([ModelBuiltInTool].self, forKey: .builtInTools) ?? []
+        mistralPremiumSearch = try container.decodeIfPresent(Bool.self, forKey: .mistralPremiumSearch) ?? false
         openAICacheRetentionOverride = try container.decodeIfPresent(OpenAICacheRetention.self, forKey: .openAICacheRetentionOverride)
         supportedEndpoints = try container.decodeIfPresent([String].self, forKey: .supportedEndpoints)
     }
@@ -1067,11 +1088,13 @@ struct ProviderConfiguration: Codable, Identifiable, Hashable, Sendable {
 
     var resolvedBrandIcon: ProviderBrandIcon? {
         brandIcon ?? ProviderBrandIcon.inferred(name: name, baseURL: baseURL)
+            ?? (type == .mistral ? .mistral : nil)
     }
 
     var isOpenRouter: Bool {
-        resolvedBrandIcon == .openRouter
+        type != .mistral && (resolvedBrandIcon == .openRouter
             || URL(string: baseURL)?.host?.lowercased().contains("openrouter.ai") == true
+        )
     }
 
     var supportsClaudePromptCaching: Bool {

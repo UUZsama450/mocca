@@ -1,4 +1,4 @@
-SwiftMath 1.7.3 — https://github.com/mgriebling/SwiftMath
+SwiftMath 1.8.0 — https://github.com/mgriebling/SwiftMath
 
 MIT License
 

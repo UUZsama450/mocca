@@ -625,7 +625,21 @@ final class DrawerHorizontalScrollProbeView: UIView {
     }
 }
 
-private enum MarkdownReadingRhythm {
+enum MarkdownReadingRhythm {
+    static func headingSize(level: Int, baseFontSize: CGFloat) -> CGFloat {
+        let legacyBaseSize: CGFloat
+        switch level {
+        case 1: legacyBaseSize = 26
+        case 2: legacyBaseSize = 22
+        case 3: legacyBaseSize = 20
+        case 4: legacyBaseSize = 16
+        case 5: legacyBaseSize = 15
+        default: legacyBaseSize = 14
+        }
+        return legacyBaseSize * (baseFontSize / 15.7)
+    }
+
+
     static let layoutSignature = "reading-rhythm-v8-native-math"
 
     // Keep ordinary lines compact while giving semantic Markdown blocks a
@@ -640,13 +654,17 @@ private enum MarkdownReadingRhythm {
     static let horizontalRuleVerticalSpacing: CGFloat = 18
 }
 
+extension MarkdownDocumentParser.Stream: ObservableObject {}
+
 struct MessageMarkdownView: View {
+    @StateObject private var liveDocument = MarkdownDocumentParser.Stream()
     private enum NativeSelectionRoute {
         case unified
         case mixed
         case legacy
     }
 
+    @Environment(\.markdownViewportSlice) private var markdownViewportSlice
     @Environment(\.openURL) private var openURL
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
@@ -686,15 +704,13 @@ struct MessageMarkdownView: View {
     @State private var citationFavicons: [String: UIImage] = [:]
 
     private var blocks: [MarkdownRenderBlock] {
-        blocks(for: text)
+        markdownViewportSlice?.blocks ?? blocks(for: text)
     }
 
     private func blocks(for source: String) -> [MarkdownRenderBlock] {
         isStreaming
-            ? MarkdownRenderParser.parse(
-                source,
-                previewsIncompleteEmphasis: rendersMarkdown && !isUserMessage
-            )
+            ? MarkdownRenderCache.streamingBlocks(for: source, stream: liveDocument,
+                                                  preview: rendersMarkdown && !isUserMessage)
             : MarkdownRenderCache.blocks(for: source)
     }
 
@@ -828,7 +844,7 @@ struct MessageMarkdownView: View {
         _ blocks: [MarkdownRenderBlock], existingPreparationSource: String?
     ) -> String? {
         guard !isStreaming, existingPreparationSource == nil, citationSources.isEmpty,
-              blocks.contains(where: { if case .quote = $0.kind { return true }; return false }) else {
+              blocks.contains(where: { $0.layout.quoteDepth > 0 }) else {
             return nil
         }
         return text
@@ -839,12 +855,11 @@ struct MessageMarkdownView: View {
         var weight = 0
         for block in blocks {
             switch block.kind {
-            case let .text(value), let .quote(value), let .heading(_, value):
+            case let .text(value), let .heading(_, value):
                 weight += value.utf16.count
             case let .list(entries):
                 for entry in entries {
                     weight += entry.marker.utf16.count + entry.content.utf16.count
-                    for line in entry.nestedQuoteLines { weight += line.utf16.count }
                 }
             case .horizontalRule, .code, .table:
                 break
@@ -872,8 +887,7 @@ struct MessageMarkdownView: View {
                                 smallHeadingColor: smallHeadingColor.map { UIColor($0) },
                                 fontName: fontName,
                                 citationSources: citationSources,
-                                citationFavicons: citationFavicons,
-                                cachesQuoteBlocks: !isStreaming
+                                citationFavicons: citationFavicons
                             )
                         },
                         renderSignature: "mixed|\(MarkdownReadingRhythm.layoutSignature)|\(segment.id)|\(proseBlocks.hashValue)|\(fontSize)|\(lineSpacing)|\(resolvedListItemSpacing)|\(resolvedBlockSpacingScale)|\(fontName ?? "system")|\(String(describing: foregroundColor))|\(String(describing: largeHeadingColor))|\(String(describing: smallHeadingColor))|\(String(describing: resolvedLinkColor))|\(citationRenderSignature)",
@@ -910,6 +924,7 @@ struct MessageMarkdownView: View {
                         allowsTextSelection: allowsTextSelection && !isStreaming,
                         contentMutationContext: contentMutationContext
                     )
+                    .modifier(containerStyle(segment.layout))
 
                 case let .table(table):
                     MarkdownTableBlock(
@@ -920,9 +935,14 @@ struct MessageMarkdownView: View {
                         fontName: fontName,
                         usesCache: !isStreaming
                     )
+                    .modifier(containerStyle(segment.layout))
                 }
             }
         }
+    }
+
+    private func containerStyle(_ layout: MarkdownBlockLayout) -> MarkdownContainerStyle {
+        MarkdownContainerStyle(layout: layout, fontSize: fontSize, fontName: fontName)
     }
 
     @ViewBuilder
@@ -930,11 +950,36 @@ struct MessageMarkdownView: View {
         if rendersMarkdown {
             VStack(alignment: .leading, spacing: resolvedBlockStackSpacing) {
                 ForEach(blocks) { block in
-                    switch block.kind {
-                    case let .text(value):
-                        if !value.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                            MarkdownTextBlock(
+                    Group {
+                        switch block.kind {
+                        case let .text(value):
+                            if !value.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                                MarkdownTextBlock(
+                                    text: value,
+                                    fontSize: fontSize,
+                                    lineSpacing: lineSpacing,
+                                    isUserMessage: isUserMessage,
+                                    allowsTextSelection: allowsLegacyTextSelection,
+                                    foregroundColor: foregroundColor,
+                                    fontName: fontName,
+                                    usesCache: !isStreaming
+                                )
+                            }
+                        case let .heading(level, value):
+                            MarkdownHeadingBlock(
+                                level: level,
                                 text: value,
+                                fontSize: fontSize,
+                                lineSpacing: lineSpacing,
+                                isUserMessage: isUserMessage,
+                                allowsTextSelection: allowsLegacyTextSelection,
+                                foregroundColor: resolvedHeadingColor(level: level),
+                                fontName: fontName,
+                                usesCache: !isStreaming
+                            )
+                        case let .list(entries):
+                            MarkdownListBlock(
+                                entries: entries,
                                 fontSize: fontSize,
                                 lineSpacing: lineSpacing,
                                 isUserMessage: isUserMessage,
@@ -943,69 +988,36 @@ struct MessageMarkdownView: View {
                                 fontName: fontName,
                                 usesCache: !isStreaming
                             )
+                        case .horizontalRule:
+                            MarkdownHorizontalRule()
+                        case let .code(language, code, isClosed):
+                            MarkdownCodeBlock(
+                                blockID: block.id,
+                                language: language,
+                                code: code,
+                                isStreaming: isStreaming && !isClosed,
+                                fontSize: max(11, fontSize - 4),
+                                htmlRunnerEnabled: htmlRunnerEnabled,
+                                htmlRunnerAllowCurrentChat: htmlRunnerAllowCurrentChat,
+                                htmlRunnerConversationID: htmlRunnerConversationID,
+                                autoCollapse: autoCollapseCodeBlock,
+                                collapsedLineLimit: collapsedCodeLineLimit,
+                                appearance: codeBlockAppearance,
+                                allowsTextSelection: allowsLegacyTextSelection,
+                                contentMutationContext: contentMutationContext
+                            )
+                        case let .table(table):
+                            MarkdownTableBlock(
+                                table: table,
+                                fontSize: fontSize,
+                                lineSpacing: lineSpacing,
+                                allowsTextSelection: allowsTextSelection && !isStreaming,
+                                fontName: fontName,
+                                usesCache: !isStreaming
+                            )
                         }
-                    case let .quote(value):
-                        MarkdownQuoteBlock(
-                            text: value,
-                            fontSize: fontSize,
-                            lineSpacing: lineSpacing,
-                            isUserMessage: isUserMessage,
-                            allowsTextSelection: allowsLegacyTextSelection,
-                            foregroundColor: foregroundColor,
-                            fontName: fontName,
-                            usesCache: !isStreaming
-                        )
-                    case let .heading(level, value):
-                        MarkdownHeadingBlock(
-                            level: level,
-                            text: value,
-                            fontSize: fontSize,
-                            lineSpacing: lineSpacing,
-                            isUserMessage: isUserMessage,
-                            allowsTextSelection: allowsLegacyTextSelection,
-                            foregroundColor: resolvedHeadingColor(level: level),
-                            fontName: fontName,
-                            usesCache: !isStreaming
-                        )
-                    case let .list(entries):
-                        MarkdownListBlock(
-                            entries: entries,
-                            fontSize: fontSize,
-                            lineSpacing: lineSpacing,
-                            isUserMessage: isUserMessage,
-                            allowsTextSelection: allowsLegacyTextSelection,
-                            foregroundColor: foregroundColor,
-                            fontName: fontName,
-                            usesCache: !isStreaming
-                        )
-                    case .horizontalRule:
-                        MarkdownHorizontalRule()
-                    case let .code(language, code, isClosed):
-                        MarkdownCodeBlock(
-                            blockID: block.id,
-                            language: language,
-                            code: code,
-                            isStreaming: isStreaming && !isClosed,
-                            fontSize: max(11, fontSize - 4),
-                            htmlRunnerEnabled: htmlRunnerEnabled,
-                            htmlRunnerAllowCurrentChat: htmlRunnerAllowCurrentChat,
-                            htmlRunnerConversationID: htmlRunnerConversationID,
-                            autoCollapse: autoCollapseCodeBlock,
-                            collapsedLineLimit: collapsedCodeLineLimit,
-                            appearance: codeBlockAppearance,
-                            allowsTextSelection: allowsLegacyTextSelection,
-                            contentMutationContext: contentMutationContext
-                        )
-                    case let .table(table):
-                        MarkdownTableBlock(
-                            table: table,
-                            fontSize: fontSize,
-                            lineSpacing: lineSpacing,
-                            allowsTextSelection: allowsTextSelection && !isStreaming,
-                            fontName: fontName,
-                            usesCache: !isStreaming
-                        )
                     }
+                    .modifier(containerStyle(block.layout))
                 }
             }
         } else {
@@ -1063,8 +1075,7 @@ struct MessageMarkdownView: View {
                 smallHeadingColor: smallHeadingColor.map { UIColor($0) },
                 fontName: fontName,
                 citationSources: citationSources,
-                citationFavicons: citationFavicons,
-                cachesQuoteBlocks: !isStreaming
+                citationFavicons: citationFavicons
             )
         } else {
             attributedText = UnifiedSelectableProseBuilder.makePlainText(
@@ -1194,7 +1205,7 @@ struct MessageMarkdownView: View {
             switch block.kind {
             case .code, .table:
                 return true
-            case .text, .heading, .list, .quote, .horizontalRule:
+            case .text, .heading, .list, .horizontalRule:
                 return false
             }
         }
@@ -1225,7 +1236,8 @@ struct MessageMarkdownView: View {
                 segments.append(
                     MixedMarkdownSegment(
                         id: block.id,
-                        kind: .code(language: language, code: code, isClosed: isClosed)
+                        kind: .code(language: language, code: code, isClosed: isClosed),
+                        layout: block.layout
                     )
                 )
 
@@ -1234,7 +1246,8 @@ struct MessageMarkdownView: View {
                 segments.append(
                     MixedMarkdownSegment(
                         id: block.id,
-                        kind: .table(table)
+                        kind: .table(table),
+                        layout: block.layout
                     )
                 )
 
@@ -1280,6 +1293,7 @@ private struct MixedMarkdownSegment: Identifiable {
 
     let id: Int
     let kind: Kind
+    var layout = MarkdownBlockLayout()
 }
 
 private extension View {
@@ -1488,6 +1502,29 @@ private final class StreamingProseMeasurement {
                 return layout.manager.usedRect(for: layout.container)
             }
         }
+        if let layout, layout.container.size.width == width,
+           layout.storage.length > 32, text.length > layout.storage.length {
+            let previousLength = layout.storage.length
+            let candidateEnd = previousLength - 32
+            let boundary = (layout.storage.string as NSString)
+                .rangeOfComposedCharacterSequence(at: candidateEnd).location
+            let newBoundary = (text.string as NSString)
+                .rangeOfComposedCharacterSequence(at: candidateEnd).location
+            let prefix = NSRange(location: 0, length: boundary)
+            if boundary == newBoundary, boundary > 0,
+               layout.storage.attributedSubstring(from: prefix)
+                    .isEqual(to: text.attributedSubstring(from: prefix)) {
+                let oldTail = NSRange(location: boundary, length: previousLength - boundary)
+                let newTail = NSRange(location: boundary, length: text.length - boundary)
+                layout.storage.replaceCharacters(in: oldTail, with: text.attributedSubstring(from: newTail))
+                if layout.storage.isEqual(to: text) {
+                    StreamLayoutWorkProbe.hit("text.measure.exactTailReplace")
+                    layout.manager.ensureLayout(for: layout.container)
+                    return layout.manager.usedRect(for: layout.container)
+                }
+            }
+        }
+
         StreamLayoutWorkProbe.hit("text.measure.fullReplace")
         let fresh = Layout(text: text, width: width)
         layout = fresh
@@ -3393,9 +3430,7 @@ private enum UnifiedSelectableProseBuilder {
         smallHeadingColor: UIColor?,
         fontName: String?,
         citationSources: [MessageCitationSource] = [],
-        citationFavicons: [String: UIImage] = [:],
-        isQuoteContent: Bool = false,
-        cachesQuoteBlocks: Bool = true
+        citationFavicons: [String: UIImage] = [:]
     ) -> NSAttributedString {
         let result = NSMutableAttributedString()
         let baseFont = AppFontStore.uiFont(postScriptName: fontName, size: fontSize)
@@ -3414,6 +3449,9 @@ private enum UnifiedSelectableProseBuilder {
                 )
             }
 
+            let start = result.length
+            let isQuoteContent = block.layout.quoteDepth > 0
+            let next = index + 1 < blocks.count ? blocks[index + 1] : nil
             switch block.kind {
             case let .text(value):
                 result.append(
@@ -3436,7 +3474,7 @@ private enum UnifiedSelectableProseBuilder {
                 let weight = headingWeight(level: level)
                 let headingFont = AppFontStore.uiFont(
                     postScriptName: fontName,
-                    size: headingSize(level: level, baseFontSize: fontSize),
+                    size: MarkdownReadingRhythm.headingSize(level: level, baseFontSize: fontSize),
                     weight: weight
                 )
                 result.append(
@@ -3457,39 +3495,25 @@ private enum UnifiedSelectableProseBuilder {
                 )
 
             case let .list(entries):
+                let spacing: CGFloat
+                if next?.layout.parentMarker != nil {
+                    spacing = 0
+                } else if let next, case .list = next.kind {
+                    spacing = lineSpacing + listItemSpacing
+                } else {
+                    spacing = scaledBlockSpacing(MarkdownReadingRhythm.listBlockSpacing, scale: resolvedBlockSpacingScale)
+                }
                 appendList(
                     entries,
-                    blockIdentifier: index,
+                    trailingSpacing: spacing,
                     to: result,
                     baseFont: baseFont,
                     fontName: fontName,
                     lineSpacing: lineSpacing,
                     listItemSpacing: listItemSpacing,
-                    blockSpacingScale: resolvedBlockSpacingScale,
                     textColor: textColor,
                     citationSources: citationSources,
-                    citationFavicons: citationFavicons,
-                    cachesQuoteBlocks: cachesQuoteBlocks
-                )
-
-            case let .quote(value):
-                appendQuote(
-                    value,
-                    identifier: "quote-\(index)",
-                    paragraphSpacing: scaledBlockSpacing(
-                        MarkdownReadingRhythm.quoteBlockSpacing,
-                        scale: resolvedBlockSpacingScale
-                    ),
-                    to: result,
-                    baseFont: baseFont,
-                    fontName: fontName,
-                    lineSpacing: lineSpacing,
-                    textColor: textColor,
-                    citationSources: citationSources,
-                    citationFavicons: citationFavicons,
-                    listItemSpacing: listItemSpacing,
-                    blockSpacingScale: resolvedBlockSpacingScale,
-                    cachesQuoteBlocks: cachesQuoteBlocks
+                    citationFavicons: citationFavicons
                 )
 
             case .horizontalRule:
@@ -3505,51 +3529,55 @@ private enum UnifiedSelectableProseBuilder {
             case .code, .table:
                 break
             }
+            let layout = block.layout
+            if result.length > start, isQuoteContent || layout.parentMarker != nil {
+                let spacing: CGFloat
+                if layout.parentMarker == nil {
+                    spacing = scaledBlockSpacing(MarkdownReadingRhythm.quoteBlockSpacing, scale: resolvedBlockSpacingScale)
+                } else if let next, case .list = next.kind {
+                    spacing = lineSpacing + listItemSpacing
+                } else {
+                    spacing = scaledBlockSpacing(MarkdownReadingRhythm.listBlockSpacing, scale: resolvedBlockSpacingScale)
+                }
+                applyContainer(layout, to: result, from: start, id: block.id, font: baseFont,
+                               lineSpacing: lineSpacing, paragraphSpacing: spacing)
+            }
         }
-
-        // The owning surface applies code spacing once, after quote indents.
-        if !isQuoteContent {
-            InlineCodeReadingStyle.applySpacing(to: result, fontSize: fontSize)
-        }
+        InlineCodeReadingStyle.applySpacing(to: result, fontSize: fontSize)
         return result
+    }
+
+    // Base the indent on this marker alone. Later items cannot push an
+    // already visible quotation back and forth as the list grows.
+    private static func markerColumn(_ marker: String, depth: Int, font: UIFont) -> CGFloat {
+        let ordered = marker != "•"
+        let width = ceil((marker as NSString).size(withAttributes: [.font: font]).width)
+        let digit = ordered ? ceil(("0." as NSString).size(withAttributes: [.font: font]).width) : 0
+        return CGFloat(depth) * font.pointSize + max(width, digit) + (ordered ? 12 : 9)
+    }
+
+    static func leadingIndent(_ layout: MarkdownBlockLayout, font: UIFont) -> CGFloat {
+        let indent = layout.parentMarker.map {
+            markerColumn($0, depth: max(0, layout.listDepth - 1), font: font)
+        } ?? 0
+        return indent + CGFloat(max(0, layout.quoteDepth - 1)) * 13
     }
 
     private static func appendList(
         _ entries: [MarkdownListEntry],
-        blockIdentifier: Int,
+        trailingSpacing: CGFloat,
         to result: NSMutableAttributedString,
         baseFont: UIFont,
         fontName: String?,
         lineSpacing: CGFloat,
         listItemSpacing: CGFloat,
-        blockSpacingScale: CGFloat,
         textColor: UIColor,
         citationSources: [MessageCitationSource],
-        citationFavicons: [String: UIImage],
-        cachesQuoteBlocks: Bool = true
+        citationFavicons: [String: UIImage]
     ) {
-        let markerLeadingPadding: CGFloat = 6
-        let unorderedMarkerTrailingPadding: CGFloat = 3
-        let orderedMarkerTrailingPadding: CGFloat = 6
-        let widestOrderedMarkerWidth = entries.reduce(CGFloat.zero) { width, entry in
-            guard entry.isOrdered else { return width }
-            let markerWidth = (entry.marker as NSString).size(
-                withAttributes: [.font: baseFont]
-            ).width
-            return max(width, ceil(markerWidth))
-        }
-
         for (index, entry) in entries.enumerated() {
-            let measuredMarkerWidth = (entry.marker as NSString).size(
-                withAttributes: [.font: baseFont]
-            ).width
-            let markerWidth = entry.isOrdered
-                ? widestOrderedMarkerWidth
-                : ceil(measuredMarkerWidth)
-            let markerTrailingPadding = entry.isOrdered
-                ? orderedMarkerTrailingPadding
-                : unorderedMarkerTrailingPadding
-            let markerColumnWidth = markerLeadingPadding + markerWidth + markerTrailingPadding
+            let leadingIndent = 6 + CGFloat(entry.depth) * baseFont.pointSize
+            let markerColumnWidth = markerColumn(entry.marker, depth: entry.depth, font: baseFont)
 
             if index > 0 {
                 result.append(
@@ -3585,13 +3613,11 @@ private enum UnifiedSelectableProseBuilder {
 
             let style = paragraphStyle(
                 lineSpacing: lineSpacing,
-                paragraphSpacing: entry.nestedQuoteLines.isEmpty
-                    ? (index == entries.count - 1
-                        ? scaledBlockSpacing(MarkdownReadingRhythm.listBlockSpacing, scale: blockSpacingScale)
-                        : lineSpacing + listItemSpacing)
-                    : 0
+                paragraphSpacing: index == entries.count - 1
+                    ? trailingSpacing
+                    : lineSpacing + listItemSpacing
             )
-            style.firstLineHeadIndent = markerLeadingPadding
+            style.firstLineHeadIndent = leadingIndent
             style.headIndent = markerColumnWidth
             style.tabStops = [
                 NSTextTab(
@@ -3607,108 +3633,38 @@ private enum UnifiedSelectableProseBuilder {
                 range: NSRange(location: 0, length: line.length)
             )
             result.append(line)
-
-            if !entry.nestedQuoteLines.isEmpty {
-                result.append(
-                    NSAttributedString(
-                        string: "\n",
-                        attributes: [
-                            .font: baseFont,
-                            .foregroundColor: textColor
-                        ]
-                    )
-                )
-                appendQuote(
-                    entry.nestedQuoteLines.joined(separator: "\n"),
-                    identifier: "list-\(blockIdentifier)-\(index)-quote",
-                    leadingIndent: markerColumnWidth,
-                    paragraphSpacing: index == entries.count - 1
-                        ? scaledBlockSpacing(MarkdownReadingRhythm.listBlockSpacing, scale: blockSpacingScale)
-                        : lineSpacing + listItemSpacing,
-                    to: result,
-                    baseFont: baseFont,
-                    fontName: fontName,
-                    lineSpacing: lineSpacing,
-                    textColor: textColor,
-                    citationSources: citationSources,
-                    citationFavicons: citationFavicons,
-                    listItemSpacing: listItemSpacing,
-                    blockSpacingScale: blockSpacingScale,
-                    cachesQuoteBlocks: cachesQuoteBlocks
-                )
-            }
         }
     }
 
-    private static func appendQuote(
-        _ source: String,
-        identifier: String,
-        leadingIndent: CGFloat = 0,
-        paragraphSpacing: CGFloat = MarkdownReadingRhythm.quoteBlockSpacing,
-        to result: NSMutableAttributedString,
-        baseFont: UIFont,
-        fontName: String?,
-        lineSpacing: CGFloat,
-        textColor: UIColor,
-        citationSources: [MessageCitationSource],
-        citationFavicons: [String: UIImage],
-        listItemSpacing: CGFloat = MarkdownReadingRhythm.compactListItemSpacing,
-        blockSpacingScale: CGFloat = 1,
-        cachesQuoteBlocks: Bool = true
+    private static func applyContainer(
+        _ layout: MarkdownBlockLayout, to text: NSMutableAttributedString, from start: Int,
+        id: Int, font: UIFont, lineSpacing: CGFloat, paragraphSpacing: CGFloat
     ) {
-        let prepared = makeAttributedText(
-            blocks: cachesQuoteBlocks
-                ? MarkdownRenderCache.blocks(for: source, context: .quoteContent)
-                : MarkdownRenderParser.parse(source, context: .quoteContent),
-            fontSize: baseFont.pointSize,
-            lineSpacing: lineSpacing,
-            listItemSpacing: listItemSpacing,
-            blockSpacingScale: blockSpacingScale,
-            textColor: textColor,
-            largeHeadingColor: nil,
-            smallHeadingColor: nil,
-            fontName: fontName,
-            citationSources: citationSources,
-            citationFavicons: citationFavicons,
-            isQuoteContent: true,
-            cachesQuoteBlocks: cachesQuoteBlocks
-        )
-        // This builder returns fresh storage; do not copy the whole quote again.
-        let quote = (prepared as? NSMutableAttributedString)
-            ?? NSMutableAttributedString(attributedString: prepared)
-        let fullRange = NSRange(location: 0, length: quote.length)
-        guard fullRange.length > 0 else { return }
-        // Keep child paragraph/list geometry and translate it into the quote.
-        // A quote still owns one text surface and one decoration range.
-        quote.enumerateAttribute(.paragraphStyle, in: fullRange) { value, range, _ in
+        let indent = leadingIndent(layout, font: font)
+        let offset = indent + (layout.quoteDepth > 0 ? 13 : 0)
+        let range = NSRange(location: start, length: text.length - start)
+        text.enumerateAttribute(.paragraphStyle, in: range) { value, span, _ in
             let style = (value as? NSParagraphStyle)?.mutableCopy() as? NSMutableParagraphStyle
                 ?? paragraphStyle(lineSpacing: lineSpacing, paragraphSpacing: 0)
-            let offset = leadingIndent + 13
-            let hasChildIndent = style.firstLineHeadIndent != 0 || style.headIndent != 0
-            style.firstLineHeadIndent += offset
-            style.headIndent += offset
-            if hasChildIndent {
+            if style.firstLineHeadIndent != 0 || style.headIndent != 0 {
                 style.tabStops = style.tabStops.map {
                     NSTextTab(textAlignment: $0.alignment, location: $0.location + offset, options: $0.options)
                 }
             }
-            quote.addAttribute(.paragraphStyle, value: style, range: range)
+            style.firstLineHeadIndent += offset
+            style.headIndent += offset
+            text.addAttribute(.paragraphStyle, value: style, range: span)
         }
-        quote.addAttributes(
-            [
-                .moccaQuoteBlock: identifier,
-                .moccaQuoteIndent: leadingIndent
-            ],
-            range: fullRange
-        )
-        let finalParagraphRange = (quote.string as NSString).paragraphRange(
-            for: NSRange(location: max(0, quote.length - 1), length: 0)
-        )
-        let finalStyle = (quote.attribute(.paragraphStyle, at: finalParagraphRange.location, effectiveRange: nil)
-            as! NSParagraphStyle).mutableCopy() as! NSMutableParagraphStyle
-        finalStyle.paragraphSpacing = max(0, paragraphSpacing - lineSpacing)
-        quote.addAttribute(.paragraphStyle, value: finalStyle, range: finalParagraphRange)
-        result.append(quote)
+        // The gap belongs only after the final paragraph of this container.
+        let tail = (text.string as NSString).paragraphRange(for: NSRange(location: text.length - 1, length: 0))
+        if let style = (text.attribute(.paragraphStyle, at: tail.location, effectiveRange: nil) as? NSParagraphStyle)?
+            .mutableCopy() as? NSMutableParagraphStyle {
+            style.paragraphSpacing = max(0, paragraphSpacing - lineSpacing)
+            text.addAttribute(.paragraphStyle, value: style, range: NSIntersectionRange(range, tail))
+        }
+        if layout.quoteDepth > 0 {
+            text.addAttributes([.moccaQuoteBlock: "quote-\(id)", .moccaQuoteIndent: indent], range: range)
+        }
     }
 
     private static func appendHorizontalRule(
@@ -4017,19 +3973,6 @@ private enum UnifiedSelectableProseBuilder {
         return nil
     }
 
-    private static func headingSize(level: Int, baseFontSize: CGFloat) -> CGFloat {
-        let legacyBaseSize: CGFloat
-        switch level {
-        case 1: legacyBaseSize = 26
-        case 2: legacyBaseSize = 22
-        case 3: legacyBaseSize = 20
-        case 4: legacyBaseSize = 16
-        case 5: legacyBaseSize = 15
-        default: legacyBaseSize = 14
-        }
-        return legacyBaseSize * (baseFontSize / 15.7)
-    }
-
     private static func headingWeight(level: Int) -> UIFont.Weight {
         switch level {
         case 1: .bold
@@ -4163,84 +4106,37 @@ private struct MarkdownListBlock: View {
                             fontName: fontName,
                             usesCache: usesCache
                         )
-                        if !entry.nestedQuoteLines.isEmpty {
-                            MarkdownQuoteBlock(
-                                text: entry.nestedQuoteLines.joined(separator: "\n"),
-                                fontSize: fontSize,
-                                lineSpacing: lineSpacing,
-                                isUserMessage: isUserMessage,
-                                allowsTextSelection: allowsTextSelection,
-                                foregroundColor: foregroundColor,
-                                fontName: fontName,
-                                usesCache: usesCache
-                            )
-                        }
                     }
                 }
+                .padding(.leading, CGFloat(entry.depth) * fontSize)
             }
         }
     }
 }
 
-private struct MarkdownQuoteBlock: View {
-    let text: String
+private struct MarkdownContainerStyle: ViewModifier {
+    let layout: MarkdownBlockLayout
     let fontSize: CGFloat
-    let lineSpacing: CGFloat
-    let isUserMessage: Bool
-    let allowsTextSelection: Bool
-    let foregroundColor: Color
     let fontName: String?
-    let usesCache: Bool
 
-    private var blocks: [MarkdownRenderBlock] {
-        usesCache
-            ? MarkdownRenderCache.blocks(for: text, context: .quoteContent)
-            : MarkdownRenderParser.parse(text, context: .quoteContent)
-    }
-
-    var body: some View {
-        HStack(alignment: .top, spacing: 10) {
-            RoundedRectangle(cornerRadius: 2, style: .continuous)
-                .fill(Color.secondary.opacity(0.36))
-                .frame(width: 3)
-                .padding(.vertical, 2)
-
-            VStack(alignment: .leading, spacing: lineSpacing) {
-                ForEach(blocks) { block in
-                    switch block.kind {
-                    case let .heading(level, value):
-                        MarkdownHeadingBlock(
-                            level: level, text: value, fontSize: fontSize,
-                            lineSpacing: lineSpacing, isUserMessage: isUserMessage,
-                            allowsTextSelection: allowsTextSelection,
-                            foregroundColor: foregroundColor, fontName: fontName,
-                            usesCache: usesCache
-                        )
-                    case let .list(entries):
-                        MarkdownListBlock(
-                            entries: entries, fontSize: fontSize,
-                            lineSpacing: lineSpacing, isUserMessage: isUserMessage,
-                            allowsTextSelection: allowsTextSelection,
-                            foregroundColor: foregroundColor, fontName: fontName,
-                            usesCache: usesCache
-                        )
-                    case let .text(value):
-                        MarkdownTextBlock(
-                            text: value, fontSize: fontSize,
-                            lineSpacing: lineSpacing, isUserMessage: isUserMessage,
-                            allowsTextSelection: allowsTextSelection,
-                            foregroundColor: foregroundColor, fontName: fontName,
-                            usesCache: usesCache
-                        )
-                    case .quote, .code, .table, .horizontalRule:
-                        // The quote-content context preserves unsupported
-                        // embedded containers as source text during parsing.
-                        EmptyView()
+    @ViewBuilder func body(content: Content) -> some View {
+        if layout.quoteDepth == 0 && layout.parentMarker == nil {
+            content
+        } else {
+            let font = AppFontStore.uiFont(postScriptName: fontName, size: fontSize)
+            let indent = UnifiedSelectableProseBuilder.leadingIndent(layout, font: font)
+            content
+                .padding(.leading, layout.quoteDepth > 0 ? 13 : 0)
+                .overlay(alignment: .leading) {
+                    if layout.quoteDepth > 0 {
+                        RoundedRectangle(cornerRadius: 1.5)
+                            .fill(Color.secondary.opacity(0.36))
+                            .frame(width: 3)
+                            .padding(.vertical, 2)
                     }
                 }
-            }
+                .padding(.leading, indent)
         }
-        .fixedSize(horizontal: false, vertical: true)
     }
 }
 
@@ -4269,6 +4165,57 @@ private struct MarkdownHorizontalRule: View {
             )
             .frame(height: 1)
             .padding(.vertical, MarkdownReadingRhythm.horizontalRuleVerticalSpacing)
+    }
+}
+
+// Growing streams usually leave previous cells unchanged. Reuse their
+// SwiftUI text even if the shared image cache has evicted older formulas.
+private struct MarkdownTableCellText: View, Equatable {
+    let source: String
+    let width: CGFloat
+    let tableFontSize: CGFloat
+    let usesCache: Bool
+
+    // Keep the original SwiftUI text path for ordinary cells and inline code.
+    // Parse Markdown around protected markers so emphasis, links and the
+    // copy/share source stay intact even when SwiftMath rejects a formula.
+    var body: Text {
+        func text(_ value: String) -> AttributedString {
+            usesCache ? MarkdownRenderCache.attributedText(for: value)
+                : MarkdownRenderCache.makeAttributedText(for: value)
+        }
+        guard MarkdownMathSyntax.mayContainMath(source) else { return Text(text(source)) }
+        let math = MarkdownMathSyntax.prepare(source)
+        guard !math.tokens.isEmpty else { return Text(text(source)) }
+        guard math.tokens.count <= 64 else { return Text(verbatim: source) }
+        func formula(_ token: MarkdownMathSyntax.Token) -> Text {
+            guard let item = MarkdownMathRendering.tableImage(
+                token, fontSize: tableFontSize, availableWidth: width
+            ) else { return Text(verbatim: token.source) }
+            // UIKit can change appearance without rebuilding this row.
+            return Text(Image(uiImage: item.image).renderingMode(.template))
+                .baselineOffset(-item.descent)
+        }
+        if math.tokens.count == 1, let token = math.tokens.first, token.source == source {
+            return formula(token).accessibilityLabel(Text(verbatim: source))
+        }
+        let content = text(math.markdown)
+        var remainder = content[content.startIndex...]
+        var result = Text(verbatim: "")
+        for token in math.tokens {
+            guard let range = remainder.range(of: token.marker) else { return Text(verbatim: source) }
+            if range.lowerBound != remainder.startIndex {
+                let prefix = Text(AttributedString(remainder[..<range.lowerBound]))
+                result = Text("\(result)\(prefix)")
+            }
+            result = Text("\(result)\(formula(token))")
+            remainder = remainder[range.upperBound...]
+        }
+        if !remainder.characters.isEmpty {
+            let suffix = Text(AttributedString(remainder))
+            result = Text("\(result)\(suffix)")
+        }
+        return result.accessibilityLabel(Text(verbatim: source))
     }
 }
 
@@ -4405,13 +4352,11 @@ private struct MarkdownTableBlock: View {
         rowIndex: Int?,
         isHeader: Bool
     ) -> some View {
-        let attributedText = usesCache
-            ? MarkdownRenderCache.attributedText(for: source)
-            : MarkdownRenderCache.makeAttributedText(for: source)
         let alignment = table.alignments[columnIndex]
         let contentWidth = max(56, columnWidth - 24)
 
-        return Text(attributedText)
+        return MarkdownTableCellText(source: source, width: contentWidth, tableFontSize: tableFontSize, usesCache: usesCache)
+            .equatable()
             .fixedSize(horizontal: false, vertical: true)
             .multilineTextAlignment(textAlignment(for: alignment))
             // A table cell is the visible interaction unit. Keep its menu tied
@@ -4719,7 +4664,7 @@ private struct MarkdownCodeBlock: View {
         }
         .preference(
             key: NativeChatStableStreamingBottomKey.self,
-            value: isStreaming && isEffectivelyExpanded
+            value: isStreaming && isEffectivelyExpanded ? .code : nil
         )
     }
 
@@ -5472,28 +5417,6 @@ private final class CompletionProsePreparationCache: NSObject {
     }
 }
 
-private struct MarkdownRenderBlock: Identifiable, Hashable {
-    enum Kind: Hashable {
-        case text(String)
-        case quote(String)
-        case heading(level: Int, text: String)
-        case list([MarkdownListEntry])
-        case horizontalRule
-        case code(language: String, code: String, isClosed: Bool)
-        case table(MarkdownTableContent)
-    }
-
-    let id: Int
-    let kind: Kind
-}
-
-private struct MarkdownListEntry: Hashable {
-    let marker: String
-    var content: String
-    let isOrdered: Bool
-    var nestedQuoteLines: [String] = []
-}
-
 private enum MarkdownRenderCache {
     nonisolated(unsafe) private static let blockCache: NSCache<NSString, MarkdownBlockCacheEntry> = {
         let cache = NSCache<NSString, MarkdownBlockCacheEntry>()
@@ -5509,20 +5432,22 @@ private enum MarkdownRenderCache {
         return cache
     }()
 
-    static func blocks(
-        for source: String,
-        context: MarkdownRenderParser.Context = .document
-    ) -> [MarkdownRenderBlock] {
+    // Never put intermediate generations in the completed-message cache.
+    static func streamingBlocks(for source: String, stream: MarkdownDocumentParser.Stream,
+                                preview: Bool) -> [MarkdownRenderBlock] {
         guard !source.isEmpty else { return [] }
-        // Keep the original document lookup path; only embedded quote content
-        // needs a namespace. The entry tag also guards literal-key collisions.
-        let key = NSString(string: context == .document ? source : context.cachePrefix + source)
-        if let cached = blockCache.object(forKey: key), cached.context == context {
-            return cached.blocks
-        }
-        let parsed = MarkdownRenderParser.parse(source, context: context)
+        var blocks = stream.blocks(in: source, previewListStart: preview) ?? [.init(id: 0, kind: .text(source))]
+        if preview { StreamingEmphasisPreview.apply(to: &blocks, source: source) }
+        return blocks
+    }
+
+    static func blocks(for source: String) -> [MarkdownRenderBlock] {
+        guard !source.isEmpty else { return [] }
+        let key = source as NSString
+        if let cached = blockCache.object(forKey: key) { return cached.blocks }
+        let parsed = MarkdownDocumentParser.blocks(in: source) ?? [.init(id: 0, kind: .text(source))]
         blockCache.setObject(
-            MarkdownBlockCacheEntry(blocks: parsed, context: context),
+            MarkdownBlockCacheEntry(blocks: parsed),
             forKey: key,
             cost: max(1, source.utf16.count + parsed.count * 24)
         )
@@ -5530,7 +5455,7 @@ private enum MarkdownRenderCache {
     }
 
     static func attributedText(for source: String) -> AttributedString {
-        let key = NSString(string: source)
+        let key = source as NSString
         if let cached = attributedCache.object(forKey: key) {
             return cached.text
         }
@@ -5606,77 +5531,37 @@ private enum MarkdownRenderCache {
     private static func sourceWithInlineCompatibilityRepairs(
         _ source: String
     ) -> (markdown: String, insertedMarker: Character?) {
-        // Face accents can accidentally pair across an entire reply. Repair
-        // only recognizable kaomoji, preserving deliberate surrounding code.
-        let source = escapingKaomojiBackticks(in: source)
-        guard source.utf8.contains(0x2A) else { return (source, nil) }
+        let stars = source.utf8.contains(42)
+        let possibleFace = (stars || source.utf8.contains(96) || source.utf8.contains(95))
+            && (source.contains("(") || source.contains("（"))
+        guard stars || possibleFace else { return (source, nil) }
         let characters = Array(source)
-        let code = inlineCodeMask(in: source, characters: characters)
-        let literalStars = kaomojiStarOffsets(in: characters, code: code)
+        var literal = possibleFace ? MarkdownKaomoji.punctuation(in: characters) : []
+        guard stars || !literal.isEmpty else { return (source, nil) }
+        // A face must not pair with a later code delimiter. Real enclosing code
+        // still wins, and its source must remain byte-for-byte intact.
+        var probe = characters
+        for i in literal where characters[i] == "`" { probe[i] = " " }
+        let code = inlineCodeMask(in: literal.isEmpty ? source : String(probe), characters: probe)
+        if stars { literal.formUnion(kaomojiStarOffsets(in: characters, code: code)) }
         let markerCandidates: [Character] = ["\u{F0000}", "\u{F0001}", "\u{F0002}"]
-        let marker = markerCandidates.first { !source.contains($0) }
+        let marker = stars ? markerCandidates.first { !source.contains($0) } : nil
         let markerOffsets = marker.map {
             strongRepairOffsets(in: characters, code: code, marker: $0)
         } ?? []
-        guard !literalStars.isEmpty || !markerOffsets.isEmpty else { return (source, nil) }
+        guard !literal.isEmpty || !markerOffsets.isEmpty else { return (source, nil) }
 
         var result = ""
         result.reserveCapacity(source.utf8.count)
         for (offset, character) in characters.enumerated() {
             if markerOffsets.contains(offset), let marker { result.append(marker) }
-            if literalStars.contains(offset), !isEscaped(characters, at: offset) {
+            if literal.contains(offset), !code[offset],
+               !isEscaped(characters, at: offset) || literal.contains(offset - 1) {
                 result.append("\\")
             }
             result.append(character)
         }
         return (result, markerOffsets.isEmpty ? nil : marker)
-    }
-
-    private static let kaomojiMouths = Set("ω▽∀Дд益ㅅᴥᗜヮ")
-    private static let kaomojiFaceCharacters = Set("ω▽∀Дд益ㅅᴥᗜヮ´｀`'‘’^＾・･·•｡。；;:°ﾟ˘￣¬≧≦><＞＜つっ╥ＴTＱQoＯＯ-＿_~～ ́̀\\")
-
-    private static func escapingKaomojiBackticks(in source: String) -> String {
-        guard source.utf8.contains(0x60),
-              source.contains("(") || source.contains("（") else { return source }
-        let characters = Array(source)
-        var candidates = Set<Int>()
-        for open in characters.indices where characters[open] == "(" || characters[open] == "（" {
-            let closer: Character = characters[open] == "(" ? ")" : "）"
-            var ticks: [Int] = []
-            var hasMouth = false
-            var close = open + 1
-            while close < min(characters.count, open + 25) {
-                let character = characters[close]
-                if character == closer {
-                    if hasMouth { candidates.formUnion(ticks) }
-                    break
-                }
-                guard kaomojiFaceCharacters.contains(character) else { break }
-                if character == "`" {
-                    // Repeated ticks are intentional Markdown delimiters.
-                    guard characters[close - 1] != "`",
-                          close + 1 == characters.count || characters[close + 1] != "`" else { break }
-                    if !isEscaped(characters, at: close) { ticks.append(close) }
-                }
-                hasMouth = hasMouth || kaomojiMouths.contains(character)
-                close += 1
-            }
-        }
-        guard !candidates.isEmpty else { return source }
-        // Hide face ticks only for this probe. Real code delimiters outside the
-        // face still protect their complete contents, including any face accents.
-        var probe = characters
-        for offset in candidates { probe[offset] = " " }
-        let code = inlineCodeMask(in: String(probe), characters: probe)
-        let literalTicks = candidates.filter { !code[$0] }
-        guard !literalTicks.isEmpty else { return source }
-        var result = ""
-        result.reserveCapacity(source.utf8.count + literalTicks.count)
-        for (offset, character) in characters.enumerated() {
-            if literalTicks.contains(offset) { result.append("\\") }
-            result.append(character)
-        }
-        return result
     }
 
     private static func inlineCodeMask(in source: String, characters: [Character]) -> [Bool] {
@@ -5926,12 +5811,7 @@ private enum MarkdownRenderCache {
 
 private final class MarkdownBlockCacheEntry {
     let blocks: [MarkdownRenderBlock]
-    let context: MarkdownRenderParser.Context
-
-    init(blocks: [MarkdownRenderBlock], context: MarkdownRenderParser.Context = .document) {
-        self.blocks = blocks
-        self.context = context
-    }
+    init(blocks: [MarkdownRenderBlock]) { self.blocks = blocks }
 }
 
 private final class MarkdownAttributedCacheEntry {
@@ -5956,18 +5836,15 @@ private enum StreamingEmphasisPreview {
         case .heading(let level, let text):
             guard let preview = completing(text) else { return }
             kind = .heading(level: level, text: preview)
-        case .quote(let text):
-            guard let preview = completing(text) else { return }
-            kind = .quote(preview)
         case .list(var entries):
-            guard let entry = entries.last, entry.nestedQuoteLines.isEmpty,
+            guard let entry = entries.last,
                   let preview = completing(entry.content) else { return }
             entries[entries.count - 1].content = preview
             kind = .list(entries)
         case .code, .table, .horizontalRule:
             return
         }
-        blocks[blocks.count - 1] = MarkdownRenderBlock(id: last.id, kind: kind)
+        blocks[blocks.count - 1].kind = kind
     }
 
     static func completing(_ source: String) -> String? {
@@ -6139,584 +6016,6 @@ private enum StreamingEmphasisPreview {
     }
 }
 
-private enum MarkdownRenderParser {
-    enum Context {
-        case document
-        case quoteContent
-
-        var cachePrefix: String {
-            switch self {
-            case .document: ""
-            case .quoteContent: "quote-content:"
-            }
-        }
-    }
-
-    static func parse(
-        _ source: String,
-        previewsIncompleteEmphasis: Bool = false,
-        context: Context = .document
-    ) -> [MarkdownRenderBlock] {
-        guard !source.isEmpty else { return [] }
-
-        var blocks: [MarkdownRenderBlock] = []
-        var textLines: [String] = []
-        var quoteLines: [String] = []
-        var listEntries: [MarkdownListEntry] = []
-        var codeLines: [String] = []
-        var fenceMarker: Character?
-        var fenceLength = 0
-        var fenceLanguage = ""
-        var mathCloser: String?
-        let hasDisplayMath = (source.utf8.contains(36) && source.contains("$$"))
-            || (source.utf8.contains(92) && source.contains(#"\["#))
-        let mathOpeningLines = hasDisplayMath ? MarkdownMathSyntax.displayOpeningLines(in: source) : []
-        var reopenStrongAfterList = false
-        var pendingReusableStrongOpenerLineIndex: Int?
-        var pendingStrongCloserLineIndex: Int?
-
-        func appendTextBlock() {
-            guard !textLines.isEmpty else { return }
-            let joined = textLines.joined(separator: "\n")
-            let text = context == .quoteContent ? joined : trimOuterBlankLines(joined)
-            if !text.isEmpty || context == .quoteContent {
-                blocks.append(MarkdownRenderBlock(id: blocks.count, kind: .text(text)))
-            }
-            textLines.removeAll(keepingCapacity: true)
-        }
-
-        func appendQuoteBlock() {
-            guard !quoteLines.isEmpty else { return }
-            let text = trimOuterBlankLines(quoteLines.joined(separator: "\n"))
-            if !text.isEmpty {
-                blocks.append(MarkdownRenderBlock(id: blocks.count, kind: .quote(text)))
-            }
-            quoteLines.removeAll(keepingCapacity: true)
-        }
-
-        func appendListBlock() {
-            guard !listEntries.isEmpty else { return }
-            blocks.append(MarkdownRenderBlock(id: blocks.count, kind: .list(listEntries)))
-            listEntries.removeAll(keepingCapacity: true)
-        }
-
-        func appendHorizontalRule() {
-            blocks.append(MarkdownRenderBlock(id: blocks.count, kind: .horizontalRule))
-        }
-
-        func appendCodeBlock(isClosed: Bool) {
-            let code = codeLines.joined(separator: "\n")
-            blocks.append(
-                MarkdownRenderBlock(
-                    id: blocks.count,
-                    kind: context == .quoteContent
-                        ? .text(code)
-                        : .code(language: fenceLanguage, code: code, isClosed: isClosed)
-                )
-            )
-            codeLines.removeAll(keepingCapacity: true)
-            fenceMarker = nil
-            fenceLength = 0
-            fenceLanguage = ""
-        }
-
-        let sourceLines = source.components(separatedBy: "\n")
-        var sourceLineIndex = 0
-        while sourceLineIndex < sourceLines.count {
-            var line = sourceLines[sourceLineIndex]
-            defer { sourceLineIndex += 1 }
-
-            if let marker = fenceMarker {
-                if isClosingFence(line, marker: marker, minimumLength: fenceLength) {
-                    if context == .quoteContent { codeLines.append(line) }
-                    appendCodeBlock(isClosed: true)
-                } else {
-                    codeLines.append(line)
-                }
-                continue
-            }
-
-            if let closer = mathCloser {
-                textLines.append(line)
-                if line.contains(closer) {
-                    appendTextBlock()
-                    mathCloser = nil
-                }
-                continue
-            }
-            if hasDisplayMath, mathOpeningLines.contains(sourceLineIndex), let closer = MarkdownMathSyntax.displayClosingDelimiter(for: line) {
-                appendTextBlock()
-                appendQuoteBlock()
-                appendListBlock()
-                textLines.append(line)
-                mathCloser = closer
-                continue
-            }
-
-            // Some models start a strong-emphasis span in a list item and put
-            // its closing `**` in following prose. Inline emphasis cannot span
-            // those separately rendered blocks, so close and reopen it at the
-            // boundary while preserving the original list/prose layout.
-            if !listEntries.isEmpty,
-               hasUnclosedStrongDelimiter(listEntries[listEntries.count - 1].content),
-               let repair = strongContinuationRepairBeforeNextBlock(
-                    startingAt: sourceLineIndex,
-                    in: sourceLines
-               ) {
-                listEntries[listEntries.count - 1].content += "**"
-                reopenStrongAfterList = true
-                pendingReusableStrongOpenerLineIndex = repair.reusableOpenerLineIndex
-                pendingStrongCloserLineIndex = repair.closerLineIndex
-            }
-            if pendingStrongCloserLineIndex == sourceLineIndex {
-                line = movingWhitespaceAfterLastStrongDelimiter(in: line)
-                pendingStrongCloserLineIndex = nil
-            }
-            if reopenStrongAfterList,
-               !line.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                if pendingReusableStrongOpenerLineIndex != sourceLineIndex {
-                    line = insertingStrongOpenerAfterLeadingWhitespace(in: line)
-                }
-                pendingReusableStrongOpenerLineIndex = nil
-                reopenStrongAfterList = false
-            }
-
-            if let opening = openingFence(in: line) {
-                appendTextBlock()
-                appendQuoteBlock()
-                appendListBlock()
-                fenceMarker = opening.marker
-                fenceLength = opening.length
-                fenceLanguage = opening.language
-                // Embedded code/table widgets retain their existing rendering
-                // boundary. In quotes keep their exact source in one text block,
-                // so a heading-looking line inside a fence is never reparsed.
-                if context == .quoteContent { codeLines.append(line) }
-                continue
-            }
-
-            if let parsedTable = MarkdownTableParser.parse(
-                startingAt: sourceLineIndex,
-                in: sourceLines
-            ) {
-                appendTextBlock()
-                appendQuoteBlock()
-                appendListBlock()
-                blocks.append(
-                    MarkdownRenderBlock(
-                        id: blocks.count,
-                        kind: context == .quoteContent
-                            ? .text(sourceLines[sourceLineIndex..<parsedTable.nextLineIndex].joined(separator: "\n"))
-                            : .table(parsedTable.table)
-                    )
-                )
-                sourceLineIndex = parsedTable.nextLineIndex - 1
-                continue
-            }
-
-            if isHorizontalRule(line) {
-                if context == .quoteContent {
-                    appendListBlock()
-                    textLines.append(line)
-                    continue
-                }
-                appendTextBlock()
-                appendQuoteBlock()
-                appendListBlock()
-                appendHorizontalRule()
-                continue
-            }
-
-            if let heading = headingContent(in: line) {
-                appendTextBlock()
-                appendQuoteBlock()
-                appendListBlock()
-                blocks.append(
-                    MarkdownRenderBlock(
-                        id: blocks.count,
-                        kind: .heading(level: heading.level, text: heading.text)
-                    )
-                )
-                continue
-            }
-
-            if context == .document, !listEntries.isEmpty,
-               let nestedQuoteLine = nestedListBlockquoteContent(in: line) {
-                listEntries[listEntries.count - 1].nestedQuoteLines.append(nestedQuoteLine)
-                continue
-            }
-
-            if let quoteLine = blockquoteContent(in: line) {
-                if context == .quoteContent {
-                    appendListBlock()
-                    textLines.append(line)
-                    continue
-                }
-                appendTextBlock()
-                appendListBlock()
-                quoteLines.append(quoteLine)
-                continue
-            }
-
-            if let listEntry = listEntry(in: line) {
-                appendTextBlock()
-                appendQuoteBlock()
-                listEntries.append(listEntry)
-                continue
-            }
-
-            appendQuoteBlock()
-            appendListBlock()
-            textLines.append(line)
-        }
-
-        if fenceMarker != nil {
-            appendCodeBlock(isClosed: false)
-        } else {
-            appendQuoteBlock()
-            appendListBlock()
-            appendTextBlock()
-        }
-
-        if blocks.isEmpty {
-            blocks.append(MarkdownRenderBlock(id: 0, kind: .text(source)))
-        }
-        if previewsIncompleteEmphasis {
-            StreamingEmphasisPreview.apply(to: &blocks, source: source)
-        }
-        return blocks
-    }
-
-    private static func openingFence(in line: String) -> (marker: Character, length: Int, language: String)? {
-        let trimmed = line.drop { $0 == " " || $0 == "\t" }
-        guard let first = trimmed.first, first == "`" || first == "~" else { return nil }
-
-        var length = 0
-        var index = trimmed.startIndex
-        while index < trimmed.endIndex, trimmed[index] == first {
-            length += 1
-            index = trimmed.index(after: index)
-        }
-        guard length >= 3 else { return nil }
-
-        let language = String(trimmed[index...])
-            .trimmingCharacters(in: .whitespacesAndNewlines)
-        return (first, length, language)
-    }
-
-    private static func isClosingFence(
-        _ line: String,
-        marker: Character,
-        minimumLength: Int
-    ) -> Bool {
-        let trimmed = line.drop { $0 == " " || $0 == "\t" }
-        var length = 0
-        var index = trimmed.startIndex
-        while index < trimmed.endIndex, trimmed[index] == marker {
-            length += 1
-            index = trimmed.index(after: index)
-        }
-        guard length >= minimumLength else { return false }
-        let rest = trimmed[index...].trimmingCharacters(in: .whitespacesAndNewlines)
-        return rest.isEmpty
-    }
-
-    private static func blockquoteContent(in line: String) -> String? {
-        let leadingTrimmed = line.drop { $0 == " " || $0 == "\t" }
-        guard leadingTrimmed.first == ">" else { return nil }
-        var index = leadingTrimmed.index(after: leadingTrimmed.startIndex)
-        if index < leadingTrimmed.endIndex,
-           leadingTrimmed[index] == " " || leadingTrimmed[index] == "\t" {
-            index = leadingTrimmed.index(after: index)
-        }
-        return String(leadingTrimmed[index...])
-    }
-
-    private static func nestedListBlockquoteContent(in line: String) -> String? {
-        var indentation = 0
-        var index = line.startIndex
-        while index < line.endIndex {
-            if line[index] == " " {
-                indentation += 1
-            } else if line[index] == "\t" {
-                indentation += 4
-            } else {
-                break
-            }
-            index = line.index(after: index)
-        }
-        guard indentation >= 2,
-              index < line.endIndex,
-              line[index] == ">" else { return nil }
-        index = line.index(after: index)
-        if index < line.endIndex,
-           line[index] == " " || line[index] == "\t" {
-            index = line.index(after: index)
-        }
-        return String(line[index...])
-    }
-
-    private static func headingContent(in line: String) -> (level: Int, text: String)? {
-        let trimmed = line.drop { $0 == " " || $0 == "\t" }
-        var level = 0
-        var index = trimmed.startIndex
-        while index < trimmed.endIndex, trimmed[index] == "#", level < 6 {
-            level += 1
-            index = trimmed.index(after: index)
-        }
-        guard level > 0,
-              index < trimmed.endIndex,
-              trimmed[index] == " " || trimmed[index] == "\t" else { return nil }
-        while index < trimmed.endIndex, trimmed[index] == " " || trimmed[index] == "\t" {
-            index = trimmed.index(after: index)
-        }
-        var content = String(trimmed[index...]).trimmingCharacters(in: .whitespacesAndNewlines)
-        content = content.replacingOccurrences(
-            of: #"\s+#+\s*$"#,
-            with: "",
-            options: .regularExpression
-        )
-        guard !content.isEmpty else { return nil }
-        return (level, content)
-    }
-
-    private static func listEntry(in line: String) -> MarkdownListEntry? {
-        let trimmed = line.drop { $0 == " " || $0 == "\t" }
-        guard !trimmed.isEmpty else { return nil }
-
-        if let marker = trimmed.first, marker == "-" || marker == "+" || marker == "*" {
-            let contentStart = trimmed.index(after: trimmed.startIndex)
-            guard contentStart < trimmed.endIndex,
-                  trimmed[contentStart] == " " || trimmed[contentStart] == "\t" else { return nil }
-            let content = String(trimmed[contentStart...])
-                .trimmingCharacters(in: .whitespacesAndNewlines)
-            guard !content.isEmpty else { return nil }
-            return MarkdownListEntry(marker: "•", content: content, isOrdered: false)
-        }
-
-        var index = trimmed.startIndex
-        while index < trimmed.endIndex, trimmed[index].isNumber {
-            index = trimmed.index(after: index)
-        }
-        guard index > trimmed.startIndex,
-              index < trimmed.endIndex,
-              trimmed[index] == "." || trimmed[index] == ")" else { return nil }
-        let number = String(trimmed[..<index])
-        index = trimmed.index(after: index)
-        guard index < trimmed.endIndex,
-              trimmed[index] == " " || trimmed[index] == "\t" else { return nil }
-        let content = String(trimmed[index...])
-            .trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !content.isEmpty else { return nil }
-        return MarkdownListEntry(marker: "\(number).", content: content, isOrdered: true)
-    }
-
-    private struct StrongContinuationRepair {
-        let reusableOpenerLineIndex: Int?
-        let closerLineIndex: Int
-    }
-
-    private static func strongContinuationRepairBeforeNextBlock(
-        startingAt startIndex: Int,
-        in lines: [String]
-    ) -> StrongContinuationRepair? {
-        guard lines.indices.contains(startIndex) else { return nil }
-        let upperBound = min(lines.count, startIndex + 16)
-        var continuationDelimiterCount = 0
-        var reusableOpenerLineIndex: Int?
-        var firstContentSeen = false
-        for index in startIndex..<upperBound {
-            let line = lines[index]
-            if MarkdownTableParser.parse(startingAt: index, in: lines) != nil {
-                return nil
-            }
-            if isStrongContinuationBoundary(line) {
-                return nil
-            }
-            var delimiterOffsets = strongDelimiterOffsets(in: line)
-            if !firstContentSeen,
-               !line.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                firstContentSeen = true
-                if reusableLeadingStrongOpenerOffset(
-                    in: line,
-                    offsets: delimiterOffsets
-                ) != nil {
-                    reusableOpenerLineIndex = index
-                    delimiterOffsets.removeFirst()
-                }
-            }
-            continuationDelimiterCount += delimiterOffsets.count
-            // The list entry already owns an odd delimiter count. Only an odd
-            // continuation count actually balances it; a self-contained
-            // `**bold**` paragraph must not be pulled into the list item.
-            if !continuationDelimiterCount.isMultiple(of: 2) {
-                return StrongContinuationRepair(
-                    reusableOpenerLineIndex: reusableOpenerLineIndex,
-                    closerLineIndex: index
-                )
-            }
-            if continuationDelimiterCount > 0 {
-                return nil
-            }
-        }
-        return nil
-    }
-
-    private static func reusableLeadingStrongOpenerOffset(
-        in line: String,
-        offsets: [Int]
-    ) -> Int? {
-        // A self-contained `**bold**` line must keep the existing even-count
-        // protection. Only reuse a single exact opener on the first prose line.
-        guard offsets.count == 1 else { return nil }
-        let characters = Array(line)
-        let leadingWhitespaceCount = characters.prefix {
-            $0 == " " || $0 == "\t"
-        }.count
-        let contentOffset = leadingWhitespaceCount + 2
-        guard offsets[0] == leadingWhitespaceCount,
-              contentOffset < characters.count,
-              !characters[contentOffset].unicodeScalars.allSatisfy(
-                CharacterSet.whitespacesAndNewlines.contains
-              ) else { return nil }
-        return leadingWhitespaceCount
-    }
-
-    private static func insertingStrongOpenerAfterLeadingWhitespace(in line: String) -> String {
-        let characters = Array(line)
-        let insertionOffset = characters.prefix {
-            $0 == " " || $0 == "\t"
-        }.count
-        if insertionOffset + 1 < characters.count,
-           characters[insertionOffset] == "*",
-           characters[insertionOffset + 1] == "*" {
-            return line
-        }
-        return String(characters[..<insertionOffset])
-            + "**"
-            + String(characters[insertionOffset...])
-    }
-
-    private static func movingWhitespaceAfterLastStrongDelimiter(in line: String) -> String {
-        let characters = Array(line)
-        guard let delimiterOffset = strongDelimiterOffsets(in: line).last else { return line }
-        var whitespaceStart = delimiterOffset
-        while whitespaceStart > 0 {
-            let previous = characters[whitespaceStart - 1]
-            guard previous == " " || previous == "\t" else { break }
-            whitespaceStart -= 1
-        }
-        guard whitespaceStart < delimiterOffset else { return line }
-        let leading = String(characters[..<whitespaceStart])
-        let whitespace = String(characters[whitespaceStart..<delimiterOffset])
-        let trailingStart = delimiterOffset + 2
-        let trailing = trailingStart < characters.count
-            ? String(characters[trailingStart...])
-            : ""
-        return leading + "**" + whitespace + trailing
-    }
-
-    private static func isStrongContinuationBoundary(_ line: String) -> Bool {
-        openingFence(in: line) != nil
-            || headingContent(in: line) != nil
-            || blockquoteContent(in: line) != nil
-            || listEntry(in: line) != nil
-            || isHorizontalRule(line)
-    }
-
-    private static func hasUnclosedStrongDelimiter(_ source: String) -> Bool {
-        var count = 0
-        scanStrongDelimiters(in: source) { count += 1 }
-        return !count.isMultiple(of: 2)
-    }
-
-    private static func scanStrongDelimiters(
-        in source: String,
-        onDelimiter: () -> Void
-    ) {
-        for _ in strongDelimiterOffsets(in: source) {
-            onDelimiter()
-        }
-    }
-
-    private static func strongDelimiterOffsets(in source: String) -> [Int] {
-        let characters = Array(source)
-        var offsets: [Int] = []
-        var codeDelimiterLength: Int?
-        var index = 0
-        while index < characters.count {
-            if characters[index] == "`", !isEscaped(characters, at: index) {
-                let start = index
-                while index < characters.count, characters[index] == "`" {
-                    index += 1
-                }
-                let runLength = index - start
-                if codeDelimiterLength == runLength {
-                    codeDelimiterLength = nil
-                } else if codeDelimiterLength == nil {
-                    codeDelimiterLength = runLength
-                }
-                continue
-            }
-            if codeDelimiterLength == nil,
-               index + 1 < characters.count,
-               characters[index] == "*",
-               characters[index + 1] == "*",
-               (index == 0 || characters[index - 1] != "*"),
-               (index + 2 == characters.count || characters[index + 2] != "*"),
-               !isEscaped(characters, at: index) {
-                offsets.append(index)
-                index += 2
-                continue
-            }
-            index += 1
-        }
-        return offsets
-    }
-
-    private static func isEscaped(_ characters: [Character], at index: Int) -> Bool {
-        guard index > 0 else { return false }
-        var slashCount = 0
-        var cursor = index - 1
-        while characters[cursor] == "\\" {
-            slashCount += 1
-            guard cursor > 0 else { break }
-            cursor -= 1
-        }
-        return !slashCount.isMultiple(of: 2)
-    }
-
-    private static func isHorizontalRule(_ line: String) -> Bool {
-        let trimmed = line.trimmingCharacters(in: .whitespacesAndNewlines)
-        if trimmed == "⸻" { return true }
-        guard let marker = trimmed.first, marker == "-" || marker == "*" || marker == "_" else {
-            return false
-        }
-        var markerCount = 0
-        for character in trimmed {
-            if character == marker {
-                markerCount += 1
-            } else if character == " " || character == "\t" {
-                continue
-            } else {
-                return false
-            }
-        }
-        return markerCount >= 3
-    }
-
-    private static func trimOuterBlankLines(_ text: String) -> String {
-        var lines = text.components(separatedBy: "\n")
-        while lines.first?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == true {
-            lines.removeFirst()
-        }
-        while lines.last?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == true {
-            lines.removeLast()
-        }
-        return lines.joined(separator: "\n")
-    }
-}
-
 // Preserve one document and its fixed code width while bounding display height.
 // The measured document size remains the only size reported to the transcript.
 private final class CodeViewportTextView: UITextView, TextSelectionAutoscrollDocument {
@@ -6869,5 +6168,11 @@ private final class CodeViewportDocumentView: UIView {
         let offset = CGPoint(x: 0, y: originY)
         if textView.contentOffset != offset { textView.setContentOffset(offset, animated: false) }
         textView.alignDocumentOrigin()
+    }
+}
+
+extension MessageMarkdownView {
+    static func completedBlocks(for text: String) -> [MarkdownRenderBlock] {
+        MarkdownRenderCache.blocks(for: text)
     }
 }

@@ -55,6 +55,11 @@ private struct DocumentAttachmentOptionsView: View {
             Form {
                 Section {
                     Text(attachment.fileName ?? L10n.lookup("文件"))
+                    Label(L10n.lookup("预览文件"), systemImage: "doc.text.magnifyingglass")
+                        .foregroundStyle(.tint)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .contentShape(Rectangle())
+                        .modifier(AttachmentFilePreview(attachment: attachment, onError: { error = $0 }))
                     Toggle(L10n.lookup("仅提取文字"), isOn: $options.textOnly)
                     Text(L10n.lookup("开启 OCR 时，页面与图片由所选 OCR 模型识别；关闭时交给支持图片的聊天模型。纯文本模型只读取正文。"))
                         .font(.caption).foregroundStyle(.secondary)

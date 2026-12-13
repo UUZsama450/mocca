@@ -49,6 +49,7 @@ enum MarkerLiteralTests {
 
         let harness = StreamingHarness()
         let messageID = UUID()
+        harness.reactionRequestedMessageIDs.insert(messageID)
         harness.searchImageCandidatesByMessageID[messageID] = [candidate]
         for marker in markers {
             for text in ["```markdown\n\(marker)\n```", "``\(marker)``", "~~~\n\(marker)\n~~~"] {
@@ -97,7 +98,8 @@ enum MarkerLiteralTests {
         equal(CitationMarkupResolver.prepare("`" + citation + "` and " + citation, citationSources: sources).tokens.count, 1, "mixed citation example")
 
         let codeAfterReaction = "```text\n\n\n  intact  \n```\n"
-        equal(AIMessageReactionCodec.parse(reaction + codeAfterReaction).content, codeAfterReaction, "reaction cleanup preserves neighboring code")
+        equal(AIMessageReactionCodec.parse(reaction + codeAfterReaction).content, reaction + codeAfterReaction, "mid-message marker and following code remain verbatim")
+        equal(AIMessageReactionCodec.parse(codeAfterReaction + reaction).content, codeAfterReaction, "footer cleanup preserves preceding code")
         equal(final("```text\n" + search + "\n```\n" + generated), "```text\n" + search + "\n```\n", "generation cleanup preserves preceding code")
         equal(SearchImageSelectionCodec.parse("```text\n" + search + "\n```\n" + search, candidates: [candidate]).requests.count, 1, "directive after closed example")
         equal(final("text `example\\`\n" + generated), "text `example\\`", "backslash does not escape a code-span closing tick")

@@ -47,6 +47,7 @@ enum ErrorLocalization {
     static func lookup(_ key: String) -> String { key }
     static func format(_ key: String, _ values: [CVarArg]) -> String { String(format: key, arguments: values) }
 }
+typealias L10n = ErrorLocalization
 struct MCPServerRuntimeState {
     enum Status { case idle, connecting }
     var status: Status = .idle
@@ -63,6 +64,7 @@ final class ModelFixture {
     var conversationStoreSaveExecutor: SaveExecutor? = SaveExecutor()
     var streamingCheckpoints = StreamingCheckpoints()
     var mcpRefreshRequestIDs: [UUID: UUID] = [:]
+    var hasActiveAttachmentWork = false
     var canRestore = true
     var canSave = true
     var blocks = 0

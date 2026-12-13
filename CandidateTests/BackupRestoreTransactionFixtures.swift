@@ -267,6 +267,22 @@ try sandbox("credential-commit-check") { _ in
         keychain[index] = old
     }
 }
+try sandbox("attachment-in-progress") { root in
+    let model = ModelFixture()
+    model.hasActiveAttachmentWork = true
+    let before = model.allValues
+    do {
+        _ = try model.performBackupRestoreTransaction(root: root, prepareFiles: { _ in
+            fatalError("restore must not stage files during an attachment import")
+        }, restore: { _ in
+            fatalError("restore must not replace messages during an attachment import")
+        })
+        fatalError("restore unexpectedly succeeded")
+    } catch BackupServiceError.restoreFailed(let reason) {
+        check(reason.contains("附件"), "restore explains the active attachment import")
+    }
+    check(!model.stopped && model.allValues == before, "preflight preserves streaming and model state")
+}
 for outcome in ["success", "modelFailure", "rollbackFailure", "cleanupFailureAfterRollback", "cleanupFailureAfterSuccess", "checkpointFailure", "drainFailure"] {
     try sandbox("orchestration-" + outcome) { root in
         let model = ModelFixture()
