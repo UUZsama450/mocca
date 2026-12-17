@@ -83,8 +83,15 @@ enum MistralRequestPolicy {
         if part["type"] as? String == "tool_reference" {
             // Citation deltas can omit ref_id, although native input validation
             // requires it. Replay the visible source instead of inventing IDs.
-            var citations = NativeSearchCitations()
-            return ["type": "text", "text": citations.annotations([part]) ?? (part["title"] as? String ?? "")]
+            // Only the provider's stateless tool continuation needs this text.
+            // The chat transcript stores its citation separately.
+            let title = part["title"] as? String ?? ""
+            guard let link = NativeSearchSource(part, cited: true) else { return ["type": "text", "text": title] }
+            let label = (link.title.isEmpty ? link.url : link.title)
+                .replacingOccurrences(of: "\\", with: "\\\\")
+                .replacingOccurrences(of: "[", with: "\\[")
+                .replacingOccurrences(of: "]", with: "\\]")
+            return ["type": "text", "text": " [\(label)](<\(link.url)>) "]
         }
         if part["type"] as? String == "thinking", let thinking = part["thinking"] as? [[String: Any]] {
             var value = part
@@ -134,51 +141,22 @@ enum MistralRequestPolicy {
 struct MistralConversationDecoder {
     private var entries: [Int: [String: Any]] = [:]
     private var contentByIndex: [Int: [Int: [String: Any]]] = [:]
-    private var citations = NativeSearchCitations()
+    private var search = NativeSearchObserver()
     private(set) var finished = false
     private(set) var files: [[String: Any]] = []
     private var seenFileIDs = Set<String>()
-    private var sourcesByID: [String: [String: Any]] = [:]
-    private var pendingText = ""
 
-    init(previousEntries: [[String: Any]] = []) {
-        for entry in previousEntries where entry["type"] as? String == "tool.execution" {
-            registerResults(entry["info"] as? [String: Any] ?? [:], includeFiles: false)
-        }
-    }
-
-    private mutating func registerResults(_ info: [String: Any], includeFiles: Bool) {
+    private mutating func registerResults(_ info: [String: Any]) -> Any? {
         let result: Any?
         if let text = info["result"] as? String, let data = text.data(using: .utf8) {
             result = try? JSONSerialization.jsonObject(with: data)
         } else { result = info["result"] }
-        if let sources = result as? [String: [String: Any]] {
-            for (id, source) in sources where source["url"] as? String != nil { sourcesByID[id] = source }
-        }
-        if includeFiles, let results = result as? [[String: Any]] {
+        if let results = result as? [[String: Any]] {
             for file in results where file["type"] as? String == "file_url" {
                 if let url = file["file_url"] as? String, seenFileIDs.insert(url).inserted { files.append(file) }
             }
         }
-    }
-
-    private mutating func renderText(_ text: String, final: Bool = false) -> [ChatStreamEvent] {
-        pendingText += text
-        var result = ""
-        while let start = pendingText.firstIndex(of: "[") {
-            result += pendingText[..<start]
-            pendingText = String(pendingText[start...])
-            guard let end = pendingText.firstIndex(of: "]") else {
-                if final || pendingText.count > 128 { result += pendingText; pendingText = "" }
-                return result.isEmpty ? [] : [.text(result)]
-            }
-            let id = String(pendingText[pendingText.index(after: pendingText.startIndex)..<end])
-            var link = NativeSearchCitations()
-            result += sourcesByID[id].flatMap { link.annotations([$0]) } ?? String(pendingText[...end])
-            pendingText = String(pendingText[pendingText.index(after: end)...])
-        }
-        result += pendingText; pendingText = ""
-        return result.isEmpty ? [] : [.text(result)]
+        return result
     }
 
     mutating func consume(_ event: [String: Any]) throws -> [ChatStreamEvent] {
@@ -190,7 +168,10 @@ struct MistralConversationDecoder {
             throw AIChatServiceError.providerStreamError(error["message"] as? String ?? ErrorLocalization.lookup("服务商中断了回复"))
         case "conversation.response.done":
             finished = true
-            var result = renderText("", final: true)
+            var result: [ChatStreamEvent] = []
+            if let update = search.mistralFinish(event["usage"] as? [String: Any]) {
+                result.append(.nativeSearch(update))
+            }
             guard let usage = event["usage"] as? [String: Any] else { return result }
             result.append(.usage(StreamUsage(promptTokens: usage["prompt_tokens"] as? Int,
                                        completionTokens: usage["completion_tokens"] as? Int,
@@ -231,7 +212,14 @@ struct MistralConversationDecoder {
             for key in ["id", "model", "name", "created_at", "info"] { if let value = event[key] { entry[key] = value } }
             if let fragment = event["arguments"] as? String { entry["arguments"] = (entry["arguments"] as? String ?? "") + fragment }
             entries[index] = entry
-            if type == "tool.execution.done" { registerResults(entry["info"] as? [String: Any] ?? [:], includeFiles: true) }
+            let done = type == "tool.execution.done"
+            let info = entry["info"] as? [String: Any] ?? [:]
+            let results = done ? registerResults(info) : nil
+            if let update = search.mistralExecution(
+                name: entry["name"] as? String ?? "", id: String(index), done: done,
+                failed: info["error"] != nil || event["error"] != nil || event["status"] as? String == "failed",
+                results: results
+            ) { return [.nativeSearch(update)] }
             return []
         default:
             return []
@@ -241,14 +229,15 @@ struct MistralConversationDecoder {
     private mutating func contentEvents(_ part: [String: Any]) -> [ChatStreamEvent] {
         switch part["type"] as? String {
         case "text":
-            return renderText(part["text"] as? String ?? "")
+            guard let text = part["text"] as? String, !text.isEmpty else { return [] }
+            return [.text(text)]
         case "thinking":
             return (part["thinking"] as? [[String: Any]] ?? []).compactMap {
                 guard $0["type"] as? String == "text", let text = $0["text"] as? String, !text.isEmpty else { return nil }
                 return .reasoning(text)
             }
         case "tool_reference":
-            return citations.annotations([part]).map { [.text($0)] } ?? []
+            return search.mistralReference(part).map { [.nativeSearch($0)] } ?? []
         case "tool_file":
             if let id = part["file_id"] as? String, seenFileIDs.insert(id).inserted {
                 // The same artifact can appear first as an execution download,

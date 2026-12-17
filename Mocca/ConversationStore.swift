@@ -18,6 +18,44 @@ struct Conversation: Codable, Identifiable, Hashable {
     /// Optional so existing conversation records decode without a migration.
     var groupModelSelections: [String: ModelSelection]?
     var truncateIndex: Int
+    enum ContextAction: String, Codable, Hashable { case compressed, cleared }
+    var contextAction: ContextAction? {
+        didSet {
+            if contextAction != .compressed { compressionMarkerAfterGroup = nil }
+        }
+    }
+    /// UI only. The provider boundary stays at truncateIndex even when we
+    /// retain recent turns. Older records did not store the operation position.
+    var compressionMarkerAfterGroup: String?
+
+    // Old recordings had only the boundary and summary. A new clear operation
+    // must remain identifiable even if it leaves an earlier summary in place.
+    var compressedContextText: String? {
+        guard truncateIndex >= 0, contextAction != .cleared,
+              let summary, !summary.isEmpty else { return nil }
+        return summary
+    }
+
+    // Automatic window maintenance has its own cursor while a manual boundary
+    // is active. Never rewrite the summary the user is inspecting or re-summarize
+    // the recent verbatim tail into the next chat request.
+    struct WindowSummary: Codable, Hashable {
+        var text: String?
+        var count: Int
+    }
+    var separateWindowSummary: WindowSummary?
+    var rollingSummary: WindowSummary {
+        get { separateWindowSummary ?? WindowSummary(text: summary, count: lastSummarizedMessageCount) }
+        set {
+            if truncateIndex >= 0 {
+                separateWindowSummary = newValue
+            } else {
+                separateWindowSummary = nil
+                summary = newValue.text
+                lastSummarizedMessageCount = newValue.count
+            }
+        }
+    }
     var versionSelections: [String: Int]
     var summary: String?
     var lastSummarizedMessageCount: Int
@@ -121,6 +159,8 @@ struct ChatMessage: Codable, Identifiable, Hashable {
     /// existing persisted messages backward compatible and means expanded.
     var historicalImagesCollapsed: Bool?
     var toolEvents: [ToolEvent]
+    /// Optional since older backups contain only client tool events.
+    var nativeSearch: NativeSearchSummary?
     var tokenUsage: TokenUsage?
     var modelID: String?
     var providerID: String?
@@ -153,6 +193,7 @@ struct ChatMessage: Codable, Identifiable, Hashable {
 
     mutating func interruptUnfinishedGeneration() {
         status = .interrupted
+        nativeSearch?.interruptIfRunning()
         for index in reasoningSegments.indices where reasoningSegments[index].finishedAt == nil {
             reasoningSegments[index].finishedAt = max(updatedAt, reasoningSegments[index].startedAt ?? updatedAt)
         }
@@ -181,6 +222,7 @@ struct ChatMessage: Codable, Identifiable, Hashable {
         attachments: [MessageAttachment] = [],
         historicalImagesCollapsed: Bool? = nil,
         toolEvents: [ToolEvent] = [],
+        nativeSearch: NativeSearchSummary? = nil,
         tokenUsage: TokenUsage? = nil,
         modelID: String? = nil,
         providerID: String? = nil,
@@ -209,6 +251,8 @@ struct ChatMessage: Codable, Identifiable, Hashable {
         self.attachments = attachments
         self.historicalImagesCollapsed = historicalImagesCollapsed
         self.toolEvents = toolEvents
+        self.nativeSearch = nativeSearch
+        if status != .streaming { self.nativeSearch?.interruptIfRunning() }
         self.tokenUsage = tokenUsage
         self.modelID = modelID
         self.providerID = providerID
@@ -561,6 +605,8 @@ extension ConversationSnapshot {
             // A summary of the previously visible path cannot cover them.
             if conversation.summary?.isEmpty == false { conversation.truncateIndex = -1 }
             conversation.summary = nil
+            conversation.contextAction = nil
+            conversation.separateWindowSummary = nil
             conversation.lastSummarizedMessageCount = 0
             conversation.chatSuggestions = []
         }
@@ -631,6 +677,7 @@ enum StreamingMessageRecovery {
         current.reasoningSegments = incoming.reasoningSegments
         current.attachments = incoming.attachments
         current.toolEvents = incoming.toolEvents
+        current.nativeSearch = incoming.nativeSearch
         current.tokenUsage = incoming.tokenUsage
         current.interruptionReason = incoming.interruptionReason
         current.streamingRevision = revision

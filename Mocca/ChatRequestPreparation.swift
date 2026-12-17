@@ -16,24 +16,34 @@ enum ChatRequestPreparation {
         progress: (String) -> Void = { _ in },
         report: (UUID, String) -> Void = { _, _ in }
     ) async throws -> [ChatRequestMessage] {
-        // Generated documents are available in history. Keep their names in context
-        // without reopening an output PDF or expanding an output ZIP on every turn.
+        // Resolve duplicates only when the selected history actually includes
+        // local file replies. An explicit reattachment wins over automatic reuse.
+        lazy var explicitlyAttached: Set<String> = Set(contextMessages.lazy
+            .filter { $0.role == .user && $0.isPendingUserSend != true }
+            .flatMap(\.attachments).compactMap { $0.metadata["reply_file_origin"] })
+
         let outgoing = contextMessages.compactMap { message -> ChatMessage? in
             guard message.isPendingUserSend != true else { return nil }
             guard message.role == .assistant, !message.attachments.isEmpty else { return message }
             // Exclude automatic reuse before quota, OCR and image-reference selection.
             // A user explicitly attaching the same image again remains a new upload.
             var message = message
+            // Match the original batch before exclusion, reattachment or ZIP
+            // expansion replaces its files with names or individual members.
+            ToolHistoryContext.omitCoveredFileResults(from: &message)
             let originals = message.attachments.filter { $0.isGeneratedReplyImage && !$0.allowsGeneratedHistory }
             if !originals.isEmpty {
                 let omitted = Set(originals.map(\.id))
                 message.attachments.removeAll { omitted.contains($0.id) }
                 message.text += (message.text.isEmpty ? "" : "\n\n") + "[生成图片 \(originals.count) 张，未附原图]"
             }
-            let files = message.attachments.filter { $0.metadata["source"] == AttachmentStore.generatedFileSource }
+            let files = message.attachments.filter {
+                $0.isGeneratedReplyFile && (!$0.includesReplyFileContent || explicitlyAttached.contains($0.id.uuidString))
+            }
             guard !files.isEmpty else { return message }
             var copy = message
-            copy.attachments.removeAll { $0.metadata["source"] == AttachmentStore.generatedFileSource }
+            let omitted = Set(files.map(\.id))
+            copy.attachments.removeAll { omitted.contains($0.id) }
             let names = files.map { $0.fileName ?? "文件" }.joined(separator: "、")
             copy.text += (copy.text.isEmpty ? "" : "\n\n") + "[生成的文件：\(names)]"
             return copy
@@ -110,7 +120,7 @@ enum ChatRequestPreparation {
         for (messageIndex, message) in contextMessages.enumerated() {
             try Task.checkCancellation()
             var content = message.role == .assistant
-                ? ToolHistoryContext.appending(to: message.text, events: message.toolEvents)
+                ? ToolHistoryContext.appending(to: message.textForReading, events: message.toolEvents)
                 : message.text
             let imageAttachments = message.attachments.filter { $0.kind == .image }
             let isNewestUserMessage = isNewestUserTurn(message)

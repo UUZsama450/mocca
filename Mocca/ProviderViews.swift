@@ -12,6 +12,7 @@ struct ProviderSettingsView: View {
     @Environment(AppModel.self) private var model
     @Environment(\.dismiss) private var dismiss
     @State private var editingProvider: ProviderConfiguration?
+    @State private var providerError: String?
     let context: SettingsPageContext
     let showsSetupHint: Bool
 
@@ -84,7 +85,7 @@ struct ProviderSettingsView: View {
                     ForEach(model.providers) { provider in
                         providerRow(provider, showsEnableToggle: true)
                     }
-                    .onDelete(perform: model.deleteProviders)
+                    .onDelete { checkSave(model.deleteProviders(at: $0)) }
                 }
             }
         }
@@ -111,7 +112,7 @@ struct ProviderSettingsView: View {
                     }
                     Section {
                         Button {
-                            model.restoreDefaultProviders()
+                            checkSave(model.restoreDefaultProviders())
                         } label: {
                             Label(L10n.lookup("恢复缺失的默认服务商"), systemImage: "arrow.counterclockwise")
                         }
@@ -122,11 +123,23 @@ struct ProviderSettingsView: View {
                 .accessibilityLabel(L10n.lookup("添加服务商"))
             }
         }
+        .onAppear { model.retryUnavailableProviderKeys() }
+        .alert(L10n.lookup("服务商"), isPresented: Binding(
+            get: { providerError != nil }, set: { if !$0 { providerError = nil } }
+        )) {
+            Button(L10n.lookup("好"), role: .cancel) {}
+        } message: {
+            Text(providerError ?? "")
+        }
         .sheet(item: $editingProvider) { provider in
             ProviderEditorView(configuration: provider) { saved in
                 model.upsertProvider(saved)
             }
         }
+    }
+
+    private func checkSave(_ saved: Bool) {
+        if !saved { providerError = L10n.lookup("服务商配置保存失败，请稍后重试。") }
     }
 
     private var favoriteProviders: [ProviderConfiguration] {
@@ -139,6 +152,10 @@ struct ProviderSettingsView: View {
     ) -> some View {
         HStack(spacing: 10) {
             Button {
+                guard !model.unavailableProviderIDs.contains(provider.id) else {
+                    providerError = L10n.lookup("部分服务商的密钥暂时无法读取。请解锁设备后重新打开服务商设置。")
+                    return
+                }
                 editingProvider = provider
             } label: {
                 HStack(spacing: 12) {
@@ -172,7 +189,7 @@ struct ProviderSettingsView: View {
                     L10n.lookup("启用"),
                     isOn: Binding(
                         get: { provider.enabled },
-                        set: { model.setProviderEnabled($0, id: provider.id) }
+                        set: { checkSave(model.setProviderEnabled($0, id: provider.id)) }
                     )
                 )
                 .labelsHidden()
@@ -718,7 +735,7 @@ struct ProviderEditorView: View {
         configuration.chatPath = configuration.chatPath.trimmingCharacters(in: .whitespacesAndNewlines)
         configuration.group = configuration.group.trimmingCharacters(in: .whitespacesAndNewlines)
         guard onSave(configuration) else {
-            saveErrorMessage = L10n.lookup("供应商配置没有安全写入，原头像仍保留。请再试一次。")
+            saveErrorMessage = L10n.lookup("服务商配置保存失败，请稍后重试。")
             isSaveErrorPresented = true
             return
         }

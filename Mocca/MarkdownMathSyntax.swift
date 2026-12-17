@@ -124,21 +124,26 @@ enum MarkdownMathSyntax {
     ) {
         var index = 0
         // Index backtick runs once. Unmatched runs must not repeatedly scan the suffix.
-        var runs: [Int: [Int]] = [:]
         var runLengths: [Int: Int] = [:]
-        var scan = 0
-        while scan < units.count {
-            if units[scan] == 92 { scan += 2; continue }
-            if units[scan] == 96 {
-                let start = scan
-                while scan < units.count, units[scan] == 96 { scan += 1 }
-                runs[scan - start, default: []].append(start)
-                runLengths[start] = scan - start
-            } else { scan += 1 }
-        }
         var nextRun: [Int: Int] = [:]
-        for positions in runs.values {
-            for (a, b) in zip(positions, positions.dropFirst()) { nextRun[a] = b }
+        var closerByWidth: [Int: Int] = [:]
+        var scan = units.count
+        while scan > 0 {
+            guard units[scan - 1] == 96 else { scan -= 1; continue }
+            let end = scan
+            while scan > 0, units[scan - 1] == 96 { scan -= 1 }
+            var prefix = scan
+            while prefix > 0, units[prefix - 1] == 92 { prefix -= 1 }
+            // Outside code, an odd backslash escapes the first tick only. Inside
+            // code, the full run can close a span regardless of backslashes.
+            let opener = scan + (scan - prefix) % 2
+            if opener < end {
+                let width = end - opener
+                runLengths[opener] = width
+                nextRun[opener] = closerByWidth[width]
+            }
+            closerByWidth[end - scan] = scan
+            scan = prefix
         }
         while index < units.count {
             if (units[index] == 96 || units[index] == 126), let end = fenceEnd(at: index, in: units) {

@@ -87,6 +87,19 @@ final class AppLocalization {
     static func format(_ key: String, _ arguments: [String]) -> String {
         String(format: lookup(key), locale: AppLocalization.shared.locale, arguments: arguments.map { $0 as CVarArg })
     }
+
+    /// Only the Chinese welcome and composer prompts put the name between two Han characters.
+    static func assistantPrompt(_ key: String, name: String) -> String {
+        guard AppLocalization.shared.languageCode == AppLanguage.simplifiedChinese.rawValue else {
+            return format(key, [name])
+        }
+        func gap(at edge: Character?) -> String {
+            guard let edge, edge.isASCII, edge.isLetter || edge.isNumber else { return "" }
+            return "\u{2009}"
+        }
+        return format(key, [gap(at: name.first) + name + gap(at: name.last)])
+    }
+
     static func lookup(_ key: String) -> String {
         let code = AppLocalization.shared.languageCode
         return (bundles[code] ?? .main).localizedString(forKey: key, value: key, table: "Localizable")

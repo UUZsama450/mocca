@@ -97,7 +97,7 @@ private struct SettingsSearchItem: Identifiable {
         .init(title: "聊天分段", context: "偏好设置 · 聊天内容", keywords: "回复 分段 流式 段数 上限 气泡 间距 连续 发送 等待", systemImage: "text.bubble", destination: .chatSegmentation),
         .init(title: "消息操作大小", context: "偏好设置 · 消息显示", keywords: "版本 数字 箭头 操作 图标 大小", systemImage: "textformat.size", destination: .chatItemDisplay),
         .init(title: "消息显示", context: "偏好设置", keywords: "聊天项目 显示 头像 名称 时间 操作", systemImage: "message", destination: .chatItemDisplay),
-        .init(title: "排版与渲染", context: "偏好设置", keywords: "Markdown 行距 间距 HTML 代码块", systemImage: "text.alignleft", destination: .rendering),
+        .init(title: "排版与渲染", context: "偏好设置", keywords: "Markdown 行距 间距 HTML 代码块 AI 彩色文字 字体颜色 colors", systemImage: "text.alignleft", destination: .rendering),
         .init(title: "助手消息行间距", context: "偏好设置", keywords: "行距", systemImage: "arrow.up.and.down.text.horizontal", destination: .preferenceSheet(.assistantLineSpacing)),
         .init(title: "Markdown 列表间距", context: "偏好设置", keywords: "列表 行距", systemImage: "list.bullet", destination: .preferenceSheet(.assistantMarkdownListItemSpacing)),
         .init(title: "Markdown 块间距", context: "偏好设置", keywords: "段落 标题 留白", systemImage: "text.alignleft", destination: .preferenceSheet(.assistantMarkdownBlockSpacing)),
@@ -105,7 +105,7 @@ private struct SettingsSearchItem: Identifiable {
         .init(title: "模型入口样式", context: "偏好设置 · 输入框", keywords: "模型 名称 气泡 图标 选择", systemImage: "sparkles", destination: .preferenceSheet(.modelEntryStyle)),
         .init(title: "输入框背景透明度", context: "偏好设置", keywords: "输入 透明度 亮 暗", systemImage: "circle.lefthalf.filled", destination: .preferenceSheet(.inputOpacity)),
         .init(title: "图片压缩质量", context: "偏好设置", keywords: "JPEG 图片 质量", systemImage: "photo.on.rectangle", destination: .preferenceSheet(.imageQuality)),
-        .init(title: "聊天气泡", context: "偏好设置", keywords: "气泡样式 气泡颜色 背景色 背景颜色 气泡透明度 发送动画 上浮 回复阅读方式 经典 从本轮开头读 实验 自动滚动 reading mode bubble style bubble color background color opacity glass send animation", systemImage: "message.fill", destination: .chatBubbles),
+        .init(title: "聊天气泡", context: "偏好设置", keywords: "气泡样式 气泡颜色 背景色 背景颜色 气泡透明度 发送动画 上浮 回复阅读方式 经典跟随 从容阅读 从头阅读 从本轮开头读 自动滚动 reading mode read at your pace read from start classic follow bubble style bubble color background color opacity glass send animation", systemImage: "message.fill", destination: .chatBubbles),
         .init(title: "行为与启动", context: "偏好设置", keywords: "导航 侧栏 回车发送 自动标题", systemImage: "sparkles", destination: .behavior),
         .init(title: "震动反馈", context: "偏好设置", keywords: "触觉 haptic", systemImage: "iphone.radiowaves.left.and.right", destination: .haptics),
         .init(title: "iOS 后台生成", context: "外观与应用", keywords: "后台 生成 通知 实时活动", systemImage: "waveform.path.ecg", destination: .backgroundGeneration),
@@ -4879,10 +4879,16 @@ private struct RenderingPreferencesPage: View {
                 }
             }
 
-            Section("Markdown") {
+            Section {
                 PreferenceToggle(title: L10n.lookup("用户消息 Markdown"), systemImage: "text.alignleft", keyPath: \.enableUserMarkdown)
                 PreferenceToggle(title: L10n.lookup("思考内容 Markdown"), systemImage: "brain.head.profile", keyPath: \.enableReasoningMarkdown)
                 PreferenceToggle(title: L10n.lookup("助手消息 Markdown"), systemImage: "message", keyPath: \.enableAssistantMarkdown)
+                PreferenceToggle(title: L10n.lookup("AI 彩色文字"), systemImage: "paintpalette", keyPath: \.aiTextColorsEnabled)
+                    .disabled(!model.preferences.enableAssistantMarkdown)
+            } header: {
+                Text(verbatim: "Markdown")
+            } footer: {
+                Text(L10n.lookup("允许 AI 为正文和标题中的重点上色。其余文字沿用「聊天文字」里的颜色。"))
             }
 
             Section {
@@ -5259,6 +5265,7 @@ private struct ThemePaletteSwatch: View {
 
 private struct ChatSegmentationPreferencesPage: View {
     @Environment(AppModel.self) private var model
+    @State private var showingAssistantBubbles = false
     @State private var bubbleSpacing = UserPreferences.defaultChatBubbleSpacing
     @State private var isAdjustingBubbleSpacing = false
     @State private var batchSendDelay = Double(UserPreferences.defaultBatchUserMessageDelaySeconds)
@@ -5314,7 +5321,23 @@ private struct ChatSegmentationPreferencesPage: View {
                     }
                 }
             } footer: {
-                Text(L10n.lookup("按自然段逐步展示助手回复，支持普通聊天和群聊。无气泡时显示为文字块，已保存的分段不受设置变更影响。"))
+                VStack(alignment: .leading, spacing: 6) {
+                    Text(L10n.lookup("按自然段逐步展示助手回复，支持普通聊天和群聊。无气泡时显示为文字块，已保存的分段不受设置变更影响。"))
+                    if model.preferences.chatSegmentedReply,
+                       model.preferences.assistantChatBubbleStyle.usesWideTextLayout(
+                           opacity: model.preferences.assistantChatBubbleOpacity
+                       ) {
+                        Button { showingAssistantBubbles = true } label: {
+                            HStack(spacing: 4) {
+                                Text(L10n.lookup("试试助手气泡，让每段回复更分明"))
+                                Image(systemName: "chevron.forward").font(.caption2).accessibilityHidden(true)
+                            }
+                            .padding(.vertical, 5)
+                        }
+                        .buttonStyle(.borderless)
+                        .accessibilityIdentifier("replySegmentationAssistantBubbles")
+                    }
+                }
             }
 
             Section {
@@ -5425,6 +5448,14 @@ private struct ChatSegmentationPreferencesPage: View {
         .settingsGroupedPageStyle()
         .navigationTitle(L10n.lookup("聊天分段"))
         .navigationBarTitleDisplayMode(.inline)
+        .navigationDestination(isPresented: $showingAssistantBubbles) {
+            Form {
+                ChatBubbleRoleSection(target: .assistant)
+            }
+            .settingsGroupedPageStyle()
+            .navigationTitle(L10n.lookup("聊天气泡"))
+            .navigationBarTitleDisplayMode(.inline)
+        }
         .onAppear {
             bubbleSpacing = model.preferences.chatBubbleSpacing
             batchSendDelay = Double(model.preferences.batchUserMessageDelaySeconds)
@@ -5606,7 +5637,7 @@ private struct ChatBubbleRoleSection: View {
                     }
                 )) {
                     Text(L10n.lookup("经典跟随")).tag(false)
-                    Text(L10n.lookup("从本轮开头读（实验）")).tag(true)
+                    Text(L10n.lookup("从容阅读")).tag(true)
                 } label: {
                     SettingsRowLabel(title: L10n.lookup("回复阅读方式"), systemImage: "text.alignleft")
                 }
@@ -5686,11 +5717,11 @@ private struct ChatBubbleRoleSection: View {
     }
 
     private func styleTitle(for style: ChatBubbleStyle) -> String {
-        guard target == .thinking else { return style.title }
+        guard target == .thinking else { return L10n.lookup(style.title) }
         return switch style {
         case .plain: L10n.lookup("默认")
         case .defaultStyle: L10n.lookup("柔和气泡")
-        default: style.title
+        default: L10n.lookup(style.title)
         }
     }
 
@@ -6572,7 +6603,9 @@ private struct BackupPage: View {
                         allowMissingAttachmentReferences: true,
                         preservingBackupAt: url
                     )
-                    let preserved = try BackupService.preserveSafetyBackup(created)
+                    let preserved = try await Task.detached(priority: .userInitiated) {
+                        try BackupService.preserveSafetyBackup(created)
+                    }.value
                     safetyBackup = preserved
                     await MainActor.run {
                         statusMessage = L10n.lookup("导入前安全备份已保留，可在“备份文件”中管理。")

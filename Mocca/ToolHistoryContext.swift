@@ -1,7 +1,7 @@
 import Foundation
 
-/// Small immutable history data, captured on the original tool event. Older
-/// events have no key: never backfill or reformat already-sent conversation prefixes.
+/// Small immutable history data, captured on the original tool event.
+/// Never backfill older events or rewrite the stored conversation.
 enum ToolHistoryContext {
     private static let key = "model_history_v1"
 
@@ -17,6 +17,29 @@ enum ToolHistoryContext {
     static func recordInterruption(_ event: inout ToolEvent) {
         guard event.metadata[key] != nil else { return }
         event.metadata[key] = record(event, state: "interrupted; outcome unknown")
+    }
+
+    /// Only for the outgoing copy. Keep the event in place so other tools'
+    /// positions and IDs stay stable. Never inspect or edit assistant prose.
+    static func omitCoveredFileResults(from message: inout ChatMessage) {
+        for index in message.toolEvents.indices {
+            let event = message.toolEvents[index]
+            guard event.name == LocalToolName.sendFiles, event.status == .complete,
+                  event.metadata[key] != nil,
+                  let batch = event.metadata["file_batch"], !batch.isEmpty,
+                  let result = event.resultText else { continue }
+
+            let files = message.attachments.filter { $0.metadata["inline_owner"] == batch }
+            guard !files.isEmpty, files.allSatisfy({
+                $0.kind == .file && $0.metadata["source"] == ReplyFileRequest.source
+                    && $0.localURL?.isFileURL == true && $0.fileName?.isEmpty == false
+            }) else { continue }
+            // Require the exact success receipt produced by attachReplyFiles,
+            // including every filename. The shorter history field may be clipped.
+            let names = files.compactMap(\.fileName)
+            guard result == toolResultJSONString(["ok": true, "attached": names]) else { continue }
+            message.toolEvents[index].metadata.removeValue(forKey: key)
+        }
     }
 
     static func appending(to text: String, events: [ToolEvent]) -> String {

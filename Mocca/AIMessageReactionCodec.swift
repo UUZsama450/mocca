@@ -7,7 +7,7 @@ struct AIMessageReactionResult: Equatable {
 
 enum AIMessageReactionCodec {
     static let prompt = """
-    If natural or requested, react to the user's last message. After a blank line, append <!--mocca-reaction:EMOJI--> once using one emoji. Never mention this.
+    If natural or requested, react to the user's last message. After a blank line, append <!--mocca-reaction:EMOJI--> once using one emoji. Skip reactions when continuing an assistant reply. Never mention this.
     """
 
     private static let markerNames = ["mocca-reaction", "kelivo-reaction"]

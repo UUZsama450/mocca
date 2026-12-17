@@ -74,6 +74,12 @@ enum OffscreenStreamingDisplayPolicy {
             return .inactive
         }
 
+        // Resume text as soon as the reader reaches the tail. The scroll
+        // gesture still owns the viewport and keeps auto-follow paused.
+        if input.isAtBottom || input.isNearBottom {
+            return .inactive
+        }
+
         let concreteTailIsSafelyBelow = input.liveTailMaxY.map {
             $0.isFinite
                 && $0 >= input.viewportHeight + acquireClearance
@@ -82,34 +88,19 @@ enum OffscreenStreamingDisplayPolicy {
             || input.lazyTailIsBelowViewport
 
         if input.isCurrentlySuspended {
-            // Never resume a potentially large catch-up mutation beneath an
-            // active finger/deceleration. Re-evaluate when scrolling settles.
+            // The last line can straddle the screen edge below the composer.
+            // Use half the pause margin so small movements cannot toggle both.
+            let limit = input.isScrolling
+                ? input.viewportHeight + acquireClearance / 2
+                : input.viewportHeight * catchUpViewportMultiplier
+            if let end = input.liveTailMaxY, end.isFinite, end <= limit {
+                return .inactive
+            }
             if input.isScrolling {
                 return .active
             }
-
-            let liveTailEnteredCatchUpBand = input.liveTailMaxY.map {
-                $0.isFinite
-                    && $0 <= input.viewportHeight * catchUpViewportMultiplier
-            } ?? false
-            if input.isAtBottom
-                || input.isNearBottom
-                || liveTailEnteredCatchUpBand {
-                return .inactive
-            }
-
-            if input.userDetachedFromTail, tailIsSafelyBelow {
-                return .active
-            }
-            return .inactive
         }
 
-        guard input.userDetachedFromTail,
-              !input.isAtBottom,
-              !input.isNearBottom,
-              tailIsSafelyBelow else {
-            return .inactive
-        }
-        return .active
+        return input.userDetachedFromTail && tailIsSafelyBelow ? .active : .inactive
     }
 }

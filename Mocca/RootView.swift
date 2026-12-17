@@ -915,6 +915,7 @@ private struct NativeChatPresentationRevision: Hashable {
     let enableUserMarkdown: Bool
     let enableReasoningMarkdown: Bool
     let enableAssistantMarkdown: Bool
+    let aiTextColorsEnabled: Bool
     let htmlRunnerEnabled: Bool
     let htmlRunnerAllowCurrentChat: Bool
     let autoCollapseCodeBlock: Bool
@@ -977,6 +978,7 @@ private struct NativeChatPresentationRevision: Hashable {
         enableUserMarkdown = preferences.enableUserMarkdown
         enableReasoningMarkdown = preferences.enableReasoningMarkdown
         enableAssistantMarkdown = preferences.enableAssistantMarkdown
+        aiTextColorsEnabled = preferences.aiTextColorsEnabled
         htmlRunnerEnabled = preferences.htmlRunnerEnabled
         htmlRunnerAllowCurrentChat = preferences.htmlRunnerAllowCurrentChat
         autoCollapseCodeBlock = preferences.autoCollapseCodeBlock
@@ -1027,11 +1029,13 @@ private final class NativeChatPresentationCache {
 
 private struct NativeChatAuxiliaryRevision: Hashable {
     let showsDivider: Bool
+    let isCompression: Bool
     let isCompressing: Bool
     let presentation: UUID
 }
 
 private struct NativeChatRowRevision: Hashable {
+    let selectionSession: UUID?
     let presentation: UUID
     let message: ChatMessage
     let citations: [MessageCitationSource]
@@ -1040,6 +1044,7 @@ private struct NativeChatRowRevision: Hashable {
     let hasFollowingUserBatch: Bool
     let isConversationTail: Bool
     let hasDivider: Bool
+    let isCompression: Bool
     let layoutRequestID: UUID?
     let sendAnimationRequestID: UUID?
     let sendAnimationEnabled: Bool
@@ -1440,10 +1445,12 @@ private final class ComposerKeyboardMotionSource {
     private struct OpeningFrame {
         weak var scrollView: UIScrollView?
         let conversationID: UUID
+        let begin: CGRect?
         let frame: CGRect
     }
     private var deferredOpeningFrame: OpeningFrame?
     private struct TranslationMotion {
+        let opening: OpeningFrame?
         weak var input: ComposerInputTextView?
         weak var window: UIWindow?
         weak var layer: CALayer?
@@ -1568,19 +1575,38 @@ private final class ComposerKeyboardMotionSource {
         if deferredOpeningFrame?.scrollView === scrollView { deferredOpeningFrame = nil }
     }
 
+    private func matchesFrame(_ a: CGRect, _ b: CGRect) -> Bool {
+        a.minX == b.minX && a.width == b.width
+            && abs(a.minY - b.minY) <= 0.5 && abs(a.maxY - b.maxY) <= 0.5
+    }
+
+    private func matchesOpening(_ opening: OpeningFrame, notification: Notification,
+                                end: CGRect, conversationID: UUID, scrollView: UIScrollView?) -> Bool {
+        scrollView != nil && opening.scrollView === scrollView && opening.conversationID == conversationID
+            && notification.name != UIResponder.keyboardWillHideNotification
+            && matchesFrame(end, opening.frame)
+    }
+
+    // The endpoints of a stationary report can round independently. Compare
+    // both to the original destination to prevent drift across repeats.
+    private func repeatsOpening(_ opening: OpeningFrame, from begin: CGRect, to end: CGRect) -> Bool {
+        begin == opening.begin || (matchesFrame(begin, end) && matchesFrame(begin, opening.frame))
+    }
+
+    @discardableResult
     func updateViewportTiming(from notification: Notification, mayDeferOpening: Bool,
-                              conversationID: UUID, scrollView: UIScrollView?) {
+                              conversationID: UUID, scrollView: UIScrollView?) -> TimeInterval? {
         let info = notification.userInfo
         let duration = (info?[UIResponder.keyboardAnimationDurationUserInfoKey] as? NSNumber)?.doubleValue
         let begin = info?[UIResponder.keyboardFrameBeginUserInfoKey] as? CGRect
         let end = info?[UIResponder.keyboardFrameEndUserInfoKey] as? CGRect
-        // A stationary reannouncement has no viewport movement to time. Keep the
-        // actual opening's clock for the transcript that still has to perform it.
         let sameOpening = deferredOpeningFrame.map { opening in
-            scrollView != nil && opening.scrollView === scrollView && opening.conversationID == conversationID
-                && end == opening.frame && notification.name != UIResponder.keyboardWillHideNotification
+            guard let end else { return false }
+            return matchesOpening(opening, notification: notification, end: end,
+                                  conversationID: conversationID, scrollView: scrollView)
         } ?? false
-        if sameOpening, begin == end, duration == 0 { return }
+        if sameOpening, duration == 0, let begin, let end, let opening = deferredOpeningFrame,
+           repeatsOpening(opening, from: begin, to: end) { return nil }
 
         deferredOpeningFrame = nil
         if let duration, duration.isFinite, duration >= 0 {
@@ -1588,24 +1614,32 @@ private final class ComposerKeyboardMotionSource {
             // Will-change and will-show can describe the same opening on either side of finger-up.
             if duration > 0, mayDeferOpening || (sameOpening && begin != end),
                let scrollView, let end, !end.isEmpty {
-                deferredOpeningFrame = OpeningFrame(scrollView: scrollView, conversationID: conversationID, frame: end)
+                deferredOpeningFrame = OpeningFrame(scrollView: scrollView, conversationID: conversationID, begin: begin, frame: end)
             }
         }
         if let curve = (info?[UIResponder.keyboardAnimationCurveUserInfoKey] as? NSNumber)?.intValue {
             animationCurve = curve
         }
+        return duration
     }
 
     @discardableResult
     func updateInputAnimations(duration: TimeInterval, conversationID: UUID,
-                               scrollView: UIScrollView?) -> Int {
+                               scrollView: UIScrollView?, notification: Notification, isOpening: Bool,
+                               usesGlass: Bool) -> Int {
         guard let inputView, inputView.identity.conversationID == conversationID,
               let window = inputView.window, window === scrollView?.window else {
             translationMotions.removeAll()
             return 0
         }
+        let begin = notification.userInfo?[UIResponder.keyboardFrameBeginUserInfoKey] as? CGRect
+        let end = notification.userInfo?[UIResponder.keyboardFrameEndUserInfoKey] as? CGRect
+        var candidates = translationMotions
         if duration > 0 {
             translationMotions.removeAll()
+            let opening: OpeningFrame? = isOpening ? end.map {
+                OpeningFrame(scrollView: scrollView, conversationID: conversationID, begin: begin, frame: $0)
+            } : nil
             var ancestor: UIView? = inputView
             while let view = ancestor, view !== window {
                 for key in view.layer.animationKeys() ?? [] {
@@ -1618,20 +1652,27 @@ private final class ComposerKeyboardMotionSource {
                           from.y.isFinite, abs(from.y) > 0.5,
                           abs(from.x) <= 0.5, abs(to.x) <= 0.5, abs(to.y) <= 0.5 else { continue }
                     translationMotions.append(TranslationMotion(
-                        input: inputView, window: window, layer: view.layer,
+                        opening: opening, input: inputView, window: window, layer: view.layer,
                         identity: inputView.identity, key: key, keyPath: keyPath, from: from, to: to,
                         duration: motion.duration, beginTime: motion.beginTime
                     ))
                 }
                 ancestor = view.superview
             }
-            return 0
+            // A full hide can withdraw a queued opening before it starts.
+            // Keep a running or paired spring. Reuse the ownership checks below.
+            guard #available(iOS 26.0, *), usesGlass, !isOpening,
+                  let begin, let end, !begin.isEmpty, end.minY >= begin.maxY - 0.5,
+                  translationMotions.count == 1, let pending = translationMotions.first,
+                  pending.beginTime == 0, pending.keyPath == "bounds.origin", pending.from.y < 0,
+                  let prior = candidates.first(where: { $0.layer === pending.layer && $0.key == pending.key }),
+                  prior.beginTime == 0, let opening = prior.opening,
+                  opening.scrollView === scrollView, matchesFrame(opening.frame, begin) else { return 0 }
+            candidates = [prior]
         }
-        // An immediate keyboard change replaces the model position, but an
-        // old additive opening delta can still move that new position. Cancel
-        // only the recorded animation if its concrete owner and values agree.
+        // Remove a superseded opening only on the same input, window and layer.
         var removed = 0
-        for recorded in translationMotions {
+        for recorded in candidates {
             guard recorded.input === inputView, recorded.identity == inputView.identity,
                   recorded.window === window, let layer = recorded.layer,
                   let motion = layer.animation(forKey: recorded.key) as? CASpringAnimation,
@@ -1647,10 +1688,17 @@ private final class ComposerKeyboardMotionSource {
                 ancestor = view.superview
             }
             guard let ancestor, ancestor !== window, ancestor.layer === layer else { continue }
+            // Even with a settled transcript, the composer can still be moving.
+            // A duplicate has no new destination. Keep the live spring and its
+            // record so a later real interruption can still cancel it.
+            if let opening = recorded.opening, let begin, let end,
+               matchesOpening(opening, notification: notification, end: end,
+                              conversationID: conversationID, scrollView: scrollView),
+               repeatsOpening(opening, from: begin, to: end) { return removed }
             layer.removeAnimation(forKey: recorded.key)
             removed += 1
         }
-        translationMotions.removeAll()
+        if duration == 0 || removed > 0 { translationMotions.removeAll() }
         return removed
     }
 
@@ -2360,7 +2408,7 @@ private struct DuoDrawerNavigation<Content: View>: View {
                 .navigationBarTitleDisplayMode(.inline)
                 .toolbarVisibility(vertical ? .visible : .hidden, for: .navigationBar)
                 .toolbar {
-                    if outerDisplaySidebar {
+                    if outerDisplaySidebar && model.messageSelection == nil {
                         ToolbarItem(placement: .cancellationAction) {
                             DrawerMenuButton(action: onToggleSidebar)
                                 .accessibilityLabel(L10n.lookup(model.isDrawerPresented ? "关闭聊天列表" : "打开聊天列表"))
@@ -2369,7 +2417,7 @@ private struct DuoDrawerNavigation<Content: View>: View {
                         .axisBehavior(.verticalPreferred)
                         .sharedBackgroundVisibility(.hidden)
                     }
-                    if vertical {
+                    if vertical && model.messageSelection == nil {
                         ToolbarItem(placement: .topBarPinnedTrailing) {
                             NewChatHeaderButton()
                                 .accessibilityIdentifier("duo.newChat")
@@ -2668,7 +2716,6 @@ private struct DrawerLeafProgressConversationDrawer: View {
     let onRequestClose: () -> Void
     let onRequestCloseAfterConversationReady: (UUID) -> Void
     var isPinnedLayout = false
-    var sidebarIsVisible = false
 
     var body: some View {
         let motion: DrawerContentMotionModifier
@@ -2696,8 +2743,7 @@ private struct DrawerLeafProgressConversationDrawer: View {
             topReturnCoordinator: topReturnCoordinator,
             onRequestClose: onRequestClose,
             onRequestCloseAfterConversationReady: onRequestCloseAfterConversationReady,
-            isPinnedLayout: isPinnedLayout,
-            sidebarIsVisible: sidebarIsVisible
+            isPinnedLayout: isPinnedLayout
         )
     }
 }
@@ -2752,7 +2798,6 @@ private struct NativeAdaptiveSidebarContent: View, Equatable {
     let motion: DrawerContentMotionModifier
     let width: CGFloat
     let isPinnedLayout: Bool
-    let sidebarIsVisible: Bool
     let gestureActivity: DrawerGestureActivity
     let topReturnCoordinator: DrawerListTopReturnCoordinator
     let onRequestClose: () -> Void
@@ -2763,7 +2808,6 @@ private struct NativeAdaptiveSidebarContent: View, Equatable {
             && lhs.motion.settleProgress === rhs.motion.settleProgress
             && lhs.width == rhs.width
             && lhs.isPinnedLayout == rhs.isPinnedLayout
-            && lhs.sidebarIsVisible == rhs.sidebarIsVisible
             && lhs.gestureActivity === rhs.gestureActivity
             && lhs.topReturnCoordinator === rhs.topReturnCoordinator
     }
@@ -2778,8 +2822,7 @@ private struct NativeAdaptiveSidebarContent: View, Equatable {
                     topReturnCoordinator: topReturnCoordinator,
                     onRequestClose: onRequestClose,
                     onRequestCloseAfterConversationReady: onRequestCloseAfterConversationReady,
-                    usesNativeSidebarNavigation: true,
-                    nativeSidebarIsVisible: sidebarIsVisible
+                    usesNativeSidebarNavigation: true
                 )
                 .equatable()
                 .modifier(motion)
@@ -2904,26 +2947,35 @@ private struct NativeAdaptiveChatSurface: View {
         .navigationBarTitleDisplayMode(.inline)
         .navigationBarBackButtonHidden()
         .toolbar {
-            ToolbarItem(placement: .topBarLeading) {
-                Button(action: { configuration.onOpenDrawer() }) {
-                    NativeSidebarToggleIcon()
+            if model.messageSelection != nil {
+                if #available(iOS 26.0, *) {
+                    ToolbarItem(placement: .topBarLeading) { DrawerMenuButton(action: configuration.onOpenDrawer) }
+                        .sharedBackgroundVisibility(.hidden)
+                } else {
+                    ToolbarItem(placement: .topBarLeading) { DrawerMenuButton(action: configuration.onOpenDrawer) }
                 }
-                .accessibilityLabel(L10n.lookup(configuration.sidebarIsVisible ? "关闭聊天列表" : "打开聊天列表"))
-                .accessibilityIdentifier("nativeSidebar.toggle")
-            }
-            ToolbarItem(placement: .principal) {
-                if model.preferences.showChatHeaderAssistantPill {
-                    CalendarPill()
-                }
-            }
-            if #available(iOS 26.0, *) {
-                ToolbarItem(placement: .topBarTrailing) {
-                    NewChatHeaderButton()
-                }
-                .sharedBackgroundVisibility(.hidden)
             } else {
-                ToolbarItem(placement: .topBarTrailing) {
-                    NewChatHeaderButton()
+                ToolbarItem(placement: .topBarLeading) {
+                    Button(action: { configuration.onOpenDrawer() }) {
+                        NativeSidebarToggleIcon()
+                    }
+                    .accessibilityLabel(L10n.lookup(configuration.sidebarIsVisible ? "关闭聊天列表" : "打开聊天列表"))
+                    .accessibilityIdentifier("nativeSidebar.toggle")
+                }
+                ToolbarItem(placement: .principal) {
+                    if model.preferences.showChatHeaderAssistantPill {
+                        CalendarPill()
+                    }
+                }
+                if #available(iOS 26.0, *) {
+                    ToolbarItem(placement: .topBarTrailing) {
+                        NewChatHeaderButton()
+                    }
+                    .sharedBackgroundVisibility(.hidden)
+                } else {
+                    ToolbarItem(placement: .topBarTrailing) {
+                        NewChatHeaderButton()
+                    }
                 }
             }
         }
@@ -3001,8 +3053,7 @@ struct RootView: View {
                     topReturnCoordinator: drawerListTopReturnCoordinator,
                     onRequestClose: closeDrawerAfterSelection,
                     onRequestCloseAfterConversationReady: requestDrawerCloseAfterConversationReady,
-                    isPinnedLayout: isPinnedLayout,
-                    sidebarIsVisible: drawerVisible
+                    isPinnedLayout: isPinnedLayout
                 )
                 .frame(width: PadSidebar.isEnabled ? drawerWidth : nil, height: fullSize.height)
                 .offset(x: -safeAreaInsets.leading, y: -safeAreaInsets.top)
@@ -4348,6 +4399,7 @@ private struct ConversationSwitchFadeModifier: ViewModifier {
 
 private struct ComposerGeometryInput: View {
     let geometry: ComposerGeometryState
+    let onEditorFocus: (ComposerInputTextView) -> Void
     let onInputHeightChange: (CGFloat) -> Void
     let onShellHeightChange: (CGFloat) -> Void
     let onMeasuredHeight: (ComposerShellMeasurement, Bool) -> Void
@@ -4370,6 +4422,7 @@ private struct ComposerGeometryInput: View {
                     geometry.inputHeight = value
                 }
             ),
+            onEditorFocus: onEditorFocus,
             onInputHeightChange: onInputHeightChange,
             onShellHeightChange: onShellHeightChange,
             onMeasuredHeight: onMeasuredHeight
@@ -4412,6 +4465,7 @@ private final class ChatScrollInteractionState {
 }
 
 private struct ChatView: View {
+    @Environment(\.usesOuterDisplaySidebarButton) private var usesOuterDisplaySidebarButton
     @Environment(ChatLayoutMetrics.self) private var layoutMetrics
     @Environment(AppModel.self) private var model
     @Environment(\.usesSystemChatNavigation) private var usesSystemChatNavigation
@@ -4550,6 +4604,7 @@ private struct ChatView: View {
     @State private var reactionMoreMenu: MessageReactionPickerPresentation?
     @State private var reactionMoreMenuAnchor = NativeMessageMenuAnchor()
     @State private var messageSheetPresentation: MessageSheetPresentation?
+    @State private var compressionSummaryItem: CompressionSummaryItem?
     @State private var messageDeletionConfirmation: MessageDeletionConfirmation?
     @State private var directEditDraft: MessageEditDraft?
     @State private var regenerationConfirmationMessage: ChatMessage?
@@ -4785,8 +4840,21 @@ private struct ChatView: View {
         }
     }
 
+    private var contextDivider: some View {
+        let id = model.selectedConversationID
+        return ContextBoundaryDivider(compressed: model.selectedConversation?.compressedContextText != nil) {
+            guard model.messageSelection == nil, DrawerInlineActionTapGate.allowsAction,
+                  !model.isDrawerPresented,
+                  model.selectedConversationID == id,
+                  let text = model.selectedConversation?.compressedContextText else { return }
+            dismissKeyboard()
+            compressionSummaryItem = CompressionSummaryItem(id: id, text: text)
+        }
+    }
+
     private func conversationMessageHost(
         _ host: ConversationMessageHost,
+        selection: ChatMessageSelection?,
         isGroupConversation: Bool,
         visibleTruncateIndex: Int,
         bottomAnchorID: ConversationBottomAnchorID,
@@ -4796,7 +4864,7 @@ private struct ChatView: View {
     ) -> some View {
         VStack(spacing: 30) {
             if host.index == visibleTruncateIndex {
-                ContextClearedDivider()
+                contextDivider
             }
             conversationMessageRow(
                 host.message,
@@ -4809,6 +4877,7 @@ private struct ChatView: View {
                 userSendAnimationRequest: userSendAnimationRequest,
                 userSendAnimationEnabled: userSendAnimationEnabled
             )
+            .modifier(MessageSelectionRow(selection: selection, message: host.message))
         }
         // Reserve the immutable waiting row in the same revision as the user
         // message. Its indicator waits for send arrival without changing this
@@ -4845,7 +4914,8 @@ private struct ChatView: View {
         bottomAnchorID: ConversationBottomAnchorID,
         scrollProxy: ChatTranscriptProxy
     ) -> some View {
-        let dividerIndex = model.selectedLogicalTruncateIndex - model.messageWindowStartIndex
+        let dividerIndex = model.selectedContextDividerIndex - model.messageWindowStartIndex
+        let compressed = dividerIndex >= 0 && model.selectedConversation?.compressedContextText != nil
         // Every row belongs to this same window publication. Resolve its tail
         // once rather than repeating the message projection for each row.
         let hasLaterMessages = model.hasLaterMessages
@@ -4875,8 +4945,8 @@ private struct ChatView: View {
         let presentation = nativeTranscriptPresentationCache.token(for: presentationSnapshot)
         let canSlice = MarkdownViewportSlices.enabled && !isGroupConversation
             && rowPreferences.enableAssistantMarkdown
-            && rowPreferences.assistantChatBubbleStyle == .defaultStyle
-            && rowPreferences.assistantChatBubbleOpacity <= 0.14
+            && rowPreferences.assistantChatBubbleStyle.usesWideTextLayout(opacity: rowPreferences.assistantChatBubbleOpacity)
+        let selection = model.messageSelection
         let entries = hosts.flatMap { host -> [(ConversationMessageHost, MarkdownViewportSlice?)] in
             if canSlice, let slices = MarkdownViewportSlices.shared.pieces(
                 for: host.message, preferences: rowPreferences
@@ -4896,6 +4966,7 @@ private struct ChatView: View {
             return NativeChatRow(
                 id: piece?.id ?? host.message.id, markdownSlice: piece,
                 revision: AnyHashable(NativeChatRowRevision(
+                    selectionSession: selection?.id,
                     presentation: presentation,
                     message: host.message,
                     citations: host.citationSources,
@@ -4904,6 +4975,7 @@ private struct ChatView: View {
                     hasFollowingUserBatch: host.hasFollowingUserBatch && host.index + 1 != dividerIndex,
                     isConversationTail: isConversationTail,
                     hasDivider: host.index == dividerIndex,
+                    isCompression: host.index == dividerIndex && compressed,
                     layoutRequestID: activeCodeLayoutRequestID,
                     sendAnimationRequestID: sendAnimation?.id,
                     sendAnimationEnabled: rowSendAnimationEnabled,
@@ -4913,6 +4985,7 @@ private struct ChatView: View {
                 content: AnyView(
                     conversationMessageHost(
                         host,
+                        selection: selection,
                         isGroupConversation: isGroupConversation,
                         visibleTruncateIndex: piece?.isFirst == false ? -1 : dividerIndex,
                         bottomAnchorID: bottomAnchorID,
@@ -4942,12 +5015,13 @@ private struct ChatView: View {
                 id: UUID(uuidString: "5EEB9CB8-1FDD-450A-8FB8-F96D5E355E0D")!,
                 revision: AnyHashable(NativeChatAuxiliaryRevision(
                     showsDivider: dividerIndex == visibleMessageCount,
+                    isCompression: dividerIndex == visibleMessageCount && compressed,
                     isCompressing: isCompressing,
                     presentation: presentation
                 )),
                 content: AnyView(
                     VStack(spacing: rowSpacing) {
-                        if dividerIndex == visibleMessageCount { ContextClearedDivider() }
+                        if dividerIndex == visibleMessageCount { contextDivider }
                         if isCompressing {
                             HStack(spacing: 8) {
                                 ProgressView().controlSize(.small)
@@ -4997,8 +5071,10 @@ private struct ChatView: View {
             initialBottom: visibleMessageCount > 0 && !isFreshConversationFirstMessage && readingRowID == nil,
             holdsAutomaticBottomFollow: isUserMessageSendPositioning || readingRowID != nil,
             readingSendPlacementID: model.heldReadingTurn?.firstMessageID,
+            readsRepliesFromStart: model.preferences.readsRepliesFromStart,
             allowsReadingEditFollow: model.preferences.autoScrollEnabled,
             readingGestureTurnID: model.readingTurn?.firstMessageID,
+            committedReadingTurn: { [weak rowModel] in rowModel?.heldReadingTurn },
             onReadingTurnReachedEnd: resumeFollowingReadingTurn,
             streamingTailID: !hasLaterMessages && hosts.last?.message.isStreaming == true ? hosts.last?.message.id : nil,
             mutationLanding: nativeMutationLanding(for: publicationID),
@@ -5050,7 +5126,9 @@ private struct ChatView: View {
         // only copy the transcript value and update its viewport metrics.
         return GeometryReader { viewport in
             var input = transcript
-            input.configuration.reconcilesContainerWidth = usesSystemChatNavigation
+            // The Duo cover can receive its final width after the fold animation, like a split pane.
+            let reconcilesWidth = usesSystemChatNavigation || usesOuterDisplaySidebarButton
+            input.configuration.reconcilesContainerWidth = reconcilesWidth
             input.configuration.bottom = composerBottomClearance
             if readingRowID != nil {
                 // Use the normal one-line composer for the send landing guide.
@@ -5066,7 +5144,7 @@ private struct ChatView: View {
                 bottom: viewport.safeAreaInsets.bottom, right: 0
             )
             return input
-                .frame(maxWidth: usesSystemChatNavigation ? .infinity : nil, alignment: .leading)
+                .frame(maxWidth: reconcilesWidth ? .infinity : nil, alignment: .leading)
                 .background {
                     NativeTranscriptPreferences(relay: nativeTranscriptGeometry, publicationID: publicationID)
                 }
@@ -6143,6 +6221,8 @@ private struct ChatView: View {
         )
         .overlay(alignment: .bottom) {
             measuredComposer
+                .allowsHitTesting(model.messageSelection == nil)
+                .accessibilityHidden(model.messageSelection != nil)
         }
         .modifier(ComposerGeometryPresentation(
             geometry: composerGeometry,
@@ -6150,7 +6230,7 @@ private struct ChatView: View {
         ))
         .overlay(alignment: .bottom) {
             DrawerAwareQuickReturnToBottom(
-                baseVisible: shouldShowQuickReturnToBottomIgnoringDrawer,
+                baseVisible: model.messageSelection == nil && shouldShowQuickReturnToBottomIgnoringDrawer,
                 composerGeometry: composerGeometry,
                 onReturnToBottom: requestQuickReturnToBottom
             )
@@ -6172,10 +6252,17 @@ private struct ChatView: View {
             // join the same transaction, which was 4472's switch regression.
             .modifier(
                 DrawerAwareMessageNavigationPanelVisibility(
-                    baseVisibility: { shouldShowNavigationPanelIgnoringDrawer },
+                    baseVisibility: { model.messageSelection == nil && shouldShowNavigationPanelIgnoringDrawer },
                     onHidden: cancelPendingMessageNavigation
                 )
             )
+        }
+        .overlay(alignment: .bottom) {
+            if let selection = model.messageSelection, selection.conversationID == model.selectedConversationID {
+                MessageSelectionBar(selection: selection) {
+                    model.messageSelection = nil
+                }
+            }
         }
         .overlay {
             // Only install the positioning container while a picker is visible.
@@ -6374,6 +6461,15 @@ private struct ChatView: View {
             cancelConversationReturnPositioning()
             navigationHideTask?.cancel()
         }
+        .onChange(of: model.selectedConversationID) { compressionSummaryItem = nil }
+        .onChange(of: model.selectedConversationIsStreaming) { _, streaming in
+            if streaming { model.messageSelection = nil }
+        }
+        .sheet(item: $compressionSummaryItem) { item in
+            ContextSummarySheet(item: item)
+                .environment(model)
+                .tint(Color(uiColor: model.themeActionUIColor))
+        }
         .sheet(item: $messageSheetPresentation, onDismiss: {
             layoutMetrics.messageEditorOwnsKeyboard = false
             if let draft = directEditDraft, !draft.isSending { model.endMessageEdit(draft) }
@@ -6465,7 +6561,7 @@ private struct ChatView: View {
         case .details(let snapshot):
             MessageDetailsSheet(details: snapshot)
         case .share:
-            ActivityShareSheet(items: [presentation.message.text])
+            ActivityShareSheet(items: [presentation.message.textForReading])
                 .ignoresSafeArea()
         case .edit:
             if let draft = directEditDraft {
@@ -6504,10 +6600,21 @@ private struct ChatView: View {
             )
         case .action(.standard(let action)):
             switch action {
+            case .selectMessages:
+                guard model.messageSelection == nil, !model.selectedConversationIsStreaming,
+                      model.selectedConversationID == message.conversationID,
+                      DrawerInlineActionTapGate.allowsAction else { return }
+                let eligible = model.selectableMessageIDs(in: message.conversationID)
+                guard eligible.contains(message.id) else { return }
+                reactionPicker = nil
+                reactionMoreMenu = nil
+                model.messageSelection = ChatMessageSelection(
+                    conversationID: message.conversationID, eligible: eligible, initial: message.id
+                )
             case .bookmark:
                 model.toggleMessageBookmark(message.id)
             case .copy:
-                UIPasteboard.general.string = message.text
+                UIPasteboard.general.string = message.textForReading
             case .share:
                 messageSheetPresentation = MessageSheetPresentation(message: message, kind: .share)
             case .branch:
@@ -7147,7 +7254,10 @@ private struct ChatView: View {
               DrawerInlineActionTapGate.allowsAction else { return }
         let positionRequest = currentConversationPositionRequest
         if action == .bottom {
-            if let turn = model.readingTurn { model.followReadingTurn(turn.firstMessageID) }
+            if let turn = model.heldReadingTurn,
+               nativeTranscriptDriver.readingReturnTarget(for: turn.firstMessageID) == nil {
+                model.followReadingTurn(turn.firstMessageID)
+            }
             // Resume while the live tail is still below the viewport. The
             // established bottom-navigation owner then measures and lands on
             // the caught-up height without competing scroll writes.
@@ -7497,6 +7607,17 @@ private struct ChatView: View {
                 .scrollDismissesKeyboard(.interactively)
             }
             .padding(.horizontal, 18)
+        } else if usesOuterDisplaySidebarButton {
+            // The Duo cover screen can have less space above the keyboard
+            // than the empty artwork plus its header inset. Keep decoration
+            // out of the ZStack's minimum size so the send bar stays anchored.
+            Color.clear.overlay {
+                ViewThatFits(in: .vertical) {
+                    artwork.padding(.top, 108)
+                    Color.clear
+                }
+            }
+            .padding(.horizontal, 18)
         } else {
             artwork
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -7508,6 +7629,7 @@ private struct ChatView: View {
     private var measuredComposer: some View {
         ComposerGeometryInput(
             geometry: composerGeometry,
+            onEditorFocus: { [weak source = composerKeyboardMotionSource] in source?.inputView = $0 },
             onInputHeightChange: { composerHeight += $0 },
             onShellHeightChange: {
                 composerGeometry.inputEdit = nil
@@ -7535,11 +7657,17 @@ private struct ChatView: View {
         let height = measurement.height
         guard height > 0 else { return }
         let previous = composerGeometry.lastMeasurement
-        composerGeometry.lastMeasurement = measurement
+        // The glass host can publish strip visibility before its new size.
+        // Keep the last measured strip state until this editor actually resizes.
+        if previous?.identity != measurement.identity || abs((previous?.height ?? 0) - height) > 0.5 {
+            composerGeometry.lastMeasurement = measurement
+        }
         let previousHeight = composerHeight
         guard abs(previousHeight - height) > 0.5 else { return }
-        if allowsMotion, measurement.attachmentStripResized(from: previous) {
-            withTransaction(Transaction(composerTranscriptLift: true)) {
+        if measurement.attachmentStripResized(from: previous) {
+            // Reduce Motion skips the animation, but the new attachment
+            // height still needs to keep a visible message tail in view.
+            withTransaction(Transaction(composerTranscriptLift: allowsMotion)) {
                 composerGeometry.inputEdit = ComposerInputHeightEdit(targetShellHeight: height)
                 composerHeight = height
             }
@@ -7860,8 +7988,9 @@ private struct ChatView: View {
         if currentUIKitBottomState?.isAtBottom == true {
             nativeTranscriptDriver.armBottomPin()
         } else {
-            // Output may have advanced since the gesture reached its then-current end.
-            nativeTranscriptDriver.animateReadingTurn(to: .bottom, duration: 0.22, timing: .system)
+            // New lines can move the edge again during catch-up. Reuse the
+            // send trajectory so each frame follows the measured destination.
+            nativeTranscriptDriver.animateReadingTurn(to: .bottom, duration: 0.22, timing: .send)
         }
     }
 
@@ -9027,6 +9156,14 @@ private struct ChatView: View {
                 )
                 return
             }
+            // The new question or the keyboard can create temporary distance
+            // before a reading turn reaches its destination. A drag takes over
+            // immediately, and the normal idle event checks the final distance.
+            if !wasVisible, !hasLaterMessages,
+               let turn = model.heldReadingTurn,
+               nativeTranscriptDriver.isPositioningReadingTurn(turn.firstMessageID) {
+                return
+            }
             // Reading mode can lift the tail with the keyboard without
             // owning automatic follow. Ignore its intermediate distance and
             // stale samples already overtaken by UIKit. Drag cancels the
@@ -9642,7 +9779,8 @@ private struct ChatView: View {
     private func awaitNativeNavigationPublication(
         _ anchorID: ConversationBottomAnchorID,
         request: MessageNavigationRequest,
-        requiredTarget: (messageID: UUID, minY: CGFloat)? = nil
+        requiredTarget: (messageID: UUID, minY: CGFloat)? = nil,
+        requiresUnpaddedEnd: Bool = false
     ) async -> Bool {
         let publication = NativeChatPublicationID(
             anchorID: anchorID,
@@ -9657,7 +9795,8 @@ private struct ChatView: View {
                 && !model.isDrawerPresented
         }
         return await awaitNativeTranscriptPublication(
-            publication, requiredTarget: requiredTarget, isCurrent: isCurrent
+            publication, requiredTarget: requiredTarget, requiresUnpaddedEnd: requiresUnpaddedEnd,
+            isCurrent: isCurrent
         )
     }
 
@@ -9667,10 +9806,12 @@ private struct ChatView: View {
     private func awaitNativeTranscriptPublication(
         _ publication: NativeChatPublicationID,
         requiredTarget: (messageID: UUID, minY: CGFloat)? = nil,
+        requiresUnpaddedEnd: Bool = false,
         isCurrent: @escaping @MainActor () -> Bool
     ) async -> Bool {
         func matches(_ geometry: NativeChatScrollGeometry?) -> Bool {
             guard let geometry,
+                  !requiresUnpaddedEnd || geometry.readingTurnID == nil,
                   geometry.publicationID == AnyHashable(publication),
                   geometry.containerSize.width > 0,
                   geometry.containerSize.height > 0,
@@ -9994,6 +10135,23 @@ private struct ChatView: View {
                   navigationRequest == request,
                   currentConversationBottomAnchorID == anchorID,
                   !hasConcreteNativeUserScrollOwnership else { return }
+            if let turn = model.heldReadingTurn {
+                let id = turn.firstMessageID
+                if let target = nativeTranscriptDriver.readingReturnTarget(for: id) {
+                    guard await nativeTranscriptDriver.scrollAndWait(to: target, timing: .edge),
+                          !Task.isCancelled, navigationRequest == request,
+                          currentConversationBottomAnchorID == anchorID,
+                          model.heldReadingTurn?.firstMessageID == id,
+                          !hasConcreteNativeUserScrollOwnership, !model.isDrawerPresented else { return }
+                }
+                // Only the accepted return may remove the temporary extent.
+                // Wait for its layout publication before ordinary edge validation.
+                model.followReadingTurn(id)
+                guard await awaitNativeNavigationPublication(anchorID, request: request, requiresUnpaddedEnd: true),
+                      !Task.isCancelled, navigationRequest == request,
+                      currentConversationBottomAnchorID == anchorID,
+                      !hasConcreteNativeUserScrollOwnership else { return }
+            }
             if !isNativeEdgeBottomLanding(request, anchorID: anchorID, tailMessageID: tailMessageID) {
                 traceScrollCommand(
                     source: "navigation.bottom", target: "bottomSentinel", animation: "edge"
@@ -12672,14 +12830,14 @@ private struct ChatView: View {
         }
         let scrollView = nativeTranscriptDriver.scrollView
         let mayDeferOpening = isOpening && (isUserDrivenNativeScrollMotionInFlight || pendingKeyboardViewportPin != nil)
-        composerKeyboardMotionSource.updateViewportTiming(
+        if let duration = composerKeyboardMotionSource.updateViewportTiming(
             from: notification, mayDeferOpening: mayDeferOpening,
             conversationID: model.selectedConversationID, scrollView: scrollView
-        )
-        if let duration = (notification.userInfo?[UIResponder.keyboardAnimationDurationUserInfoKey] as? NSNumber)?.doubleValue,
-           duration.isFinite, duration >= 0 {
+        ), duration.isFinite, duration >= 0 {
             let removed = composerKeyboardMotionSource.updateInputAnimations(
-                duration: duration, conversationID: model.selectedConversationID, scrollView: scrollView
+                duration: duration, conversationID: model.selectedConversationID, scrollView: scrollView,
+                notification: notification, isOpening: isOpening,
+                usesGlass: model.preferences.useLiquidGlassComposer
             )
             if duration == 0 {
                 ChatBottomTrace.log("KEYBOARD_IMMEDIATE_INPUT removed=\(removed)")
@@ -13399,20 +13557,18 @@ private struct ChatView: View {
 private struct ChatHeader: View {
     @Environment(AppModel.self) private var model
     let onOpenDrawer: () -> Void
-    var showsNewChatButton = true
+    var displayOnly = false
 
     var body: some View {
+        let selecting = model.messageSelection != nil
         HStack(spacing: 10) {
-            DrawerMenuButton(action: onOpenDrawer)
-            .accessibilityLabel(L10n.lookup("打开聊天列表"))
-
-            if model.preferences.showChatHeaderAssistantPill {
-                CalendarPill()
+            DrawerMenuButton(action: onOpenDrawer, displayOnly: displayOnly)
+            if !selecting && model.preferences.showChatHeaderAssistantPill {
+                CalendarPill(displayOnly: displayOnly)
             }
 
             Spacer(minLength: 8)
-
-            if showsNewChatButton {
+            if !selecting && !displayOnly {
                 NewChatHeaderButton()
             } else {
                 Color.clear
@@ -13429,26 +13585,73 @@ private enum ChatHeaderMetrics {
     static let iconLineWidth: CGFloat = 1.8
 }
 
+// Share the original drawing between ordinary buttons and the display-only
+// safe-area bar. A wrapping stack changes the two lines' pixel alignment.
+private struct DrawerMenuLabel: View {
+    var body: some View {
+        VStack(alignment: .leading, spacing: 8 - ChatHeaderMetrics.iconLineWidth) {
+            Capsule()
+                .frame(width: 21, height: ChatHeaderMetrics.iconLineWidth)
+            Capsule()
+                .frame(width: 13, height: ChatHeaderMetrics.iconLineWidth)
+        }
+        .foregroundStyle(.primary)
+        .frame(width: 44, height: 44)
+        .moccaInteractiveGlass(in: Circle())
+        // Keep the proven generous tap target while making only the
+        // visible glass control less dominant over the transcript.
+        .frame(width: 50, height: 50)
+        .contentShape(Circle())
+    }
+}
+
 private struct DrawerMenuButton: View {
+    @Environment(AppModel.self) private var model
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     let action: () -> Void
+    var interactionOnly = false
+    var displayOnly = false
 
     var body: some View {
-        Button(action: action) {
-            VStack(alignment: .leading, spacing: 8 - ChatHeaderMetrics.iconLineWidth) {
-                Capsule()
-                    .frame(width: 21, height: ChatHeaderMetrics.iconLineWidth)
-                Capsule()
-                    .frame(width: 13, height: ChatHeaderMetrics.iconLineWidth)
+        let selecting = model.messageSelection != nil
+        let button = Button {
+            if selecting {
+                guard DrawerInlineActionTapGate.allowsAction else { return }
+                model.messageSelection = nil
+            } else {
+                action()
             }
-            .foregroundStyle(.primary)
-            .frame(width: 44, height: 44)
-            .background(GlassSurface(shape: Circle()))
-            // Keep the proven generous tap target while making only the
-            // visible glass control less dominant over the transcript.
-            .frame(width: 50, height: 50)
-            .contentShape(Circle())
+        } label: {
+            if interactionOnly {
+                Color.clear
+                    .frame(width: 50, height: 50)
+                    .contentShape(Circle())
+            } else if selecting {
+                Image(systemName: "xmark")
+                    .font(.system(size: 19, weight: .medium))
+                    .foregroundStyle(.primary)
+                    .frame(width: 44, height: 44)
+                    .moccaInteractiveGlass(in: Circle())
+                    .frame(width: 50, height: 50)
+                    .contentShape(Circle())
+                    .transition(.symbolEffect)
+            } else {
+                DrawerMenuLabel()
+            }
         }
         .buttonStyle(.plain)
+        .animation(reduceMotion ? nil : .snappy(duration: 0.3), value: selecting)
+        if displayOnly {
+            // The system bar needs a real control even when the assistant pill is
+            // hidden. Only the overlaid touch target exposes an accessible action.
+            button
+                .accessibilityRepresentation { EmptyView() }
+                .accessibilityHidden(true)
+        } else {
+            button
+                .accessibilityLabel(L10n.lookup(selecting ? "退出多选" : "打开聊天列表"))
+                .accessibilityIdentifier(selecting ? "messageSelection.cancel" : "chat.openDrawer")
+        }
     }
 }
 
@@ -13457,30 +13660,35 @@ private struct ChatHeaderInteractionLayer: View {
     let onOpenDrawer: () -> Void
 
     var body: some View {
+        let selecting = model.messageSelection != nil
         HStack(spacing: 10) {
-            Button(action: onOpenDrawer) {
-                Color.clear
-                    .frame(width: 50, height: 50)
-                    .contentShape(Circle())
-            }
-            .buttonStyle(.plain)
-            .contentShape(Circle())
-            .accessibilityLabel(L10n.lookup("打开聊天列表"))
+            DrawerMenuButton(action: onOpenDrawer, interactionOnly: true)
 
-            if model.preferences.showChatHeaderAssistantPill {
+            if !selecting && model.preferences.showChatHeaderAssistantPill {
                 CalendarPill(interactionOnly: true)
             }
 
             Spacer(minLength: 8)
-
-            NewChatHeaderButton()
+            if !selecting {
+                NewChatHeaderButton()
+            } else {
+                Color.clear.frame(width: 50, height: 50).allowsHitTesting(false)
+            }
         }
+        .accessibilityElement(children: .contain)
         .padding(.horizontal, 16)
         .padding(.top, 8)
     }
 }
 
 private struct RegisteredChatScrollHeader: ViewModifier {
+    // On iOS 26.5, an empty safeAreaInset loses the fade behind the status bar.
+    // Use the existing safeAreaBar layout only for that minor release on phones.
+    private static let requiresPhoneSafeAreaBar: Bool = {
+        let version = ProcessInfo.processInfo.operatingSystemVersion
+        return version.majorVersion == 26 && version.minorVersion == 5
+    }()
+
     @Environment(AppModel.self) private var model
     @Environment(\.usesSystemChatNavigation) private var usesSystemChatNavigation
     @Environment(\.usesVerticalChatToolbar) private var usesVerticalChatToolbar
@@ -13492,7 +13700,10 @@ private struct RegisteredChatScrollHeader: ViewModifier {
     func body(content: Content) -> some View {
         if usesSystemChatNavigation {
             content
-        } else if #available(iOS 26.0, *), UIDevice.current.userInterfaceIdiom == .phone, !usesVerticalChatToolbar {
+        } else if #available(iOS 26.0, *),
+                  UIDevice.current.userInterfaceIdiom == .phone,
+                  !usesVerticalChatToolbar,
+                  !Self.requiresPhoneSafeAreaBar {
             // Reserve the original transcript space. The independently interactive
             // header leaves the system's soft edge concentrated near the status bar.
             content
@@ -13513,10 +13724,7 @@ private struct RegisteredChatScrollHeader: ViewModifier {
                         Color.clear
                             .frame(height: min(topSafeAreaInset, ChatHeaderMetrics.maximumReservedHeight))
                             .overlay(alignment: .top) {
-                                ChatHeader(
-                                    onOpenDrawer: onOpenDrawer,
-                                    showsNewChatButton: false
-                                )
+                                ChatHeader(onOpenDrawer: onOpenDrawer, displayOnly: true)
                                     .padding(.top, topSafeAreaInset)
                                     .allowsHitTesting(false)
                                     .accessibilityHidden(true)
@@ -13525,7 +13733,11 @@ private struct RegisteredChatScrollHeader: ViewModifier {
                 }
                 .scrollEdgeEffectStyle(.soft, for: .top)
                 .overlay(alignment: .topLeading) {
-                    if usesVerticalChatToolbar {
+                    if usesVerticalChatToolbar && model.messageSelection != nil {
+                        DrawerMenuButton(action: onOpenDrawer)
+                            .padding(.leading, 16)
+                            .padding(.top, topSafeAreaInset + 8)
+                    } else if usesVerticalChatToolbar {
                         HStack(spacing: 12) {
                             if !usesOuterDisplaySidebarButton {
                                 DrawerMenuButton(action: onOpenDrawer)
@@ -13599,35 +13811,71 @@ private struct NewChatHeaderSymbol: Shape {
 private struct NewChatHeaderButton: View {
     @Environment(AppModel.self) private var model
 
+    private var title: String {
+        model.selectedConversationIsGroupChat ? L10n.lookup("创建群聊") : L10n.lookup("新聊天")
+    }
+
     var body: some View {
-        Button(action: primaryAction) {
-            NewChatHeaderSymbol()
-            .stroke(style: StrokeStyle(lineWidth: ChatHeaderMetrics.iconLineWidth, lineCap: .round, lineJoin: .round))
-            .frame(width: 24, height: 24)
-            .frame(width: 44, height: 44)
-            .foregroundStyle(Color.primary)
-            .background(GlassSurface(shape: Circle()))
-            .contentShape(.contextMenuPreview, Circle())
-            // Preserve the accepted 50pt interaction source and its position;
-            // only the rendered circle and symbol become smaller.
-            .frame(width: 50, height: 50)
-            .contentShape(.interaction, Circle())
-        }
-            .buttonStyle(.plain)
-            .contextMenu {
-                Button(L10n.lookup("新聊天"), systemImage: "plus.bubble") {
-                    openNewConversation()
-                }
-                Button(L10n.lookup("创建群聊"), systemImage: "person.2.badge.plus") {
-                    model.openNewGroupChatCreator()
-                }
-                if model.selectedConversationIsGroupChat {
-                    Button(L10n.lookup("编辑群聊成员"), systemImage: "person.2") {
-                        model.openGroupChatEditor()
+        if #available(iOS 26.0, *) {
+            symbol
+                .accessibilityHidden(true)
+                .frame(width: 50, height: 50)
+                .overlay {
+                    NativeSymbolMenuButton(
+                        symbol: nil, pointSize: 24, tintColor: .label,
+                        accessibilityLabel: title, primaryAction: primaryAction,
+                        onPresent: { model.performHaptic(.light) }
+                    ) {
+                        UIMenu(children: items.map { item in
+                            UIAction(title: item.title, image: UIImage(systemName: item.icon)) { _ in
+                                item.action()
+                            }
+                        })
                     }
                 }
+                .moccaInteractiveGlass(in: Circle().inset(by: 3))
+                .contentShape(.interaction, Circle())
+        } else {
+            Button(action: primaryAction) {
+                symbol
+                    .frame(width: 44, height: 44)
+                    .background(GlassSurface(shape: Circle()))
+                    .contentShape(.contextMenuPreview, Circle())
+                    .frame(width: 50, height: 50)
+                    .contentShape(.interaction, Circle())
             }
-            .accessibilityLabel(model.selectedConversationIsGroupChat ? L10n.lookup("创建群聊") : L10n.lookup("新聊天"))
+            .buttonStyle(.plain)
+            .contextMenu {
+                ForEach(items, id: \.icon) { item in
+                    Button(item.title, systemImage: item.icon, action: item.action)
+                }
+            }
+            .accessibilityLabel(title)
+        }
+    }
+
+    private var symbol: some View {
+        NewChatHeaderSymbol()
+            .stroke(style: StrokeStyle(lineWidth: ChatHeaderMetrics.iconLineWidth, lineCap: .round, lineJoin: .round))
+            .frame(width: 24, height: 24)
+            .foregroundStyle(Color.primary)
+    }
+
+    private struct Item {
+        let title: String
+        let icon: String
+        let action: @MainActor () -> Void
+    }
+
+    private var items: [Item] {
+        var result = [
+            Item(title: L10n.lookup("新聊天"), icon: "plus.bubble", action: openNewConversation),
+            Item(title: L10n.lookup("创建群聊"), icon: "person.2.badge.plus") { model.openNewGroupChatCreator() }
+        ]
+        if model.selectedConversationIsGroupChat {
+            result.append(Item(title: L10n.lookup("编辑群聊成员"), icon: "person.2") { model.openGroupChatEditor() })
+        }
+        return result
     }
 
     private func primaryAction() {
@@ -14176,6 +14424,10 @@ private struct ChatNativeBottomPositionModifier: ViewModifier {
         nativeDriver.positionIsBottomPinned
     }
 
+    private var isMovingToBottom: Bool {
+        positionIsBottomPinned && nativeDriver.hasActiveScrollCommand
+    }
+
     private var positionHasNoStoredTarget: Bool {
         !nativeDriver.positionIsUserOwned
             && !nativeDriver.positionIsBottomPinned
@@ -14552,7 +14804,8 @@ private struct ChatNativeBottomPositionModifier: ViewModifier {
         let retargetsReadingEdit = !resized && change.composerTranscriptLift && hasPendingKeyboardHandoff
             && bottomDistanceMeasurement.preservedSendRequestID == nil
             && bottomDistanceMeasurement.keyboardMotionTargetY.map { abs($0 - change.previous.offset.y) <= 1 } == true
-        if resized || retargetsReadingEdit, let offset = change.readingKeyboardOffset, pendingSendRequestID == nil {
+        if let offset = change.readingKeyboardOffset, pendingSendRequestID == nil,
+           resized || retargetsReadingEdit || (keyboardIsPresented && change.previous.insets.bottom != change.current.insets.bottom) {
             // The keyboard can reveal a previously visible reply without
             // handing subsequent streaming updates to the bottom follower.
             animateBottomForKeyboardViewportChange(
@@ -14891,6 +15144,7 @@ private struct ChatNativeBottomPositionModifier: ViewModifier {
                 || abs(bottomDistanceMeasurement.signedDistanceFromBottom) <= 2
                 || positionIsBottomPinned
             let beginsSystemScrollToTop = oldPhase == .idle
+                && !isMovingToBottom
                 && shouldPinToBottom
                 && contentReadyAnchorID == bottomAnchorID
                 && !hasAutomaticReasoningCollapseClaim
@@ -15145,6 +15399,9 @@ private struct ChatNativeBottomPositionModifier: ViewModifier {
     }
 
     private func pinToBottom(source: String) {
+        // Resuming follow can also publish a pin or a layout change. Let the
+        // active move to the same edge finish without snapping it to the end.
+        if isMovingToBottom { return }
         ChatBottomTrace.log(
             "SCROLL_COMMAND source=native.\(source)"
                 + " target=edge.bottom animation=disabled before "
@@ -15689,11 +15946,8 @@ private struct GroupChatHeaderAvatars: View {
 
 private struct CalendarPill: View {
     @Environment(AppModel.self) private var model
-    let interactionOnly: Bool
-
-    init(interactionOnly: Bool = false) {
-        self.interactionOnly = interactionOnly
-    }
+    var interactionOnly = false
+    var displayOnly = false
 
     private var displayName: String {
         model.selectedConversationIsGroupChat ? L10n.lookup("群聊") : model.currentAssistant.name
@@ -15702,32 +15956,36 @@ private struct CalendarPill: View {
     var body: some View {
         let members = model.selectedConversationAssistantProfiles
         let pill = label(members: members)
-        Group {
-            if #unavailable(iOS 18) {
-                pill.overlay {
-                    LegacyAssistantPillButton(onTap: selectAssistant, onHold: showCalendar)
-                }
-            } else {
-                pill.gesture(
-                    LongPressGesture(minimumDuration: 0.42, maximumDistance: 18)
-                        .exclusively(before: TapGesture())
-                        .onEnded { value in
-                            switch value {
-                            case .first(true): showCalendar()
-                            case .second: selectAssistant()
-                            default: break
+        if displayOnly {
+            pill.accessibilityHidden(true)
+        } else {
+            Group {
+                if #unavailable(iOS 18) {
+                    pill.overlay {
+                        LegacyAssistantPillButton(onTap: selectAssistant, onHold: showCalendar)
+                    }
+                } else {
+                    pill.gesture(
+                        LongPressGesture(minimumDuration: 0.42, maximumDistance: 18)
+                            .exclusively(before: TapGesture())
+                            .onEnded { value in
+                                switch value {
+                                case .first(true): showCalendar()
+                                case .second: selectAssistant()
+                                default: break
+                                }
                             }
-                        }
-                )
+                    )
+                }
             }
+            .accessibilityElement(children: .ignore)
+            .accessibilityLabel(L10n.format("当前助手：%@", [String(describing: displayName)]))
+            .accessibilityValue(model.selectedConversationIsGroupChat ? members.map(\.name).joined(separator: "、") : "")
+            .accessibilityHint(L10n.lookup("轻点选择助手，长按打开共享日历"))
+            .accessibilityAddTraits(.isButton)
+            .accessibilityAction { selectAssistant() }
+            .accessibilityAction(named: Text(L10n.lookup("打开共享日历"))) { showCalendar() }
         }
-        .accessibilityElement(children: .ignore)
-        .accessibilityLabel(L10n.format("当前助手：%@", [String(describing: displayName)]))
-        .accessibilityValue(model.selectedConversationIsGroupChat ? members.map(\.name).joined(separator: "、") : "")
-        .accessibilityHint(L10n.lookup("轻点选择助手，长按打开共享日历"))
-        .accessibilityAddTraits(.isButton)
-        .accessibilityAction { selectAssistant() }
-        .accessibilityAction(named: Text(L10n.lookup("打开共享日历"))) { showCalendar() }
     }
 
     private func selectAssistant() {
@@ -15767,11 +16025,7 @@ private struct CalendarPill: View {
         .opacity(interactionOnly ? 0 : 1)
         .padding(.horizontal, 10)
         .frame(height: 44)
-        .background {
-            if !interactionOnly {
-                GlassSurface(shape: Capsule())
-            }
-        }
+        .moccaInteractiveGlass(in: Capsule(), enabled: !interactionOnly)
         // The visible pill is compact, while the transparent iOS 26
         // interaction twin keeps the original comfortable 50pt height.
         .frame(height: 50)
@@ -15898,7 +16152,9 @@ private struct EmptyConversationView: View {
                         }
                     }
 
-                    Text(model.selectedConversationIsGroupChat ? L10n.lookup("和大家聊点什么") : L10n.format("和 %@聊点什么", [String(describing: model.currentAssistant.name)]))
+                    Text(model.selectedConversationIsGroupChat
+                        ? L10n.lookup("和大家聊点什么")
+                        : L10n.assistantPrompt("和%@聊点什么", name: model.currentAssistant.name))
                         .font(.system(size: 22, weight: .semibold))
 
                     if model.selectedConversationIsGroupChat {
@@ -16804,7 +17060,11 @@ private struct MessageRow: View {
 
     private var assistantUsesWideTextLayout: Bool {
         (isGroupMessage && !model.preferences.groupChatForceAssistantBubble)
-            || (assistantBubbleStyle == .defaultStyle && assistantBubbleOpacity <= 0.14)
+            || assistantBubbleStyle.usesWideTextLayout(opacity: assistantBubbleOpacity)
+    }
+
+    private var nativeLinks: [MessageCitationSource] {
+        citationSources.filter { $0.nativeReferenceIDs != nil }
     }
 
     private var inlineActions: [ToolEvent] {
@@ -16814,6 +17074,13 @@ private struct MessageRow: View {
 
     private var assistantAttachments: (searchImages: [MessageAttachment], other: [MessageAttachment]) {
         var grouped = message.attachments.reduce(into: (searchImages: [MessageAttachment](), other: [MessageAttachment]())) { result, attachment in
+            // Generated files render beside their owning tool, just like inline
+            // images. Retain the header fallback for older/unpaired attachments.
+            if attachment.kind == .file, attachment.metadata["source"] == ReplyFileRequest.source,
+               markdownViewportSlice == nil, let owner = attachment.metadata["inline_owner"],
+               message.toolEvents.contains(where: { $0.metadata["file_batch"] == owner }) {
+                return
+            }
             if attachment.kind == .image && attachment.metadata["source"] == "web_search_image" {
                 result.searchImages.append(attachment)
             } else {
@@ -16976,8 +17243,11 @@ private struct MessageRow: View {
                                 imagesExpanded: $assistantAttachmentsExpanded
                             )
                         }
+                        if let search = message.nativeSearch, markdownViewportSlice?.isFirst != false {
+                            NativeSearchRow(summary: search, links: nativeLinks, isStreaming: message.isStreaming).id(message.id)
+                        }
                         if message.text.isEmpty && message.isStreaming && attachments.searchImages.isEmpty && message.reasoningSegments.isEmpty && inlineActions.isEmpty {
-                            assistantWaitingIndicator
+                            if message.nativeSearch?.phase != .searching { assistantWaitingIndicator }
                         } else if !message.text.isEmpty || !message.isStreaming || !attachments.searchImages.isEmpty || !inlineActions.isEmpty {
                             assistantReplyBody(searchImages: attachments.searchImages,
                                                messageFontSize: messageFontSize, wide: true)
@@ -17035,8 +17305,11 @@ private struct MessageRow: View {
                                 imagesExpanded: $assistantAttachmentsExpanded
                             )
                         }
+                        if let search = message.nativeSearch, markdownViewportSlice?.isFirst != false {
+                            NativeSearchRow(summary: search, links: nativeLinks, isStreaming: message.isStreaming).id(message.id)
+                        }
                         if message.text.isEmpty && message.isStreaming && attachments.searchImages.isEmpty && message.reasoningSegments.isEmpty && inlineActions.isEmpty {
-                            assistantWaitingIndicator
+                            if message.nativeSearch?.phase != .searching { assistantWaitingIndicator }
                         } else if !message.text.isEmpty || !message.isStreaming || !attachments.searchImages.isEmpty || !inlineActions.isEmpty {
                             assistantReplyBody(searchImages: attachments.searchImages,
                                                messageFontSize: messageFontSize, wide: false)
@@ -17159,7 +17432,21 @@ private struct MessageRow: View {
                     MessageAttachmentsView(attachments: images, alignment: .leading)
                         .padding(.vertical, 2)
                 case .tools(let actions):
-                    ToolEventsCard(toolEvents: actions)
+                    if actions.contains(where: { $0.metadata["file_batch"] != nil }) {
+                        ForEach(actions) { event in
+                            ToolEventsCard(toolEvents: [event])
+                            if let batch = event.metadata["file_batch"] {
+                                let files = message.attachments.filter {
+                                    $0.metadata["source"] == ReplyFileRequest.source && $0.metadata["inline_owner"] == batch
+                                }
+                                if !files.isEmpty {
+                                    MessageAttachmentsView(attachments: files, generatedMessageID: message.id, alignment: .leading)
+                                }
+                            }
+                        }
+                    } else {
+                        ToolEventsCard(toolEvents: actions)
+                    }
                 case .generation(let event, let results):
                     if event.status == .failed {
                         ToolEventsCard(toolEvents: [event])
@@ -17176,9 +17463,30 @@ private struct MessageRow: View {
                     }
                 }
             }
+            if !message.isStreaming, markdownViewportSlice?.isLast != false, message.nativeSearch != nil {
+                NativeSearchReferences(links: nativeLinks, text: message.text, markdown: model.preferences.enableAssistantMarkdown)
+            }
         }
         .padding(.top, wide && markdownViewportSlice?.isFirst != false ? 2 : 0)
         .padding(.bottom, wide && markdownViewportSlice?.isLast != false ? 2 : 0)
+    }
+
+    private func textColors(for text: String, streaming: Bool) -> AssistantTextColors? {
+        guard model.preferences.enableAssistantMarkdown,
+              markdownViewportSlice != nil || text.utf8.contains(123) else { return nil }
+        let colors = AssistantTextColors(enabled: model.preferences.aiTextColorsEnabled, streaming: streaming)
+        guard colors.enabled, !assistantUsesWideTextLayout else { return colors }
+        let argb = usesGroupBubbleAppearance
+            ? message.groupID.flatMap { model.preferences.groupAssistantBubbleColors[$0] }
+            : model.preferences.assistantChatBubbleColorARGB
+        guard let argb else { return colors }
+        let opacity: Double
+        switch assistantBubbleStyle {
+        case .solid: opacity = max(0.72, assistantBubbleOpacity)
+        case .defaultStyle, .frosted, .glossy: opacity = assistantBubbleOpacity
+        default: return colors
+        }
+        return colors.onBubble(argb, opacity: opacity, dark: colorScheme == .dark)
     }
 
     private func assistantMessageMarkdown(
@@ -17188,13 +17496,15 @@ private struct MessageRow: View {
         segmentCount: Int
     ) -> MessageMarkdownView {
         MessageMarkdownView(
-            text: text,
+            text: model.preferences.enableAssistantMarkdown ? text : AssistantTextColors.plain(text),
             fontSize: messageFontSize,
             lineSpacing: CGFloat(model.preferences.assistantMessageLineSpacing),
             listItemSpacing: CGFloat(model.preferences.assistantMarkdownListItemSpacing),
             blockSpacingScale: CGFloat(model.preferences.assistantMarkdownBlockSpacingScale),
             isStreaming: message.isStreaming && segmentIndex == segmentCount - 1,
+            fitsSingleLineBubble: !assistantUsesWideTextLayout,
             rendersMarkdown: model.preferences.enableAssistantMarkdown,
+            assistantColors: textColors(for: text, streaming: message.isStreaming && segmentIndex == segmentCount - 1),
             htmlRunnerEnabled: model.preferences.htmlRunnerEnabled,
             htmlRunnerAllowCurrentChat: model.preferences.htmlRunnerAllowCurrentChat,
             htmlRunnerConversationID: message.conversationID,
@@ -17931,7 +18241,7 @@ private struct MessageInlineActionsBar: View {
     @State private var isSpeaking = false
 
     private var textForActions: String {
-        message.text.trimmingCharacters(in: .whitespacesAndNewlines)
+        message.textForReading.trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
     private var isBookmarked: Bool {
@@ -18071,6 +18381,14 @@ private struct MessageInlineActionsBar: View {
                 disabled: message.isStreaming || model.isConversationStreaming(message.conversationID)
             ) {
                 onEdit(message)
+            }
+        case .selectMessages:
+            actionButton(
+                systemName: action.systemImage,
+                label: L10n.lookup(action.title),
+                disabled: model.isConversationStreaming(message.conversationID)
+            ) {
+                onMenuAction(message, .action(.standard(.selectMessages)))
             }
         case .more:
             moreMenu
@@ -18290,7 +18608,7 @@ private func messageMenuItems(_ message: ChatMessage, model: AppModel) -> [Messa
         }
         items.append(contentsOf: [.standard(.copy), .standard(.share)])
         if message.role == .user {
-            items.append(contentsOf: [.standard(.branch), .standard(.regenerate)])
+            items.append(contentsOf: [.standard(.branch), .standard(.regenerate), .standard(.selectMessages)])
         } else {
             items.append(.standard(.edit))
         }
@@ -18315,6 +18633,8 @@ private func messageMenuItems(_ message: ChatMessage, model: AppModel) -> [Messa
                 )
             case .copy, .share:
                 row.isDisabled = message.text.isEmpty
+            case .selectMessages:
+                row.isDisabled = isStreaming
             case .branch, .regenerate:
                 row.isDisabled = isStreaming
                 if action == .regenerate && message.role != .assistant {
@@ -18427,7 +18747,7 @@ private struct NativeMessageMenuButton: View {
     }
 }
 
-/// The message actions and attachment picker use the same UIKit interaction and animation.
+/// Shared system menu. Controls with a separate tap action present on long press.
 private struct NativeSymbolMenuButton: UIViewRepresentable {
     @Environment(\.isEnabled) private var isEnabled
     let symbol: String?
@@ -18437,11 +18757,16 @@ private struct NativeSymbolMenuButton: UIViewRepresentable {
     var allowsPresentation: () -> Bool = { true }
     var presentationAnchor: NativeMessageMenuAnchor?
     var onDismiss: (() -> Void)?
+    var primaryAction: (() -> Void)? = nil
+    var onPresent: (() -> Void)? = nil
     let makeMenu: () -> UIMenu
 
     func makeUIView(context: Context) -> MenuButton {
         let button = MenuButton(type: .system)
-        button.showsMenuAsPrimaryAction = true
+        if primaryAction != nil {
+            button.addAction(UIAction { [weak button] _ in button?.onTap?() }, for: .primaryActionTriggered)
+        }
+        button.showsMenuAsPrimaryAction = primaryAction == nil
         button.preferredMenuElementOrder = .fixed
         button.backgroundColor = .clear
         return button
@@ -18454,8 +18779,10 @@ private struct NativeSymbolMenuButton: UIViewRepresentable {
             UIImage.SymbolConfiguration(pointSize: pointSize, weight: .medium)) }
         button.setImage(image, for: .normal)
         button.accessibilityLabel = accessibilityLabel
-        button.isAccessibilityElement = symbol != nil
-        button.accessibilityElementsHidden = symbol == nil
+        button.isAccessibilityElement = symbol != nil || primaryAction != nil
+        button.accessibilityElementsHidden = !button.isAccessibilityElement
+        button.onTap = primaryAction
+        button.onPresent = onPresent
         button.allowsPresentation = allowsPresentation
         button.onDismiss = onDismiss
         button.makeMenu = makeMenu
@@ -18465,8 +18792,17 @@ private struct NativeSymbolMenuButton: UIViewRepresentable {
 
     final class MenuButton: UIButton {
         var allowsPresentation: () -> Bool = { true }
+        var onTap: (() -> Void)?
+        var onPresent: (() -> Void)?
         var makeMenu: (() -> UIMenu)?
         var onDismiss: (() -> Void)?
+
+        override func contextMenuInteraction(_ interaction: UIContextMenuInteraction,
+                                             willDisplayMenuFor configuration: UIContextMenuConfiguration,
+                                             animator: (any UIContextMenuInteractionAnimating)?) {
+            super.contextMenuInteraction(interaction, willDisplayMenuFor: configuration, animator: animator)
+            onPresent?()
+        }
 
         override func contextMenuInteraction(
             _ interaction: UIContextMenuInteraction,
@@ -18854,20 +19190,38 @@ private struct ChatBubbleSurface: View {
     }
 }
 
-private struct ContextClearedDivider: View {
+struct ContextBoundaryDivider: View {
+    let compressed: Bool
+    let showSummary: () -> Void
+
+    private var rule: some View {
+        Rectangle().fill(Color.secondary.opacity(0.25)).frame(height: 0.7)
+    }
+
     var body: some View {
         HStack(spacing: 10) {
-            Rectangle()
-                .fill(Color.secondary.opacity(0.25))
-                .frame(height: 0.7)
-            Text(L10n.lookup("上下文已清除"))
-                .font(.system(size: 12))
-                .foregroundStyle(.secondary)
-                .fixedSize()
-            Rectangle()
-                .fill(Color.secondary.opacity(0.25))
-                .frame(height: 0.7)
+            rule
+            if compressed {
+                Button(action: showSummary) {
+                    HStack(spacing: 5) {
+                        Text(L10n.lookup("上下文已压缩"))
+                        Image(systemName: "exclamationmark.circle")
+                            .font(.system(size: 14))
+                    }
+                    .frame(minHeight: 44)
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .fixedSize(horizontal: true, vertical: false)
+                .accessibilityLabel(L10n.lookup("上下文已压缩，查看摘要"))
+                .accessibilityIdentifier("context.compression.summary")
+            } else {
+                Text(L10n.lookup("上下文已清除")).fixedSize()
+            }
+            rule
         }
+        .font(.system(size: 12))
+        .foregroundStyle(.secondary)
         .padding(.vertical, 2)
     }
 }
@@ -19501,6 +19855,168 @@ struct ToolChatTypeface: ViewModifier {
     }
 }
 
+/// Keep provider search outside the transcript's inline tool anchors: an event
+/// can arrive between any two bytes of otherwise continuous Markdown.
+private struct NativeSearchRow: View {
+    @Environment(\.nativeChatRowDisclosureMotion) private var nativeDisclosureMotion
+    let summary: NativeSearchSummary
+    let links: [MessageCitationSource]
+    let isStreaming: Bool
+    @State private var expanded = false
+
+    private var searching: Bool { isStreaming && summary.phase == .searching }
+
+    private func label(citations: Int, results: Int) -> String {
+        if searching { return L10n.lookup("正在联网搜索…") }
+        if summary.phase == .failed { return L10n.lookup("联网搜索失败") }
+        if summary.phase == .interrupted || summary.phase == .searching {
+            return L10n.lookup("联网搜索已中断")
+        }
+        var parts: [String] = []
+        if summary.phase == .completed {
+            if let count = summary.queryCount, count > 1 {
+                parts.append(L10n.format("%@ 次搜索", [String(count)]))
+            } else { parts.append(L10n.lookup("已联网搜索")) }
+        }
+        if citations > 0 {
+            parts.append(citations == 1 ? L10n.lookup("1 个来源") : L10n.format("%@ 个来源", [String(citations)]))
+        } else if results > 0 {
+            parts.append(results == 1 ? L10n.lookup("1 个网页结果") : L10n.format("%@ 个网页结果", [String(results)]))
+        }
+        return parts.isEmpty ? L10n.lookup("网页搜索") : parts.joined(separator: " · ")
+    }
+
+    var body: some View {
+        let citations = links.filter(\.isNativeCitation)
+        let results = links.filter { !$0.isNativeCitation }
+        let title = label(citations: citations.count, results: results.count)
+        VStack(alignment: .leading, spacing: 8) {
+            let heading = HStack(spacing: 8) {
+                Image(systemName: "globe")
+                    .font(.system(size: 15, weight: .regular))
+                    .frame(width: 20)
+                Text(verbatim: title)
+                    .modifier(ToolChatTypeface(size: 14))
+                    .lineLimit(2)
+                if !links.isEmpty { ToolDisclosureChevron(isExpanded: expanded) }
+                if searching { ProgressView().controlSize(.mini) }
+                Spacer(minLength: 0)
+            }
+            .foregroundStyle(summary.phase == .failed ? Color.red : Color.secondary)
+            .contentShape(Rectangle())
+            if links.isEmpty {
+                heading.accessibilityElement(children: .ignore).accessibilityLabel(title)
+            } else {
+                Button {
+                    guard DrawerInlineActionTapGate.allowsAction else { return }
+                    ChatDisclosureMotion.animate(using: nativeDisclosureMotion) { expanded.toggle() }
+                } label: { heading }
+                .buttonStyle(.plain)
+                .accessibilityLabel(title)
+                .accessibilityHint(L10n.format("轻点%@工具结果", [L10n.lookup(expanded ? "收起" : "展开")]))
+                if expanded {
+                    VStack(alignment: .leading, spacing: 8) {
+                        sourceList(citations, heading: L10n.lookup("来源"))
+                        sourceList(results, heading: L10n.lookup("搜索结果"))
+                    }
+                    .padding(.leading, 28)
+                    .transition(ChatDisclosureMotion.transition)
+                }
+            }
+        }
+        .padding(.vertical, 2)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .animation(ChatDisclosureMotion.animation, value: expanded)
+    }
+
+    @ViewBuilder
+    private func sourceList(_ links: [MessageCitationSource], heading: String) -> some View {
+        if !links.isEmpty {
+            Text(verbatim: heading)
+                .modifier(ToolChatTypeface(size: 12))
+                .foregroundStyle(.secondary)
+            ForEach(links) { page in
+                Link(destination: page.url) {
+                    VStack(alignment: .leading, spacing: 2) {
+                        if !page.title.isEmpty {
+                            Text(verbatim: page.title)
+                                .modifier(ToolChatTypeface(size: 14))
+                                .lineLimit(2)
+                        }
+                        Text(verbatim: page.title.isEmpty ? page.url.absoluteString : page.siteName)
+                            .modifier(ToolChatTypeface(size: 12))
+                            .foregroundStyle(.secondary)
+                            .lineLimit(1)
+                    }
+                    .multilineTextAlignment(.leading)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .contentShape(Rectangle())
+                }
+            }
+        }
+    }
+}
+
+/// Some gateways send only source metadata with no usable text range. Leave
+/// prose intact and make these references directly accessible below the answer.
+private struct NativeSearchReferences: View {
+    let links: [MessageCitationSource]
+    let text: String
+    let markdown: Bool
+
+    private func missingSources() -> [MessageCitationSource] {
+        var literals: MarkdownLiteralRanges?
+        func present(_ token: String) -> Bool {
+            guard let range = text.range(of: token, options: .literal) else { return false }
+            if literals == nil { literals = MarkdownLiteralRanges(text, isStreaming: false) }
+            return literals?.allowsMarker(at: range.lowerBound.utf16Offset(in: text)) == true
+        }
+        // A small screen cannot distinguish several truncated copies of the
+        // same domain. All individual pages remain in the disclosure above.
+        var seen = Set<String>()
+        var missing: [MessageCitationSource] = []
+        for source in links where source.isNativeCitation {
+            guard !seen.contains(source.siteName) else { continue }
+            if markdown {
+                let url = source.url.absoluteString
+                if present("](\(url))") || present("](<\(url)>)") || present("<\(url)>")
+                    || source.nativeReferenceIDs?.contains(where: { present("[\($0)]") || present("](\($0))") }) == true {
+                    continue
+                }
+            }
+            seen.insert(source.siteName)
+            missing.append(source)
+            if missing.count == 2 { break }
+        }
+        return missing
+    }
+
+    var body: some View {
+        let missing = missingSources()
+        if !missing.isEmpty {
+            HStack(spacing: 6) {
+                ForEach(missing) { source in
+                    Link(destination: source.url) {
+                        HStack(spacing: 4) {
+                            Image(systemName: "globe")
+                            Text(verbatim: source.siteName)
+                                .lineLimit(1)
+                                .truncationMode(.middle)
+                        }
+                        .font(.system(size: 12, weight: .medium))
+                        .foregroundStyle(.secondary)
+                        .padding(.vertical, 4)
+                        .padding(.horizontal, 7)
+                        .background(Color(uiColor: .tertiarySystemFill), in: Capsule())
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel(source.title.isEmpty ? source.siteName : source.title + " · " + source.siteName)
+                }
+            }
+        }
+    }
+}
+
 private struct ToolEventsCard: View {
     let toolEvents: [ToolEvent]
 
@@ -19603,6 +20119,7 @@ private struct WebSearchToolEventGroupRow: View {
             ? .red : .secondary
         VStack(alignment: .leading, spacing: 8) {
             Button {
+                guard DrawerInlineActionTapGate.allowsAction else { return }
                 ChatDisclosureMotion.animate(using: nativeDisclosureMotion) {
                     isExpanded.toggle()
                 }
@@ -19698,6 +20215,12 @@ private struct ToolEventRow: View {
         case "create_memory": return L10n.lookup("创建了记忆")
         case "edit_memory": return L10n.lookup("更新了记忆")
         case "delete_memory": return L10n.lookup("删除了记忆")
+        case LocalToolName.sendFiles:
+            switch event.status {
+            case .pending, .running: return L10n.lookup("正在生成文件")
+            case .complete: return L10n.lookup("文件已生成")
+            case .failed: return L10n.lookup("文件生成失败")
+            }
         case "read_assistant_file": return L10n.lookup("读取助手文件")
         case "edit_assistant_file": return L10n.lookup("编辑助手文件")
         case "read_user_notes": return L10n.lookup("读取便签")
@@ -19755,6 +20278,7 @@ private struct ToolEventRow: View {
         switch normalizedName {
         case "create_memory", "edit_memory", "delete_memory":
             return "brain.head.profile"
+        case LocalToolName.sendFiles: return "doc.badge.plus"
         case "read_assistant_file", "edit_assistant_file":
             return "doc.text"
         case "read_user_notes", "edit_user_notes":
@@ -19828,7 +20352,7 @@ private struct ToolEventRow: View {
         let accessibilityStatus = self.accessibilityStatus(hasError: hasError)
         VStack(alignment: .leading, spacing: 4) {
             Button {
-                guard hasDetails else { return }
+                guard hasDetails, DrawerInlineActionTapGate.allowsAction else { return }
                 ChatDisclosureMotion.animate(using: nativeDisclosureMotion) {
                     isExpanded.toggle()
                 }
@@ -20489,7 +21013,6 @@ private struct ConversationDrawer: View {
     let onRequestClose: () -> Void
     let onRequestCloseAfterConversationReady: (UUID) -> Void
     var isPinnedLayout = false
-    var sidebarIsVisible = false
 
     var body: some View {
         Group {
@@ -20498,7 +21021,6 @@ private struct ConversationDrawer: View {
                     motion: motion,
                     width: width,
                     isPinnedLayout: isPinnedLayout,
-                    sidebarIsVisible: sidebarIsVisible,
                     gestureActivity: gestureActivity,
                     topReturnCoordinator: topReturnCoordinator,
                     onRequestClose: onRequestClose,
@@ -20545,26 +21067,6 @@ private struct DrawerContentMotionModifier: ViewModifier {
                 effect
                     .opacity(0.35 + 0.65 * visualProgress)
                     .offset(x: -24 * (1 - visualProgress))
-            }
-    }
-}
-
-/// Observes the semantic close in a zero-sized leaf so opening the drawer does
-/// not invalidate the conversation list and repeat its full filtering,
-/// date-grouping, and sorting work at the settle handoff.
-private struct DrawerSearchCloseObserver: View {
-    @Environment(AppModel.self) private var model
-    let onClose: () -> Void
-
-    var body: some View {
-        Color.clear
-            .frame(width: 0, height: 0)
-            .allowsHitTesting(false)
-            .accessibilityHidden(true)
-            .onChange(of: model.isDrawerPresented) { _, isPresented in
-                if !isPresented {
-                    onClose()
-                }
             }
     }
 }
@@ -20682,6 +21184,38 @@ private struct DrawerBottomActionsPalette {
     }
 }
 
+extension View {
+    // Keep the visible glass inside the original, larger interaction frame.
+    @ViewBuilder
+    func moccaInteractiveGlass<S: Shape>(in shape: S, backgroundOpacity: Double = 0,
+                                         enabled: Bool = true) -> some View {
+        if enabled {
+            if #available(iOS 26.0, *) {
+                let base = Color(uiColor: .systemBackground)
+                self.background(shape.fill(base.opacity(backgroundOpacity)))
+                    .glassEffect(.regular.tint(base.opacity(backgroundOpacity * 0.18)).interactive(), in: shape)
+            } else {
+                self.background(GlassSurface(shape: shape, backgroundOpacity: backgroundOpacity))
+            }
+        } else {
+            self
+        }
+    }
+}
+
+private struct DrawerActionsGlass: ViewModifier {
+    let background: Color
+
+    @ViewBuilder
+    func body(content: Content) -> some View {
+        if #available(iOS 26.0, *) {
+            content.glassEffect(.regular.tint(background.opacity(0.88)).interactive(), in: Capsule())
+        } else {
+            content.background(TintedGlassCapsule(background: background))
+        }
+    }
+}
+
 private struct TintedGlassCapsule: View {
     let background: Color
 
@@ -20702,42 +21236,10 @@ private struct TintedGlassCapsule: View {
 }
 
 private struct ConversationDrawerContent: View, @preconcurrency Equatable {
-    private enum DrawerSearchScope: Equatable {
-        case title
-        case content
-
-        @MainActor var label: String {
-            switch self {
-            case .title: return L10n.lookup("标题")
-            case .content: return L10n.lookup("内容")
-            }
-        }
-
-        var systemImage: String {
-            switch self {
-            case .title: return "textformat"
-            case .content: return "text.alignleft"
-            }
-        }
-    }
-
-    private struct ContentSearchRequest: Equatable {
-        let query: String
-        let isActive: Bool
-        let groupChatMode: Bool
-    }
-
     @Environment(AppModel.self) private var model
     @Environment(\.legibilityWeight) private var titleLegibility
     @Environment(\.colorScheme) private var colorScheme
-    @State private var query = ""
-    @State private var searchScope: DrawerSearchScope = .title
-    @State private var isSearchModeActive = false
-    @State private var contentSearchResults: [ConversationContentSearchResult] = []
-    @State private var contentSearchResultQuery = ""
-    @State private var isContentSearchRunning = false
     @State private var dateContext = DrawerDateContext()
-    @FocusState private var isSearchFocused: Bool
     @State private var assistantsExpanded = false
     @State private var groupChatMode = false
     @State private var conversationToRename: Conversation?
@@ -20753,12 +21255,10 @@ private struct ConversationDrawerContent: View, @preconcurrency Equatable {
     let onRequestClose: () -> Void
     let onRequestCloseAfterConversationReady: (UUID) -> Void
     var usesNativeSidebarNavigation = false
-    var nativeSidebarIsVisible = true
 
     static func == (lhs: ConversationDrawerContent, rhs: ConversationDrawerContent) -> Bool {
         lhs.width == rhs.width
             && lhs.usesNativeSidebarNavigation == rhs.usesNativeSidebarNavigation
-            && lhs.nativeSidebarIsVisible == rhs.nativeSidebarIsVisible
             && lhs.safeAreaInsets.top == rhs.safeAreaInsets.top
             && lhs.safeAreaInsets.bottom == rhs.safeAreaInsets.bottom
             && lhs.safeAreaInsets.leading == rhs.safeAreaInsets.leading
@@ -20772,51 +21272,6 @@ private struct ConversationDrawerContent: View, @preconcurrency Equatable {
             return model.conversations.filter { $0.groupAssistantIDs.count >= 2 }
         }
         return model.visibleConversations
-    }
-
-    private var normalizedQuery: String {
-        query.trimmingCharacters(in: .whitespacesAndNewlines)
-    }
-
-    private var isContentSearchActive: Bool {
-        !assistantsExpanded && searchScope == .content && !normalizedQuery.isEmpty
-    }
-
-    private var filteredConversations: [Conversation] {
-        let normalizedQuery = self.normalizedQuery
-        guard searchScope == .title, !normalizedQuery.isEmpty else {
-            return sourceConversations
-        }
-        return sourceConversations.filter {
-            $0.title.localizedCaseInsensitiveContains(normalizedQuery)
-        }
-    }
-
-    private var filteredAssistants: [AssistantProfile] {
-        let normalizedQuery = self.normalizedQuery
-        guard assistantsExpanded, !normalizedQuery.isEmpty else { return model.assistants }
-        return model.assistants.filter {
-            $0.name.localizedCaseInsensitiveContains(normalizedQuery)
-        }
-    }
-
-    private var contentSearchRequest: ContentSearchRequest {
-        ContentSearchRequest(
-            query: normalizedQuery,
-            isActive: (isSearchModeActive || (usesNativeSidebarNavigation && nativeSidebarIsVisible))
-                && isContentSearchActive,
-            groupChatMode: groupChatMode
-        )
-    }
-
-    private var visibleContentSearchResults: [ConversationContentSearchResult] {
-        guard contentSearchResultQuery == normalizedQuery else { return [] }
-        return contentSearchResults
-    }
-
-    private var isWaitingForContentSearch: Bool {
-        isContentSearchActive
-            && (isContentSearchRunning || contentSearchResultQuery != normalizedQuery)
     }
 
     private func conversationDateGroups(for conversations: [Conversation]) -> [ConversationDateGroup] {
@@ -20853,8 +21308,6 @@ private struct ConversationDrawerContent: View, @preconcurrency Equatable {
     }
 
     var body: some View {
-        let visibleContentSearchResults = self.visibleContentSearchResults
-        let isWaitingForContentSearch = self.isWaitingForContentSearch
         let bottomActionsPalette = DrawerBottomActionsPalette(
             theme: model.preferences.themePaletteID,
             customARGB: model.preferences.customThemeColorARGB,
@@ -20868,37 +21321,7 @@ private struct ConversationDrawerContent: View, @preconcurrency Equatable {
                 Text("Mocca")
                     .font(.system(size: 28, weight: .bold, design: .rounded))
                 Spacer()
-                Button {
-                    guard !isDrawerTapSuppressed else { return }
-                    model.performListItemHaptic()
-                    if isSearchModeActive {
-                        endDrawerSearch()
-                    } else {
-                        beginDrawerSearch()
-                    }
-                } label: {
-                    Group {
-                        if isSearchModeActive {
-                            Image(systemName: "xmark")
-                                .font(.system(size: 16, weight: .semibold))
-                        } else {
-                            Image(systemName: "magnifyingglass")
-                                .font(.system(size: 20, weight: .regular))
-                        }
-                    }
-                        .frame(width: 44, height: 44)
-                        .background {
-                            GlassSurface(shape: Circle(), backgroundOpacity: 0.08)
-                        }
-                        .frame(width: 50, height: 50)
-                        .contentShape(Circle())
-                }
-                .buttonStyle(.plain)
-                .accessibilityLabel(
-                    isSearchModeActive
-                        ? L10n.lookup("关闭搜索")
-                        : (groupChatMode ? L10n.lookup("搜索群聊") : L10n.lookup("搜索聊天"))
-                )
+                searchLauncher
             }
             .padding(.leading, 24)
             .padding(.trailing, 15)
@@ -20908,66 +21331,8 @@ private struct ConversationDrawerContent: View, @preconcurrency Equatable {
             .padding(.bottom, 6)
             }
 
-            if isSearchModeActive || usesNativeSidebarNavigation {
-                HStack(spacing: 9) {
-                    Image(systemName: "magnifyingglass")
-                        .font(.system(size: 17, weight: .regular))
-                        .foregroundStyle(.secondary)
-                    TextField(searchPlaceholder, text: $query)
-                        .font(.system(size: 16))
-                        .textInputAutocapitalization(.never)
-                        .focused($isSearchFocused)
-                        .submitLabel(.search)
-                        .onSubmit {
-                            isSearchFocused = false
-                        }
-                        .layoutPriority(1)
-                    if !assistantsExpanded {
-                        Button {
-                            toggleSearchScope()
-                        } label: {
-                            Group {
-                                if searchScope == .title {
-                                    Text("Aa")
-                                        .font(.system(size: 14, weight: .semibold, design: .rounded))
-                                } else {
-                                    Image(systemName: searchScope.systemImage)
-                                        .font(.system(size: 13, weight: .semibold))
-                                }
-                            }
-                            .foregroundStyle(Color.accentColor)
-                            .frame(width: 34, height: 30)
-                            .background(Color.accentColor.opacity(0.10), in: Capsule())
-                            .contentShape(Capsule())
-                        }
-                        .buttonStyle(.plain)
-                        .accessibilityLabel(L10n.lookup("切换搜索范围"))
-                        .accessibilityValue(searchScope.label)
-                    }
-                    if !normalizedQuery.isEmpty {
-                        Button {
-                            endDrawerSearch()
-                        } label: {
-                            Image(systemName: "xmark.circle.fill")
-                                .font(.system(size: 16))
-                                .foregroundStyle(.secondary)
-                                .contentShape(Circle())
-                        }
-                        .buttonStyle(.plain)
-                        .accessibilityLabel(L10n.lookup("结束搜索"))
-                    }
-                }
-                .padding(.horizontal, 14)
-                .frame(height: 46)
-                .background(Color.primary.opacity(0.045))
-                .clipShape(RoundedRectangle(cornerRadius: 17, style: .continuous))
-                .overlay {
-                    RoundedRectangle(cornerRadius: 17, style: .continuous)
-                        .stroke(Color.primary.opacity(0.065), lineWidth: 0.6)
-                }
-                .padding(.horizontal, 16)
-                .padding(.top, usesNativeSidebarNavigation ? 10 : 0)
-                .transition(.move(edge: .top).combined(with: .opacity))
+            if usesNativeSidebarNavigation {
+                searchLauncher.padding(.horizontal, 16).padding(.top, 10)
             }
 
             Button {
@@ -20977,7 +21342,6 @@ private struct ConversationDrawerContent: View, @preconcurrency Equatable {
                     assistantsExpanded.toggle()
                     if assistantsExpanded {
                         groupChatMode = false
-                        searchScope = .title
                     }
                 }
             } label: {
@@ -21076,43 +21440,9 @@ private struct ConversationDrawerContent: View, @preconcurrency Equatable {
                 ) {
                     ScrollView {
                         LazyVStack(alignment: .leading, spacing: 5) {
-                    let filteredConversations = isContentSearchActive ? [] : self.filteredConversations
+                    let filteredConversations = sourceConversations
                     let menuLabels = DrawerTitleMenuLabels()
-                    if isContentSearchActive {
-                        if isWaitingForContentSearch {
-                            VStack(spacing: 10) {
-                                ProgressView()
-                                    .controlSize(.small)
-                                Text(L10n.lookup("正在搜索…"))
-                                    .font(.system(size: 14))
-                                    .foregroundStyle(.secondary)
-                            }
-                            .frame(maxWidth: .infinity)
-                            .padding(.top, 38)
-                        } else if visibleContentSearchResults.isEmpty {
-                            VStack(spacing: 10) {
-                                Image(systemName: "text.bubble")
-                                    .font(.system(size: 26, weight: .medium))
-                                    .foregroundStyle(.tertiary)
-                                Text(emptyListText)
-                                    .font(.system(size: 14))
-                                    .foregroundStyle(.secondary)
-                            }
-                            .frame(maxWidth: .infinity)
-                            .padding(.top, 38)
-                        } else {
-                            Text(L10n.lookup("内容搜索结果"))
-                                .font(.system(size: 13, weight: .semibold))
-                                .foregroundStyle(.secondary)
-                                .padding(.horizontal, 12)
-                                .padding(.bottom, 2)
-                            ForEach(visibleContentSearchResults) { result in
-                                DrawerConversationSelection(conversationID: result.conversation.id) { isSelected in
-                                    contentSearchResultRow(result, isSelected: isSelected)
-                                }
-                            }
-                        }
-                    } else if filteredConversations.isEmpty {
+                    if filteredConversations.isEmpty {
                         VStack(spacing: 10) {
                             Image(systemName: groupChatMode ? "bubble.left.and.bubble.right" : "text.bubble")
                                 .font(.system(size: 26, weight: .medium))
@@ -21184,18 +21514,15 @@ private struct ConversationDrawerContent: View, @preconcurrency Equatable {
                         showsGroupCreator: groupChatMode,
                         onCreateGroup: {
                             guard !isDrawerTapSuppressed else { return }
-                            isSearchFocused = false
                             model.openNewGroupChatCreator()
                         },
                         onFavorites: {
                             guard !isDrawerTapSuppressed else { return }
-                            isSearchFocused = false
                             model.performListItemHaptic()
                             model.isFavoritesPresented = true
                         },
                         onSettings: {
                             guard !isDrawerTapSuppressed else { return }
-                            isSearchFocused = false
                             model.performListItemHaptic()
                             model.isSettingsPresented = true
                         }
@@ -21206,16 +21533,13 @@ private struct ConversationDrawerContent: View, @preconcurrency Equatable {
                         Button {
                             guard !isDrawerTapSuppressed else { return }
                             model.performListItemHaptic()
-                            isSearchFocused = false
                             model.openNewGroupChatCreator()
                         } label: {
                             Image(systemName: "plus")
                                 .font(.system(size: 21, weight: .regular))
                                 .foregroundStyle(Color.primary.opacity(0.72))
                                 .frame(width: 52, height: 52)
-                                .background {
-                                    GlassSurface(shape: Circle(), backgroundOpacity: 0.18)
-                                }
+                                .moccaInteractiveGlass(in: Circle(), backgroundOpacity: 0.18)
                                 .contentShape(Circle())
                         }
                         .buttonStyle(.plain)
@@ -21256,11 +21580,7 @@ private struct ConversationDrawerContent: View, @preconcurrency Equatable {
                     .padding(.horizontal, 5)
                     .frame(height: 52)
                     .foregroundStyle(bottomActionsPalette.foreground)
-                    .background {
-                        TintedGlassCapsule(
-                            background: bottomActionsPalette.background
-                        )
-                    }
+                    .modifier(DrawerActionsGlass(background: bottomActionsPalette.background))
                 }
                 .padding(.horizontal, 14)
                 .padding(.top, 6)
@@ -21273,27 +21593,11 @@ private struct ConversationDrawerContent: View, @preconcurrency Equatable {
         }
         .frame(width: width)
         .frame(maxHeight: .infinity)
-        .onChange(of: nativeSidebarIsVisible) { _, visible in
-            if usesNativeSidebarNavigation, !visible { endDrawerSearch() }
-        }
-        .onDisappear {
-            if usesNativeSidebarNavigation { endDrawerSearch() }
-        }
-        // The drawer intentionally stays mounted for smooth dragging. Reset
-        // local search state on every real close so reopening starts as the
-        // normal conversation list instead of restoring a hidden keyboard or
-        // stale search result screen.
-        .background {
-            DrawerSearchCloseObserver(onClose: endDrawerSearch)
-        }
         .onReceive(NotificationCenter.default.publisher(for: UIApplication.significantTimeChangeNotification)) { _ in
             refreshDateContext()
         }
         .onReceive(NotificationCenter.default.publisher(for: UIApplication.didBecomeActiveNotification)) { _ in
             refreshDateContext()
-        }
-        .task(id: contentSearchRequest) {
-            await refreshContentSearch(for: contentSearchRequest)
         }
         .simultaneousGesture(
             DragGesture(minimumDistance: 10)
@@ -21338,12 +21642,12 @@ private struct ConversationDrawerContent: View, @preconcurrency Equatable {
     }
 
     private func assistantList(viewportHeight: CGFloat) -> some View {
-        let assistants = filteredAssistants
+        let assistants = model.assistants
         let contentHeight = CGFloat(assistants.count) * 44 + CGFloat(max(0, assistants.count - 1)) * 5
         // Keep the drawer header, group entry, conversation area and bottom
         // actions visible, including on shorter or keyboard-reduced screens.
         let reservedHeight = safeAreaInsets.top + safeAreaInsets.bottom + 64 + 75 + 57 + 144 + 12
-            + ((isSearchModeActive || usesNativeSidebarNavigation) ? 58 : 0)
+            + (usesNativeSidebarNavigation ? 58 : 0)
         let preferredHeight: CGFloat = 7 * 44 + 6 * 5
         let maximumHeight = max(44, min(preferredHeight, viewportHeight - reservedHeight))
         return ScrollViewReader { proxy in
@@ -21356,146 +21660,22 @@ private struct ConversationDrawerContent: View, @preconcurrency Equatable {
                 }
             }
             .scrollBounceBehavior(.always, axes: .vertical)
-            .scrollDismissesKeyboard(.interactively)
             .accessibilityIdentifier("drawer.assistants.list")
             .onAppear {
                 proxy.scrollTo(model.currentAssistantID, anchor: .center)
-            }
-            .onChange(of: normalizedQuery) { _, _ in
-                if let first = assistants.first { proxy.scrollTo(first.id, anchor: .top) }
             }
         }
         .frame(height: min(contentHeight, maximumHeight))
     }
 
-    private var searchPlaceholder: String {
-        if assistantsExpanded { return L10n.lookup("搜索助手") }
-        if searchScope == .content {
-            return groupChatMode ? L10n.lookup("搜索群聊内容") : L10n.lookup("搜索全部聊天内容")
-        }
-        if groupChatMode { return L10n.lookup("搜索群聊标题") }
-        if usesNativeSidebarNavigation { return L10n.lookup("搜索聊天") }
-        return L10n.lookup("搜索当前助手标题")
+    private var searchLauncher: some View {
+        ChatSearchLauncher(nativeSidebar: usesNativeSidebarNavigation, groupMode: groupChatMode, canOpen: {
+            !isDrawerTapSuppressed
+        }, onSelected: onRequestClose)
     }
 
     private var emptyListText: String {
-        if !normalizedQuery.isEmpty {
-            if isContentSearchActive {
-                return groupChatMode ? L10n.lookup("没有匹配的群聊内容") : L10n.lookup("没有匹配的聊天内容")
-            }
-            return groupChatMode ? L10n.lookup("没有匹配的群聊") : L10n.lookup("没有匹配的聊天")
-        }
         return groupChatMode ? L10n.lookup("还没有群聊") : L10n.lookup("还没有聊天")
-    }
-
-    private func beginDrawerSearch() {
-        query = ""
-        searchScope = .title
-        withAnimation(.easeOut(duration: 0.18)) {
-            assistantsExpanded = false
-            isSearchModeActive = true
-        }
-        Task { @MainActor in
-            await Task.yield()
-            guard isSearchModeActive,
-                  model.isDrawerPresented || (usesNativeSidebarNavigation && nativeSidebarIsVisible) else { return }
-            isSearchFocused = true
-        }
-    }
-
-    private func toggleSearchScope() {
-        guard !isDrawerTapSuppressed else { return }
-        model.performListItemHaptic()
-        withAnimation(.easeOut(duration: 0.16)) {
-            searchScope = searchScope == .title ? .content : .title
-            // Match old Kelivo's mode switch semantics: results from one
-            // scope never silently become results from the other one.
-            query = ""
-        }
-    }
-
-    private func endDrawerSearch() {
-        query = ""
-        searchScope = .title
-        // A deferred drawer close may arrive after the chat editor has focus.
-        // Release only the search field through its own FocusState.
-        isSearchFocused = false
-        withAnimation(.easeOut(duration: 0.16)) {
-            isSearchModeActive = false
-        }
-    }
-
-    /// Content search intentionally has no idle index, timer, or display-link.
-    /// The task exists only while the drawer is open in non-empty content mode;
-    /// SwiftUI cancels the previous request as soon as any request field changes.
-    private func refreshContentSearch(for request: ContentSearchRequest) async {
-        guard request.isActive else {
-            if !contentSearchResults.isEmpty { contentSearchResults = [] }
-            if !contentSearchResultQuery.isEmpty { contentSearchResultQuery = "" }
-            if isContentSearchRunning { isContentSearchRunning = false }
-            return
-        }
-
-        contentSearchResults = []
-        contentSearchResultQuery = ""
-        isContentSearchRunning = true
-
-        do {
-            try await Task.sleep(for: .milliseconds(180))
-        } catch {
-            return
-        }
-        guard !Task.isCancelled else { return }
-
-        // Capture values only; version selection, scanning and snippets run
-        // off the main actor. The task owns a single consistent search snapshot.
-        let snapshot = ConversationContentSearchSnapshot(
-            conversations: model.conversations,
-            messagesByConversation: model.conversationMessageStore.snapshot
-        )
-        guard let matches = try? await ConversationContentSearch.search(
-            snapshot, query: request.query, groupChatMode: request.groupChatMode
-        ), !Task.isCancelled, contentSearchRequest == request else { return }
-
-        let assistantsByID = Dictionary(uniqueKeysWithValues: model.assistants.map {
-            ($0.id.uuidString, $0)
-        })
-        let availableAssistantIDs = Set(assistantsByID.keys)
-        let userAvatar = SearchResultAvatarDescriptor.user(
-            name: model.userProfile.nickname,
-            imageSource: model.userProfile.avatarImageSource
-        )
-
-        var results: [ConversationContentSearchResult] = []
-        results.reserveCapacity(matches.count)
-        for (index, match) in matches.enumerated() {
-            guard !Task.isCancelled else { return }
-            let conversation = match.conversation
-            let message = match.message
-            let authorID = SearchResultAuthorResolver.assistantID(
-                messageAuthorID: message.groupID,
-                messageID: message.id.uuidString,
-                conversationAssistantID: conversation.assistantID,
-                isGroupChat: conversation.groupAssistantIDs.count >= 2,
-                availableAssistantIDs: availableAssistantIDs
-            )
-            let author = authorID.flatMap { assistantsByID[$0] }
-            results.append(ConversationContentSearchResult(
-                conversation: conversation,
-                message: message,
-                avatar: message.role == .user ? userAvatar : .assistant(
-                    name: author?.name, avatar: author?.avatar
-                ),
-                snippetSegments: match.snippetSegments
-            ))
-            // Avatar descriptors and final row assembly stay on the UI actor.
-            if index.isMultiple(of: 2) { await Task.yield() }
-        }
-
-        guard !Task.isCancelled, contentSearchRequest == request else { return }
-        contentSearchResults = results
-        contentSearchResultQuery = request.query
-        isContentSearchRunning = false
     }
 
     private var isDrawerTapSuppressed: Bool {
@@ -21604,67 +21784,6 @@ private struct ConversationDrawerContent: View, @preconcurrency Equatable {
         return day.formatted(format)
     }
 
-    private func contentSearchResultRow(
-        _ result: ConversationContentSearchResult,
-        isSelected: Bool
-    ) -> some View {
-        Button {
-            selectContentSearchResultFromDrawer(result)
-        } label: {
-            HStack(alignment: .top, spacing: 10) {
-                SearchResultAvatar(descriptor: result.avatar)
-
-                VStack(alignment: .leading, spacing: 5) {
-                    HStack(spacing: 6) {
-                        if result.conversation.groupAssistantIDs.count >= 2 {
-                            Image(systemName: "bubble.left.and.bubble.right")
-                                .font(.system(size: 12, weight: .semibold))
-                                .foregroundStyle(.secondary)
-                        }
-                        Text(result.conversation.localizedDisplayTitle)
-                            .font(.system(
-                                size: 17 * CGFloat(model.preferences.chatFontScale),
-                                weight: isSelected ? .semibold : .medium
-                            ))
-                            .lineLimit(1)
-                        Spacer(minLength: 6)
-                        DrawerUnreadReplyIndicator(
-                            conversationID: result.conversation.id,
-                            isSelected: isSelected
-                        )
-                    }
-
-                    highlightedContentSnippet(for: result)
-                        .font(.system(size: 13))
-                        .lineLimit(2)
-                        .multilineTextAlignment(.leading)
-                }
-            }
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .padding(.horizontal, 12)
-            .padding(.vertical, 10)
-            .background(
-                isSelected
-                    ? Color.primary.opacity(0.055)
-                    : Color.clear
-            )
-            .clipShape(RoundedRectangle(cornerRadius: 15, style: .continuous))
-            .contentShape(Rectangle())
-        }
-        .buttonStyle(.plain)
-        .id("\(result.message.id.uuidString)-\(isSelected)")
-    }
-
-    private func highlightedContentSnippet(
-        for result: ConversationContentSearchResult
-    ) -> Text {
-        result.snippetSegments.reduce(Text("")) { partial, segment in
-            partial + Text(segment.text)
-                .foregroundColor(segment.isMatch ? .accentColor : .secondary)
-                .fontWeight(segment.isMatch ? .semibold : .regular)
-        }
-    }
-
     private func selectConversationFromDrawer(_ conversationID: UUID) {
         guard !isDrawerTapSuppressed else { return }
         model.performListItemHaptic()
@@ -21700,29 +21819,6 @@ private struct ConversationDrawerContent: View, @preconcurrency Equatable {
                 onRequestClose()
             }
         }
-    }
-
-    private func selectContentSearchResultFromDrawer(
-        _ result: ConversationContentSearchResult
-    ) {
-        guard !isDrawerTapSuppressed else { return }
-        model.performListItemHaptic()
-        var transaction = Transaction()
-        transaction.disablesAnimations = true
-        let didSelect = withTransaction(transaction) {
-            model.selectConversation(
-                result.conversation.id,
-                targeting: result.message.id,
-                usesCoveredViewportTransition: true,
-                closeDrawer: false
-            )
-        }
-        guard didSelect else { return }
-
-        // Exact-message navigation waits for the drawer to release interaction
-        // ownership. Close immediately, as favorites do, rather than waiting for
-        // the ordinary conversation-bottom readiness handshake.
-        onRequestClose()
     }
 
     private func conversationRow(
@@ -21878,14 +21974,6 @@ private struct ConversationDateGroup: Identifiable {
     let day: Date
     let conversations: [Conversation]
     var id: Date { day }
-}
-
-private struct ConversationContentSearchResult: Identifiable {
-    let conversation: Conversation
-    let message: ChatMessage
-    let avatar: SearchResultAvatarDescriptor
-    let snippetSegments: [ConversationContentSearchSnippetSegment]
-    var id: UUID { message.id }
 }
 
 private struct DrawerTopScrollEdgeEffectModifier: ViewModifier {
@@ -22136,7 +22224,7 @@ private struct FavoriteMessageCard: View {
                 .accessibilityLabel(L10n.lookup("取消收藏"))
             }
 
-            Text(item.message.text.trimmingCharacters(in: .whitespacesAndNewlines))
+            Text(item.message.textForReading.trimmingCharacters(in: .whitespacesAndNewlines))
                 .font(.system(size: 14))
                 .lineSpacing(2)
                 .foregroundStyle(.primary)

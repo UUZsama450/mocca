@@ -183,6 +183,9 @@ struct BackupCreationResult {
 enum BackupServiceError: LocalizedError {
     case missingTemporaryDirectory
     case fileTooLarge(String)
+    case tooManyEntries
+    case archiveTooLarge
+    case invalidSafetyBackup
     case invalidBackup(String)
     case unsupportedCompression(String)
     case checksumMismatch(String)
@@ -195,6 +198,12 @@ enum BackupServiceError: LocalizedError {
             ErrorLocalization.lookup("无法创建临时备份目录")
         case .fileTooLarge(let name):
             ErrorLocalization.format("备份文件过大，当前 ZIP 格式暂不支持超过 4GB 的单个文件：%@", [String(describing: name)])
+        case .tooManyEntries:
+            ErrorLocalization.lookup("备份内的文件超过 65,535 个，当前 ZIP 格式无法保存。聊天消息条数不受此限制。")
+        case .archiveTooLarge:
+            ErrorLocalization.lookup("备份总大小超出当前 ZIP 格式的容量，已停止导出。")
+        case .invalidSafetyBackup:
+            ErrorLocalization.lookup("导入前的安全备份未通过校验，已停止覆盖。原有数据未更改。")
         case .invalidBackup(let reason):
             ErrorLocalization.format("备份文件无效：%@", [String(describing: reason)])
         case .unsupportedCompression(let path):
@@ -449,7 +458,9 @@ enum BackupService {
         }
     }
 
-    static func inspectBackup(from sourceURL: URL) throws -> BackupInspection {
+    static func inspectBackup(
+        from sourceURL: URL, verifyingSafetyCopy expected: BackupContentSummary? = nil
+    ) throws -> BackupInspection {
         let accessing = sourceURL.startAccessingSecurityScopedResource()
         defer {
             if accessing {
@@ -458,11 +469,12 @@ enum BackupService {
         }
 
         let data = try Data(contentsOf: sourceURL, options: [.mappedIfSafe])
-        let reader = try ZipArchiveReader(data: data)
+        let reader = try ZipArchiveReader(data: data, inspectingSafetyCopy: expected != nil)
         let decoder = JSONDecoder()
         decoder.dateDecodingStrategy = .iso8601
 
         guard let manifestData = reader.entries["manifest.json"] else {
+            guard expected == nil else { throw BackupServiceError.invalidSafetyBackup }
             guard let chatsData = reader.entries["chats.json"] else {
                 throw BackupServiceError.invalidBackup(
                     "既没有原生备份的 manifest.json，也没有旧版备份的 chats.json"
@@ -507,6 +519,17 @@ enum BackupService {
         if let settingsData = reader.entries["settings.json"] {
             let settings = try decoder.decode(MoccaBackupSettings.self, from: settingsData)
             try validateSettings(settings)
+            if let expected {
+                guard kind == .moccaNative, manifest.includeChats, manifest.includeFiles,
+                      manifest.contentSummary == expected,
+                      settings.providers.count == expected.providers,
+                      settings.assistants.count == expected.assistants,
+                      (settings.mcpServers?.count ?? 0) == expected.mcpServers else {
+                    throw BackupServiceError.invalidSafetyBackup
+                }
+            }
+        } else if expected != nil {
+            throw BackupServiceError.invalidSafetyBackup
         }
 
         let snapshot: ConversationSnapshot?
@@ -525,6 +548,17 @@ enum BackupService {
         let messages = snapshot?.messagesByConversation.values.reduce(0) {
             $0 + $1.count
         } ?? 0
+        let packedFiles = countPackedFiles(entries: reader.entries)
+        if let expected {
+            guard let snapshot, attachmentAudit.missingCount == 0,
+                  snapshot.conversations.count == expected.conversations,
+                  messages == expected.messages, packedFiles == expected.packedFiles,
+                  snapshot.messagesByConversation.values.reduce(0, { total, rows in
+                      total + rows.reduce(0) { $0 + $1.attachments.count }
+                  }) == expected.referencedAttachments else {
+                throw BackupServiceError.invalidSafetyBackup
+            }
+        }
         var warnings = manifest.warnings ?? []
         if attachmentAudit.missingCount > 0 {
             warnings.append("压缩包不完整，恢复已被锁定；请重新选择或从旧 App 重新导出")
@@ -536,10 +570,18 @@ enum BackupService {
             messages: messages,
             referencedAttachments: attachmentAudit.referenceCount,
             availableAttachments: attachmentAudit.referenceCount - attachmentAudit.missingCount,
-            packedFiles: countPackedFiles(entries: reader.entries),
+            packedFiles: packedFiles,
             missingAttachmentExamples: attachmentAudit.missingExamples,
             warnings: warnings
         )
+    }
+
+    @MainActor
+    private static func requireProviderCredentials(_ model: AppModel) throws {
+        model.retryUnavailableProviderKeys()
+        guard model.unavailableProviderIDs.isEmpty else {
+            throw BackupServiceError.restoreFailed(L10n.lookup("部分服务商的密钥暂时无法读取。请解锁设备后重新打开服务商设置。"))
+        }
     }
 
     static func createBackup(
@@ -558,16 +600,14 @@ enum BackupService {
         }
         let exportedAt = Date()
         let timestamp = Self.timestamp(for: exportedAt)
-        let directory = try createWorkDirectory(timestamp: timestamp, preservingBackupAt: sourceURL)
-        let outputURL = directory.appendingPathComponent("mocca_backup_\(timestamp).zip")
-
         var writer = ZipArchiveWriter()
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
         encoder.dateEncodingStrategy = .iso8601
 
-        let captured = await MainActor.run {
-            MoccaBackupSettings(
+        let captured = try await MainActor.run {
+            try requireProviderCredentials(model)
+            return MoccaBackupSettings(
                 schemaVersion: 3,
                 exportedAt: exportedAt,
                 appearanceMode: model.appearanceMode,
@@ -600,7 +640,7 @@ enum BackupService {
         )
         let settings = preparedSettings.settings
         var warnings = preparedSettings.warnings
-        writer.addFile(path: "settings.json", data: try encoder.encode(settings))
+        try writer.addFile(path: "settings.json", data: try encoder.encode(settings))
 
         let snapshot: ConversationSnapshot?
         if options.includeChats {
@@ -639,7 +679,7 @@ enum BackupService {
             _ = try ConversationStore.decodeValidatedSnapshot(
                 from: snapshotData
             )
-            writer.addFile(path: "chats.json", data: snapshotData)
+            try writer.addFile(path: "chats.json", data: snapshotData)
             snapshot = preparedSnapshot
         } else {
             snapshot = nil
@@ -690,10 +730,15 @@ enum BackupService {
             contentSummary: summary,
             warnings: warnings.isEmpty ? nil : warnings
         )
-        writer.addFile(path: "manifest.json", data: try encoder.encode(manifest))
+        try writer.addFile(path: "manifest.json", data: try encoder.encode(manifest))
 
-        let data = try writer.finalize()
-        try data.write(to: outputURL, options: [.atomic])
+        // Retire old temporary exports only after the new archive is complete.
+        let directory = try createWorkDirectory(timestamp: timestamp)
+        let outputURL = directory.appendingPathComponent("mocca_backup_\(timestamp).zip")
+        try writer.write(to: outputURL)
+        if sourceURL == nil {
+            LocalBackupStore().cleanupPreviousExports(preserving: outputURL)
+        }
         return BackupCreationResult(url: outputURL, summary: summary, warnings: warnings)
     }
 
@@ -711,8 +756,9 @@ enum BackupService {
 
         let data = try Data(contentsOf: sourceURL, options: [.mappedIfSafe])
         let reader = try ZipArchiveReader(data: data)
-        let canRestore = await MainActor.run {
-            model.prepareForBackupRestore()
+        let canRestore = try await MainActor.run {
+            try requireProviderCredentials(model)
+            return model.prepareForBackupRestore()
         }
         guard canRestore else {
             throw BackupServiceError.conversationStoreUnavailable
@@ -818,7 +864,16 @@ enum BackupService {
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
         let name = "before-restore-\(UUID().uuidString).zip"
         let destination = directory.appendingPathComponent(name)
-        try FileManager.default.moveItem(at: result.url, to: destination)
+        // Keep the pending copy out of the backup list and leave the last good copy alone.
+        let pending = destination.appendingPathExtension("pending")
+        try FileManager.default.moveItem(at: result.url, to: pending)
+        do {
+            _ = try inspectBackup(from: pending, verifyingSafetyCopy: result.summary)
+            try FileManager.default.moveItem(at: pending, to: destination)
+        } catch {
+            try? FileManager.default.removeItem(at: pending)
+            throw BackupServiceError.invalidSafetyBackup
+        }
         UserDefaults.standard.set(name, forKey: "backup_last_safety_file_v1")
         var preserved = result
         preserved.url = destination
@@ -841,11 +896,10 @@ enum BackupService {
         return formatter.string(from: date).replacingOccurrences(of: ":", with: "-")
     }
 
-    private static func createWorkDirectory(timestamp: String, preservingBackupAt sourceURL: URL?) throws -> URL {
+    private static func createWorkDirectory(timestamp: String) throws -> URL {
         let root = FileManager.default.temporaryDirectory
             .appendingPathComponent("mocca_backups", isDirectory: true)
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
-        LocalBackupStore().cleanupPreviousExports(preserving: sourceURL)
         let directory = root.appendingPathComponent("mocca_backup_\(timestamp)", isDirectory: true)
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
         return directory
@@ -1153,18 +1207,20 @@ enum BackupService {
     ) throws -> Int {
         let canonicalDirectory = directory.resolvingSymlinksInPath().standardizedFileURL
         guard FileManager.default.fileExists(atPath: canonicalDirectory.path) else { return 0 }
+        let keys: Set<URLResourceKey> = [.isRegularFileKey, .isSymbolicLinkKey, .fileSizeKey]
+        var enumerationError: Error?
         guard let enumerator = FileManager.default.enumerator(
-            at: canonicalDirectory,
-            includingPropertiesForKeys: [.isRegularFileKey, .isSymbolicLinkKey],
-            options: [.skipsHiddenFiles]
-        ) else { return 0 }
+            at: canonicalDirectory, includingPropertiesForKeys: Array(keys),
+            options: [.skipsHiddenFiles], errorHandler: { _, error in
+                enumerationError = error
+                return false
+            }
+        ) else { throw CocoaError(.fileReadUnknown) }
         let directoryComponents = canonicalDirectory.pathComponents
         var count = 0
         for case let fileURL as URL in enumerator {
             let canonicalFileURL = fileURL.resolvingSymlinksInPath().standardizedFileURL
-            let values = try canonicalFileURL.resourceValues(
-                forKeys: [.isRegularFileKey, .isSymbolicLinkKey]
-            )
+            let values = try fileURL.resourceValues(forKeys: keys)
             guard values.isRegularFile == true,
                   values.isSymbolicLink != true else { continue }
             let fileComponents = canonicalFileURL.pathComponents
@@ -1177,10 +1233,13 @@ enum BackupService {
                 !$0.isEmpty && $0 != "." && $0 != ".." && !$0.contains("\0")
             }) else { continue }
             let archivePath = ([archiveName] + Array(relativeComponents)).joined(separator: "/")
-            let data = try Data(contentsOf: canonicalFileURL, options: [.mappedIfSafe])
-            writer.addFile(path: archivePath, data: data)
+            guard let size = values.fileSize else { throw CocoaError(.fileReadUnknown) }
+            try writer.addFile(path: archivePath, size: size) {
+                try Data(contentsOf: canonicalFileURL, options: [.mappedIfSafe])
+            }
             count += 1
         }
+        if let enumerationError { throw enumerationError }
         return count
     }
 
@@ -2584,101 +2643,116 @@ private final class LegacyDateParser: @unchecked Sendable {
 
 private struct ZipArchiveWriter {
     private struct Entry {
-        var path: String
-        var crc32: UInt32
-        var size: UInt32
-        var offset: UInt32
-        var dosTime: UInt16
-        var dosDate: UInt16
+        let name: Data
+        let size: UInt32
+        let load: () throws -> Data
     }
 
-    private var data = Data()
     private var entries: [Entry] = []
+    private var paths = Set<String>()
+    private var projectedSize = 22  // End of central directory.
 
-    mutating func addFile(path: String, data fileData: Data, modifiedAt: Date = Date()) {
-        let normalizedPath = path
-            .replacingOccurrences(of: "\\", with: "/")
-            .trimmingCharacters(in: CharacterSet(charactersIn: "/"))
-        guard !normalizedPath.isEmpty else { return }
-        precondition(fileData.count <= Int(UInt32.max), "ZIP64 is not supported")
-        precondition(data.count <= Int(UInt32.max), "ZIP64 is not supported")
-
-        let pathData = Data(normalizedPath.utf8)
-        let crc = CRC32.checksum(fileData)
-        let offset = UInt32(data.count)
-        let (dosDate, dosTime) = Self.dosDateTime(from: modifiedAt)
-        let size = UInt32(fileData.count)
-
-        data.appendUInt32(0x04034b50)
-        data.appendUInt16(20)
-        data.appendUInt16(0x0800)
-        data.appendUInt16(0)
-        data.appendUInt16(dosTime)
-        data.appendUInt16(dosDate)
-        data.appendUInt32(crc)
-        data.appendUInt32(size)
-        data.appendUInt32(size)
-        data.appendUInt16(UInt16(pathData.count))
-        data.appendUInt16(0)
-        data.append(pathData)
-        data.append(fileData)
-
-        entries.append(
-            Entry(
-                path: normalizedPath,
-                crc32: crc,
-                size: size,
-                offset: offset,
-                dosTime: dosTime,
-                dosDate: dosDate
-            )
-        )
+    mutating func addFile(path: String, data: Data) throws {
+        try addFile(path: path, size: data.count) { data }
     }
 
-    mutating func finalize() throws -> Data {
-        guard data.count <= Int(UInt32.max) else {
-            throw BackupServiceError.fileTooLarge("central directory offset")
+    // Plan the whole archive before opening any attachment. Do not truncate ZIP32 fields.
+    mutating func addFile(path: String, size: Int, load: @escaping () throws -> Data) throws {
+        guard entries.count < Int(UInt16.max) else { throw BackupServiceError.tooManyEntries }
+        guard let length = UInt32(exactly: size), length < UInt32.max else {
+            throw BackupServiceError.fileTooLarge(path)
         }
-        let centralDirectoryOffset = UInt32(data.count)
+        let name = Data(path.utf8)
+        guard !name.isEmpty, name.count <= Int(UInt16.max), !path.contains("\\"),
+              path.split(separator: "/", omittingEmptySubsequences: false).allSatisfy({
+                  !$0.isEmpty && $0 != "." && $0 != ".."
+              }), !paths.contains(path) else { throw BackupServiceError.invalidBackup(path) }
+        // Local header and central directory both store the UTF-8 name.
+        let nextSize = projectedSize + 30 + 46 + 2 * name.count + size
+        guard nextSize <= Int(UInt32.max) else { throw BackupServiceError.archiveTooLarge }
+        projectedSize = nextSize
+        paths.insert(path)
+        entries.append(Entry(name: name, size: length, load: load))
+    }
 
+    func write(to destination: URL) throws {
+        let temp = destination.deletingLastPathComponent().appendingPathComponent(UUID().uuidString)
+        guard FileManager.default.createFile(atPath: temp.path, contents: nil) else {
+            throw CocoaError(.fileWriteUnknown)
+        }
+        defer { try? FileManager.default.removeItem(at: temp) }
+        let file = try FileHandle(forWritingTo: temp)
+        do {
+            try writeContents(to: file)
+            try file.close()
+        } catch {
+            try? file.close()
+            throw error
+        }
+        try FileManager.default.moveItem(at: temp, to: destination)
+    }
+
+    private func writeContents(to file: FileHandle) throws {
+        var offset: UInt32 = 0
+        var directory = Data()
+        let (dosDate, dosTime) = Self.dosDateTime(from: Date())
         for entry in entries {
-            let pathData = Data(entry.path.utf8)
-            data.appendUInt32(0x02014b50)
-            data.appendUInt16(20)
-            data.appendUInt16(20)
-            data.appendUInt16(0x0800)
-            data.appendUInt16(0)
-            data.appendUInt16(entry.dosTime)
-            data.appendUInt16(entry.dosDate)
-            data.appendUInt32(entry.crc32)
-            data.appendUInt32(entry.size)
-            data.appendUInt32(entry.size)
-            data.appendUInt16(UInt16(pathData.count))
-            data.appendUInt16(0)
-            data.appendUInt16(0)
-            data.appendUInt16(0)
-            data.appendUInt16(0)
-            data.appendUInt32(0)
-            data.appendUInt32(entry.offset)
-            data.append(pathData)
+            try Task.checkCancellation()
+            let pathData = entry.name
+            let payload = try entry.load()
+            guard payload.count == Int(entry.size) else {
+                throw BackupServiceError.checksumMismatch(String(decoding: pathData, as: UTF8.self))
+            }
+            let crc = CRC32.checksum(payload)
+            var header = Data()
+            header.appendUInt32(0x04034b50)
+            header.appendUInt16(20)
+            header.appendUInt16(0x0800)
+            header.appendUInt16(0)
+            header.appendUInt16(dosTime)
+            header.appendUInt16(dosDate)
+            header.appendUInt32(crc)
+            header.appendUInt32(entry.size)
+            header.appendUInt32(entry.size)
+            header.appendUInt16(UInt16(pathData.count))
+            header.appendUInt16(0)
+            header.append(pathData)
+            try file.write(contentsOf: header)
+            try file.write(contentsOf: payload)
+
+            directory.appendUInt32(0x02014b50)
+            directory.appendUInt16(20)
+            directory.appendUInt16(20)
+            directory.appendUInt16(0x0800)
+            directory.appendUInt16(0)
+            directory.appendUInt16(dosTime)
+            directory.appendUInt16(dosDate)
+            directory.appendUInt32(crc)
+            directory.appendUInt32(entry.size)
+            directory.appendUInt32(entry.size)
+            directory.appendUInt16(UInt16(pathData.count))
+            directory.appendUInt16(0)
+            directory.appendUInt16(0)
+            directory.appendUInt16(0)
+            directory.appendUInt16(0)
+            directory.appendUInt32(0)
+            directory.appendUInt32(offset)
+            directory.append(pathData)
+            offset += UInt32(header.count) + entry.size
         }
 
-        guard data.count <= Int(UInt32.max) else {
-            throw BackupServiceError.fileTooLarge("central directory")
-        }
-        let centralDirectorySize = UInt32(data.count) - centralDirectoryOffset
-        let count = UInt16(min(entries.count, Int(UInt16.max)))
-
-        data.appendUInt32(0x06054b50)
-        data.appendUInt16(0)
-        data.appendUInt16(0)
-        data.appendUInt16(count)
-        data.appendUInt16(count)
-        data.appendUInt32(centralDirectorySize)
-        data.appendUInt32(centralDirectoryOffset)
-        data.appendUInt16(0)
-
-        return data
+        let count = UInt16(entries.count)
+        let centralSize = UInt32(directory.count)
+        directory.appendUInt32(0x06054b50)
+        directory.appendUInt16(0)
+        directory.appendUInt16(0)
+        directory.appendUInt16(count)
+        directory.appendUInt16(count)
+        directory.appendUInt32(centralSize)
+        directory.appendUInt32(offset)
+        directory.appendUInt16(0)
+        try file.write(contentsOf: directory)
+        guard try file.offset() == UInt64(projectedSize) else { throw CocoaError(.fileWriteUnknown) }
     }
 
     private static func dosDateTime(from date: Date) -> (date: UInt16, time: UInt16) {
@@ -2686,7 +2760,7 @@ private struct ZipArchiveWriter {
             [.year, .month, .day, .hour, .minute, .second],
             from: date
         )
-        let year = max((components.year ?? 1980), 1980)
+        let year = min(2107, max(components.year ?? 1980, 1980))
         let yearBits = (year - 1980) << 9
         let monthBits = (components.month ?? 1) << 5
         let dayBits = components.day ?? 1
@@ -2712,7 +2786,7 @@ private struct ZipArchiveReader {
 
     var entries: [String: Data]
 
-    init(data: Data) throws {
+    init(data: Data, inspectingSafetyCopy: Bool = false) throws {
         let centralEntries = try Self.readCentralDirectory(in: data)
         var output: [String: Data] = [:]
 
@@ -2740,14 +2814,14 @@ private struct ZipArchiveReader {
                 throw BackupServiceError.invalidBackup("ZIP 内容长度不正确：\(entry.path)")
             }
 
-            let compressedData = data.subdata(in: dataStart..<dataEnd)
             let fileData: Data
             switch entry.compression {
             case 0:
-                fileData = compressedData
+                // A fresh safety ZIP is stored without compression. Verify its mapped bytes in place.
+                fileData = inspectingSafetyCopy ? data[dataStart..<dataEnd] : data.subdata(in: dataStart..<dataEnd)
             case 8:
                 fileData = try Self.inflateRawDeflate(
-                    compressedData,
+                    data.subdata(in: dataStart..<dataEnd),
                     expectedSize: Int(entry.uncompressedSize),
                     path: entry.path
                 )

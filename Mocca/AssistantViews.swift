@@ -4425,6 +4425,7 @@ struct AssistantLocalToolsView: View {
             ToolInfo(id: LocalToolName.timeInfo, title: L10n.lookup("获取时间"), subtitle: L10n.lookup("获取当前设备的本地日期和时间"), icon: "clock"),
             ToolInfo(id: LocalToolName.clipboard, title: L10n.lookup("剪贴板"), subtitle: L10n.lookup("读取或写入设备剪贴板的纯文本"), icon: "doc.on.clipboard"),
             ToolInfo(id: LocalToolName.textToSpeech, title: L10n.lookup("语音朗读"), subtitle: L10n.lookup("使用当前语音服务朗读助手指定的文本"), icon: "speaker.wave.2"),
+            ToolInfo(id: LocalToolName.sendFiles, title: L10n.lookup("发送文件"), subtitle: L10n.lookup("按需创建或修改文本和代码，分别发送或打包为 ZIP。原文件保留。"), icon: "doc.badge.plus"),
             ToolInfo(id: LocalToolName.calculate, title: L10n.lookup("计算器"), subtitle: L10n.lookup("计算数学表达式"), icon: "function"),
             ToolInfo(id: LocalToolName.searchConversations, title: L10n.lookup("搜索对话"), subtitle: L10n.lookup("搜索此助手名下其他单聊的正文片段，不含群聊或未归属聊天"), icon: "magnifyingglass"),
             ToolInfo(id: LocalToolName.weather, title: L10n.lookup("天气"), subtitle: L10n.lookup("使用当前位置查询 Open-Meteo 天气"), icon: "sun.max"),

@@ -36,7 +36,9 @@ final class Counter: @unchecked Sendable {
         AppLocalization.shared.select(.english)
         precondition(L10n.lookup("设置") == "Settings")
         precondition(L10n.lookup("等待图文回复") == "Waiting for text and image response")
-        precondition(L10n.format("给 %@发消息", ["用户原名"]) == "Message 用户原名")
+        precondition(L10n.assistantPrompt("给%@发消息", name: "用户原名") == "Message 用户原名")
+        precondition(L10n.assistantPrompt("和%@聊点什么", name: "GPT-5.1") == "Chat with GPT-5.1")
+        precondition(L10n.assistantPrompt("给%@发消息", name: "Claude") == "Message Claude")
         precondition(L10n.format("亮 %@%% / 暗 %@%%", ["50", "70"]) == "Light 50% / Dark 70%")
         precondition(L10n.lookup("An unknown key") == "An unknown key")
         let credits = ProviderBalanceResult.credits(remaining: "12.34", total: "20")
@@ -51,7 +53,36 @@ final class Counter: @unchecked Sendable {
         precondition(providerText.localizedText == "用户自定义余额文字")
         precondition(L10n.lookup("设置") == "设置")
         precondition(L10n.lookup("等待图文回复") == "等待图文回复")
-        precondition(L10n.format("给 %@发消息", ["Alice"]) == "给 Alice发消息")
+        let thin = "\u{2009}"
+        let cases = [
+            ("", ""),
+            ("史莱姆", "史莱姆"),
+            ("Claude", "\(thin)Claude\(thin)"),
+            ("史莱姆Claude", "史莱姆Claude\(thin)"),
+            ("Claude史莱姆", "\(thin)Claude史莱姆"),
+            ("史莱姆Claude💗", "史莱姆Claude💗"),
+            ("GPT-5.1", "\(thin)GPT-5.1\(thin)"),
+            ("7", "\(thin)7\(thin)"),
+            ("2号", "\(thin)2号"),
+            ("小猫3", "小猫3\(thin)"),
+            ("👩🏽‍💻Claude", "👩🏽‍💻Claude\(thin)"),
+            ("1️⃣", "1️⃣"),
+            ("【GPT】", "【GPT】"),
+            ("!Claude?", "!Claude?"),
+            (" A  B ", " A  B "),
+            (" Claude", " Claude\(thin)"),
+            ("Claude ", "\(thin)Claude "),
+            ("\(thin)5\(thin)", "\(thin)5\(thin)"),
+            ("A  史莱姆 B", "\(thin)A  史莱姆 B\(thin)"),
+            ("100%💗", "\(thin)100%💗")
+        ]
+        for (name, expected) in cases {
+            let welcome = L10n.assistantPrompt("和%@聊点什么", name: name)
+            let prompt = L10n.assistantPrompt("给%@发消息", name: name)
+            precondition(welcome == "和\(expected)聊点什么", "Welcome: \(name.debugDescription)")
+            precondition(prompt == "给\(expected)发消息", "Placeholder: \(name.debugDescription)")
+        }
+        print("PASS \(cases.count) assistant names in both Chinese prompts and English localization")
         print("PASS language choice, system resolution, preference persistence, notification isolation, compiled catalog lookup and interpolation")
     }
 }

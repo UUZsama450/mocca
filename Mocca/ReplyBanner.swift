@@ -17,7 +17,7 @@ private struct ReplyBannerNotice {
         assistantName = name.isEmpty || name == AssistantProfile.defaultName ? L10n.lookup("助手") : name
         // Finalization already separated reasoning, tools and control markers.
         // Bound the input before doing any preview formatting on the main thread.
-        let excerpt = String(message.text.prefix(256))
+        let excerpt = AssistantTextColors.plain(String(message.text.prefix(256)))
         let lines = excerpt.replacingOccurrences(of: #"(?m)^ {0,3}(?:#{1,6}|>|[-*]) +"#, with: "", options: .regularExpression)
         let text = lines.split(whereSeparator: \.isWhitespace).joined(separator: " ")
         if !text.isEmpty {

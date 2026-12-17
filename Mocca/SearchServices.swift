@@ -1,5 +1,6 @@
 import Foundation
 import Security
+import libxml2
 
 enum SearchServiceKind: String, Codable, CaseIterable, Identifiable, Hashable, Sendable {
     case bingLocal = "bing_local"
@@ -1285,7 +1286,7 @@ private extension SearchServiceExecutor {
         }
         return SearchExecutionResult(
             answer: nil,
-            items: Array(duckDuckGoItems(html).prefix(common.resultCount))
+            items: duckDuckGoItems(html, limit: common.resultCount)
         )
     }
 
@@ -1962,35 +1963,42 @@ private extension SearchServiceExecutor {
             || lowercased.contains("cf-chl-")
     }
 
-    static func duckDuckGoItems(_ html: String) -> [SearchExecutionItem] {
-        htmlBlocks(
-            html,
-            openingPattern: #"<div\b[^>]*class\s*=\s*[\"'][^\"']*\bresult\b[^\"']*[\"'][^>]*>"#
-        ).compactMap { block in
-            guard let anchor = firstMatch(
-                #"<a\b[^>]*class\s*=\s*[\"'][^\"']*\bresult__a\b[^\"']*[\"'][^>]*href\s*=\s*[\"']([^\"']+)[\"'][^>]*>(.*?)</a>"#,
-                in: block,
-                groups: [1, 2]
-            ) ?? firstMatch(
-                #"<a\b[^>]*href\s*=\s*[\"']([^\"']+)[\"'][^>]*class\s*=\s*[\"'][^\"']*\bresult__a\b[^\"']*[\"'][^>]*>(.*?)</a>"#,
-                in: block,
-                groups: [1, 2]
-            ), anchor.count == 2 else { return nil }
-            let visibleURL = firstMatch(
-                #"<[^>]*class\s*=\s*[\"'][^\"']*\bresult__url\b[^\"']*[\"'][^>]*>(.*?)</[^>]+>"#,
-                in: block
-            )
-            let snippet = firstMatch(
-                #"<[^>]*class\s*=\s*[\"'][^\"']*\bresult__snippet\b[^\"']*[\"'][^>]*>(.*?)</[^>]+>"#,
-                in: block
-            ) ?? ""
-            let href = htmlDecode(anchor[0])
-            return SearchExecutionItem(
-                title: plainText(anchor[1]),
-                url: href.isEmpty ? plainText(visibleURL ?? "") : href,
-                text: plainText(snippet)
-            )
+    // Search highlights can close in the middle of a sentence. Read the whole
+    // snippet element within its own result, including text after nested tags.
+    static func duckDuckGoItems(_ html: String, limit: Int) -> [SearchExecutionItem] {
+        let options = HTML_PARSE_NONET.rawValue | HTML_PARSE_NOERROR.rawValue | HTML_PARSE_NOWARNING.rawValue
+        guard let length = Int32(exactly: html.utf8.count),
+              let document = htmlReadMemory(html, length, nil, "UTF-8", Int32(options)) else { return [] }
+        defer { xmlFreeDoc(document) }
+        guard let context = xmlXPathNewContext(document) else { return [] }
+        defer { xmlXPathFreeContext(context) }
+
+        func hasClass(_ name: String) -> String {
+            "contains(concat(' ', normalize-space(@class), ' '), ' \(name) ')"
         }
+        guard let matches = xmlXPathEvalExpression("//div[\(hasClass("result"))]", context) else { return [] }
+        defer { xmlXPathFreeObject(matches) }
+        guard let nodes = matches.pointee.nodesetval?.pointee else { return [] }
+
+        var items: [SearchExecutionItem] = []
+        for i in 0..<Int(nodes.nodeNr) {
+            if items.count >= limit { break }
+            guard let node = nodes.nodeTab[i] else { continue }
+            func value(_ path: String) -> String {
+                guard let match = xmlXPathNodeEval(node, "string(\(path))", context) else { return "" }
+                defer { xmlXPathFreeObject(match) }
+                guard let text = match.pointee.stringval else { return "" }
+                return String(cString: text).split(whereSeparator: \.isWhitespace).joined(separator: " ")
+            }
+            let anchor = ".//a[@href and \(hasClass("result__a"))]"
+            let title = value(anchor)
+            guard !title.isEmpty else { continue }
+            let href = value(anchor + "/@href")
+            let url = href.isEmpty ? value(".//*[\(hasClass("result__url"))]") : href
+            let snippet = value(".//*[\(hasClass("result__snippet"))]")
+            items.append(SearchExecutionItem(title: title, url: url, text: snippet))
+        }
+        return items
     }
 
     static func htmlBlocks(_ html: String, openingPattern: String) -> [String] {

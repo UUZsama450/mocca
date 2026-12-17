@@ -315,20 +315,20 @@ struct AssistantProfile: Codable, Identifiable, Hashable, Sendable {
         longTermMemoryPrompt()
     }
 
-    func longTermMemoryPrompt(tokenLimit: Int? = nil) -> String? {
+    static func memoryPromptDate(at instant: Date = .now, timeZone: TimeZone = .current) -> String {
+        instant.formatted(Date.ISO8601FormatStyle(timeZone: timeZone).year().month().day().dateSeparator(.dash))
+    }
+
+    func longTermMemoryPrompt(
+        tokenLimit: Int? = nil,
+        currentDate: String = AssistantProfile.memoryPromptDate()
+    ) -> String? {
         guard enableMemory else { return nil }
         let records = memories
             .sorted { $0.updatedAt > $1.updatedAt }
             .map { ($0.id, $0.content.trimmingCharacters(in: .whitespacesAndNewlines)) }
             .filter { !$0.1.isEmpty }
         guard !records.isEmpty else { return nil }
-
-        let dateFormatter = DateFormatter()
-        dateFormatter.calendar = Calendar(identifier: .gregorian)
-        dateFormatter.locale = Locale(identifier: "en_US_POSIX")
-        dateFormatter.timeZone = .current
-        dateFormatter.dateFormat = "yyyy-MM-dd"
-        let currentDate = dateFormatter.string(from: .now)
 
         var lines = [
             "## Long-term memory",
@@ -410,7 +410,7 @@ struct AssistantProfile: Codable, Identifiable, Hashable, Sendable {
         The user has enabled an image generator for you. For a new image with no reference, output:
         <kg>{"prompt":"a complete, standalone image prompt","reference_images":[]}</kg>
 
-        For an edit or a generation based on provided images, put the exact available image reference IDs in reference_images. Put the image to edit first, followed by any style or composition references. The client sends the original image bytes along with your prompt. Always specify reference_images explicitly; never replace a requested image edit with a text-only redraw. Use only reference IDs supplied for this request, never URLs, file paths, or invented IDs. If the requested image is unavailable, ask the user to reattach it or include it in the image context. Do not output a generation block in that case.
+        For an edit or a generation based on provided images, copy the exact IDs from the "Reference IDs in attachment order" annotation on each relevant message in this request. In reference_images, put the image to edit first, followed by any style or composition references. The client sends the original image bytes along with your prompt. Always specify reference_images explicitly. Never use URLs, file paths, or invented IDs. Images omitted from history are unavailable. If a requested reference is missing, ask the user to reattach it or include it in the image context. Do not output a generation block or substitute a text-only redraw in that case.
 
         This block performs the image generation. Do not repeat the same block or place it inside a code fence. Do not merely give the user a prompt, ask them to switch models, or mention the tool. If essential details are missing, ask briefly; otherwise generate immediately.
         """

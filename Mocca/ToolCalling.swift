@@ -14,6 +14,7 @@ func toolResultJSONString(_ dictionary: [String: Any]) -> String {
 // MARK: - Local Tool Names (mirrors old LocalToolNames)
 
 enum LocalToolName {
+    static let sendFiles = "send_files"
     static let timeInfo = "get_time_info"
     static let clipboard = "clipboard_tool"
     static let textToSpeech = "text_to_speech"
@@ -24,7 +25,7 @@ enum LocalToolName {
     static let reminders = "manage_reminders"
 
     static let all: [String] = [
-        timeInfo, clipboard, textToSpeech, calculate,
+        sendFiles, timeInfo, clipboard, textToSpeech, calculate,
         searchConversations, weather, createCalendarEvent, reminders
     ]
 }
@@ -34,12 +35,16 @@ enum LocalToolName {
 struct ToolCallInfo: @unchecked Sendable {
     let id: String
     let name: String
+    /// Local ownership is independent of provider IDs (which can repeat
+    /// across rounds) and never goes over the wire.
+    let localFileBatch: String?
     let arguments: [String: Any]
     var metadata: [String: Any]?
 
     init(id: String, name: String, arguments: [String: Any], metadata: [String: Any]? = nil) {
         self.id = id
         self.name = name
+        self.localFileBatch = name == "send_files" ? UUID().uuidString : nil
         self.arguments = arguments
         self.metadata = metadata
     }
@@ -281,6 +286,7 @@ enum ToolDefinitionBuilder {
     }
 
     private static func localToolDefinition(for toolID: String) -> [String: Any]? {
+        if toolID == LocalToolName.sendFiles { return ReplyFileRequest.definition }
         switch toolID {
         case LocalToolName.timeInfo:
             return [
@@ -476,9 +482,22 @@ enum ToolCallExecutor {
         calendarExecutor: (@Sendable (String, [String: JSONValue]) async -> String?)? = nil,
         mcpExecutor: (@Sendable (String, [String: JSONValue]) async -> String?)? = nil,
         userNotesExecutor: (@Sendable (UserNotesToolRequest) async -> String)? = nil,
+        replyFileExecutor: (@Sendable (ReplyFileRequest, String) async -> String)? = nil,
         assistantFileExecutor: (@Sendable (AssistantFileToolRequest) async -> String)? = nil
     ) -> ToolCallHandler {
         { @Sendable name, args, toolCallId in
+            if name == LocalToolName.sendFiles {
+                guard assistant.localToolIDs.contains(name), let replyFileExecutor, let toolCallId else {
+                    return toolError(error: "unavailable", message: "File attachments are disabled.", tool: name)
+                }
+                do {
+                    let request = try ReplyFileRequest(arguments: args)
+                    return await replyFileExecutor(request, toolCallId)
+                } catch {
+                    let reason = (error as? ReplyFileRequest.Invalid) ?? .format
+                    return toolError(error: "invalid_arguments", message: reason.hint, tool: name)
+                }
+            }
             if UserNotesTools.names.contains(name) {
                 guard let userNotesExecutor else {
                     return toolError(error: "permission_denied", message: "User note editing is not enabled.", tool: name)

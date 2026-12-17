@@ -7,80 +7,164 @@ struct ConversationContentSearchSnapshot: Sendable {
     let messagesByConversation: [UUID: [ChatMessage]]
 }
 
-struct ConversationContentSearchMatch: Sendable {
-    let conversation: Conversation
-    let message: ChatMessage
-    let snippetSegments: [ConversationContentSearchSnippetSegment]
-}
-
-struct ConversationContentSearchSnippetSegment: Sendable {
-    let text: String
-    let isMatch: Bool
-}
-
 enum ConversationContentSearch {
-    /// Only the request's immutable values cross the actor boundary. In
-    /// particular, the worker never reads AppModel or its projection cache.
-    static func search(
-        _ snapshot: ConversationContentSearchSnapshot,
-        query: String,
-        groupChatMode: Bool
-    ) async throws -> [ConversationContentSearchMatch] {
-        try Task.checkCancellation()
-        let worker = Task.detached(priority: .userInitiated) {
-            try matches(in: snapshot, query: query, groupChatMode: groupChatMode)
-        }
-        return try await withTaskCancellationHandler {
-            let matches = try await worker.value
-            // Cancellation can arrive after the worker finishes, before the
-            // waiting UI task resumes. Never publish that obsolete result.
-            try Task.checkCancellation()
-            return matches
-        } onCancel: {
-            worker.cancel()
+    enum Kind: Hashable, Sendable { case all, single, group }
+    enum Field: Hashable, Sendable { case both, body, title }
+    enum Author: Hashable, Sendable { case anyone, me, assistants, member(String) }
+
+    struct Filter: Equatable, Sendable {
+        var field: Field = .both
+        var author: Author = .anyone
+        var assistantID: String?
+        var groupID: UUID?
+    }
+
+    struct Request: Equatable, Sendable {
+        var query: String
+        var kind: Kind
+        var filter: Filter
+        var needsMessages: Bool { !query.isEmpty && filter.field != .title }
+    }
+
+    /// Constructed only for visible results. Limit the context before folding
+    /// whitespace so blank lines cannot push the hit outside a two-line row.
+    struct Excerpt {
+        let text: String
+        let keyword: String
+
+        init(_ source: String, match: Range<String.Index>, before: Int = 8) {
+            let start = source.index(match.lowerBound, offsetBy: -before, limitedBy: source.startIndex) ?? source.startIndex
+            let token = source[match].prefix(80)
+            let end = token.endIndex < match.upperBound ? token.endIndex
+                : (source.index(match.upperBound, offsetBy: 55, limitedBy: source.endIndex) ?? source.endIndex)
+            func singleLine(_ part: Substring) -> String {
+                part.split(whereSeparator: \.isWhitespace).joined(separator: " ")
+            }
+            keyword = singleLine(token)
+            text = (start > source.startIndex ? "…" : "") + singleLine(source[start..<end])
+                + (end < source.endIndex ? "…" : "")
         }
     }
 
-    private static func matches(
-        in snapshot: ConversationContentSearchSnapshot,
-        query: String,
-        groupChatMode: Bool
-    ) throws -> [ConversationContentSearchMatch] {
+    /// Only retain the matched strings and ranges. No message/attachment
+    /// copies, regex passes over whole messages or avatar loads for hidden hits.
+    struct Hit: Identifiable, Sendable {
+        let id: UUID
+        let isUser: Bool
+        let authorID: String?
+        let date: Date
+        let text: String
+        let match: Range<String.Index>
+
+        var excerpt: Excerpt { Excerpt(text, match: match) }
+    }
+    struct Row: Identifiable, Sendable {
+        let id: UUID
+        let title: String
+        let titleMatch: Range<String.Index>?
+        let owner: String?
+        let date: Date
+        let hits: [Hit]
+    }
+    struct Results: Sendable {
+        var singles: [Row] = []
+        var groups: [Row] = []
+        var messages = 0
+        var titles = 0
+        var count: Int { singles.count + groups.count }
+    }
+
+    static func search(_ snapshot: ConversationContentSearchSnapshot, request: Request,
+                       assistantIDs: Set<String>, defaultTitle: String) async throws -> Results {
         try Task.checkCancellation()
-        guard !query.isEmpty else { return [] }
-        let conversations = snapshot.conversations.filter {
-            groupChatMode ? $0.groupAssistantIDs.count >= 2 : $0.groupAssistantIDs.count < 2
-        }.sorted { lhs, rhs in
-            if lhs.updatedAt == rhs.updatedAt { return lhs.createdAt > rhs.createdAt }
-            return lhs.updatedAt > rhs.updatedAt
+        let worker = Task.detached(priority: .userInitiated) {
+            try matches(in: snapshot, request: request, assistantIDs: assistantIDs, defaultTitle: defaultTitle)
         }
-        var results: [ConversationContentSearchMatch] = []
-        results.reserveCapacity(min(conversations.count, 32))
-        for conversation in conversations {
+        return try await withTaskCancellationHandler {
+            let results = try await worker.value
             try Task.checkCancellation()
-            if let message = try firstMatch(
-                in: snapshot.messagesByConversation[conversation.id] ?? [],
-                selections: conversation.versionSelections,
-                query: query
-            ) {
-                let snippet = contentSearchSnippet(for: message.text, query: query)
-                try Task.checkCancellation()
-                results.append(ConversationContentSearchMatch(
-                    conversation: conversation,
-                    message: message,
-                    snippetSegments: contentSearchSnippetSegments(for: snippet, query: query)
-                ))
+            return results
+        } onCancel: { worker.cancel() }
+    }
+
+    private static func matches(in snapshot: ConversationContentSearchSnapshot, request: Request,
+                                assistantIDs: Set<String>, defaultTitle: String) throws -> Results {
+        let query = request.query, filter = request.filter
+        let locale = Locale.current
+        // Chinese text and digits need no case folding. Preserve localized
+        // matching for alphabetic queries, including accents and mixed text.
+        let literal = query.unicodeScalars.allSatisfy {
+            (0x4E00...0x9FFF).contains($0.value) || (48...57).contains($0.value)
+        }
+        func match(_ text: String) -> Range<String.Index>? {
+            let exact = text.range(of: query, options: .literal)
+            if literal || exact != nil { return exact }
+            return text.range(of: query, options: [.caseInsensitive, .diacriticInsensitive], locale: locale)
+        }
+        var results = Results()
+        for c in snapshot.conversations {
+            try Task.checkCancellation()
+            let group = c.groupAssistantIDs.count >= 2
+            if request.kind == .single && group || request.kind == .group && !group { continue }
+            if let selected = filter.assistantID, group || c.assistantID != selected { continue }
+            if let selected = filter.groupID, !group || c.id != selected { continue }
+            let title = c.title == Conversation.defaultTitle ? defaultTitle : c.title
+            let titleMatch = !query.isEmpty && filter.field != .body && filter.author == .anyone ? match(title) : nil
+            var hits: [Hit] = []
+            if request.needsMessages, let messages = snapshot.messagesByConversation[c.id] {
+                func visit(_ i: Int) throws {
+                    try Task.checkCancellation()
+                    let m = messages[i]
+                    guard m.role == .user || m.role == .assistant, m.isPendingUserSend != true else { return }
+                    let user = m.role == .user
+                    if filter.author == .me && !user || filter.author == .assistants && user { return }
+                    let text = m.textForReading
+                    guard let range = match(text) else { return }
+                    let author: String?
+                    if user { author = nil }
+                    else if let id = m.groupID, assistantIDs.contains(id) { author = id }
+                    else {
+                        author = SearchResultAuthorResolver.assistantID(
+                            messageAuthorID: m.groupID, messageID: m.id.uuidString,
+                            conversationAssistantID: c.assistantID, isGroupChat: group, availableAssistantIDs: assistantIDs)
+                    }
+                    if case .member(let id) = filter.author, author != id { return }
+                    hits.append(Hit(id: m.id, isUser: user, authorID: author, date: m.createdAt, text: text, match: range))
+                }
+                // The usual history has no branches. Avoid building UUID
+                // strings and a hash table for every message on each keypress.
+                if try needsProjection(messages) {
+                    for i in try selectedIndices(messages, selections: c.versionSelections).reversed() { try visit(i) }
+                } else {
+                    for i in messages.indices.reversed() { try visit(i) }
+                }
             }
+            guard query.isEmpty || titleMatch != nil || !hits.isEmpty else { continue }
+            let row = Row(id: c.id, title: title, titleMatch: titleMatch, owner: c.assistantID,
+                          date: c.updatedAt, hits: hits)
+            if group { results.groups.append(row) } else { results.singles.append(row) }
+            results.messages += hits.count
+            if titleMatch != nil { results.titles += 1 }
+        }
+        func recent(_ l: Row, _ r: Row) -> Bool {
+            if l.date != r.date { return l.date > r.date }
+            return l.id.uuidString < r.id.uuidString
         }
         try Task.checkCancellation()
+        results.singles.sort(by: recent)
+        results.groups.sort(by: recent)
         return results
     }
 
-    private static func firstMatch(
-        in messages: [ChatMessage],
-        selections: [String: Int],
-        query: String
-    ) throws -> ChatMessage? {
+    private static func needsProjection(_ messages: [ChatMessage]) throws -> Bool {
+        for i in messages.indices {
+            if i.isMultiple(of: 128) { try Task.checkCancellation() }
+            if messages[i].versionGroupID != nil { return true }
+        }
+        return false
+    }
+
+    private static func selectedIndices(_ messages: [ChatMessage], selections: [String: Int]) throws -> [Int] {
         // Match AppModel.selectedMessageProjection's logical order, explicit
         // versions and date/ID tie breaks. Keep parity tests against that code;
         // searching must not change the transcript's main-actor cache or make
@@ -110,71 +194,6 @@ enum ConversationContentSearch {
             }
             if shouldReplace { selectedIndices[key] = index }
         }
-        for key in order {
-            try Task.checkCancellation()
-            let message = messages[selectedIndices[key]!]
-            guard message.role == .user || message.role == .assistant else { continue }
-            if message.text.localizedCaseInsensitiveContains(query) { return message }
-        }
-        return nil
-    }
-
-    private static func contentSearchSnippet(for text: String, query: String) -> String {
-        let compactText = text
-            .components(separatedBy: .whitespacesAndNewlines)
-            .filter { !$0.isEmpty }
-            .joined(separator: " ")
-        guard let matchRange = compactText.range(
-            of: query,
-            options: [.caseInsensitive, .diacriticInsensitive]
-        ) else {
-            return String(compactText.prefix(120))
-        }
-
-        let start = compactText.index(
-            matchRange.lowerBound,
-            offsetBy: -36,
-            limitedBy: compactText.startIndex
-        ) ?? compactText.startIndex
-        let end = compactText.index(
-            matchRange.upperBound,
-            offsetBy: 96,
-            limitedBy: compactText.endIndex
-        ) ?? compactText.endIndex
-        let prefix = start > compactText.startIndex ? "…" : ""
-        let suffix = end < compactText.endIndex ? "…" : ""
-        return prefix + String(compactText[start..<end]) + suffix
-    }
-
-    private static func contentSearchSnippetSegments(
-        for snippet: String,
-        query: String
-    ) -> [ConversationContentSearchSnippetSegment] {
-        guard !query.isEmpty else {
-            return [ConversationContentSearchSnippetSegment(text: snippet, isMatch: false)]
-        }
-
-        var segments: [ConversationContentSearchSnippetSegment] = []
-        var cursor = snippet.startIndex
-        while cursor < snippet.endIndex,
-              let match = snippet.range(
-                  of: query,
-                  options: [.caseInsensitive, .diacriticInsensitive],
-                  range: cursor..<snippet.endIndex
-              ) {
-            if cursor < match.lowerBound {
-                segments.append(ConversationContentSearchSnippetSegment(
-                    text: String(snippet[cursor..<match.lowerBound]), isMatch: false
-                ))
-            }
-            segments.append(ConversationContentSearchSnippetSegment(text: String(snippet[match]), isMatch: true))
-            cursor = match.upperBound
-        }
-        if cursor < snippet.endIndex {
-            segments.append(ConversationContentSearchSnippetSegment(text: String(snippet[cursor..<snippet.endIndex]), isMatch: false))
-        }
-        return segments.isEmpty
-            ? [ConversationContentSearchSnippetSegment(text: snippet, isMatch: false)]
-            : segments
+        return order.compactMap { selectedIndices[$0] }
     }
 }

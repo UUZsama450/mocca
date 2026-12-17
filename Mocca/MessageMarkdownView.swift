@@ -52,6 +52,7 @@ private final class SettledMarkdownPreparationCache: NSObject {
         let font: UIFont
         let headerFont: UIFont
         let table: MarkdownTableContent
+        let assistant: Bool
     }
 
     private var prose: [(key: ProseKey, text: NSAttributedString, weight: Int)] = []
@@ -141,9 +142,15 @@ struct MessageCitationSource: Hashable, Identifiable {
     let providerID: String
     let title: String
     let url: URL
+    /// Non-nil only for sources owned by the current provider reply.
+    var nativeReferenceIDs: [String]? = nil
+    var isNativeCitation = false
+    var useTextLabel = false
 
     var id: String {
-        "\(index):\(providerID)|\(url.absoluteString)"
+        let base = "\(index):\(providerID)|\(url.absoluteString)"
+        guard let nativeReferenceIDs else { return base }
+        return base + "|\(isNativeCitation)|" + nativeReferenceIDs.joined(separator: ",")
     }
 
     var lookupKey: String {
@@ -277,10 +284,11 @@ final class MessageCitationPreparationCache {
         let id: UUID
         let role: ChatMessage.Role
         let results: [String]
+        let native: [NativeSearchSource]
 
         static func == (lhs: Row, rhs: Row) -> Bool {
             // Canonically equivalent Unicode can still encode different URLs.
-            lhs.id == rhs.id && lhs.role == rhs.role
+            lhs.id == rhs.id && lhs.role == rhs.role && lhs.native == rhs.native
                 && lhs.results.elementsEqual(rhs.results) {
                     $0.utf8.elementsEqual($1.utf8)
                 }
@@ -303,28 +311,40 @@ final class MessageCitationPreparationCache {
     ) -> [UUID: [MessageCitationSource]] {
         // Ordinary chats need neither a snapshot nor citation bookkeeping.
         guard messages.contains(where: {
-            $0.role == .assistant && $0.toolEvents.contains { $0.resultText != nil }
+            $0.role == .assistant && ($0.nativeSearch?.sources.isEmpty == false
+                || $0.toolEvents.contains { $0.resultText != nil })
         }) else {
             input = nil
             prepared = [:]
             return [:]
         }
 
-        // Citation parsing reads only assistant result text. Preserve row order,
-        // identities and roles because they determine output keys and expiry.
+        // Preserve row order, identities and roles for client result expiry.
+        // Native sources stay local to one reply and never enter that retention window.
         // Body/reasoning updates can then reuse the last window's preparation.
         let next = Input(
             conversationID: conversationID,
             retentionTurns: retentionTurns,
             rows: messages.map {
                 Row(id: $0.id, role: $0.role, results: $0.role == .assistant
-                    ? $0.toolEvents.compactMap(\.resultText) : [])
+                    ? $0.toolEvents.compactMap(\.resultText) : [],
+                    native: $0.role == .assistant ? $0.nativeSearch?.sources ?? [] : [])
             }
         )
         if input == next { return prepared }
         prepared = MessageCitationSource.sourcesByMessageID(
             from: messages, retentionTurns: retentionTurns
         )
+        for row in next.rows where !row.native.isEmpty {
+            let links = row.native.enumerated().compactMap { i, source -> MessageCitationSource? in
+                guard let url = NativeSearchSource.destination(source.url) else { return nil }
+                return MessageCitationSource(
+                    index: i + 1, providerID: "native-\(i)", title: source.title, url: url,
+                    nativeReferenceIDs: source.referenceIDs, isNativeCitation: source.isCitation
+                )
+            }
+            prepared[row.id, default: []].append(contentsOf: links)
+        }
         input = next
         return prepared
     }
@@ -675,9 +695,11 @@ struct MessageMarkdownView: View {
     var blockSpacingScale: CGFloat = 1
     var isUserMessage = false
     var isStreaming = false
+    var fitsSingleLineBubble = false
     var isReasoningText = false
     var reasoningArrival: ReasoningTextArrival?
     var rendersMarkdown = true
+    var assistantColors: AssistantTextColors? = nil
     var htmlRunnerEnabled = false
     var htmlRunnerAllowCurrentChat = false
     var htmlRunnerConversationID: UUID?
@@ -702,6 +724,8 @@ struct MessageMarkdownView: View {
     var contentMutationContext: MessageContentMutationContext?
 
     @State private var citationFavicons: [String: UIImage] = [:]
+    @Environment(\.accessibilityVoiceOverEnabled) private var voiceOverEnabled
+    @Environment(\.accessibilitySwitchControlEnabled) private var switchControlEnabled
 
     private var blocks: [MarkdownRenderBlock] {
         markdownViewportSlice?.blocks ?? blocks(for: text)
@@ -726,10 +750,22 @@ struct MessageMarkdownView: View {
         MarkdownReadingRhythm.blockStackSpacing * resolvedBlockSpacingScale
     }
 
+    /// The renderer is not actor-isolated. Capture assistive presentation
+    /// alongside the SwiftUI layout inputs, never consult UIKit from there.
+    private var displayCitationSources: [MessageCitationSource] {
+        guard !citationSources.isEmpty, voiceOverEnabled || switchControlEnabled else { return citationSources }
+        return citationSources.map { source in
+            var entry = source
+            entry.useTextLabel = entry.nativeReferenceIDs != nil
+            return entry
+        }
+    }
+
     private var citationRenderSignature: String {
         citationSources.map(\.id).joined(separator: "|")
             + "#"
             + citationFavicons.keys.sorted().joined(separator: "|")
+            + (citationSources.isEmpty || !(voiceOverEnabled || switchControlEnabled) ? "" : "#spoken")
     }
 
     private var nativeTextLayoutPhaseID: String {
@@ -795,11 +831,12 @@ struct MessageMarkdownView: View {
                     makeAttributedText: {
                         unifiedAttributedText(blocks: renderedBlocks)
                     },
-                    renderSignature: "\(text.hashValue)|\(MarkdownReadingRhythm.layoutSignature)|\(fontSize)|\(lineSpacing)|\(resolvedListItemSpacing)|\(resolvedBlockSpacingScale)|\(rendersMarkdown)|\(fontName ?? "system")|\(String(describing: foregroundColor))|\(String(describing: largeHeadingColor))|\(String(describing: smallHeadingColor))|\(String(describing: resolvedLinkColor))|\(citationRenderSignature)",
+                    renderSignature: "\(text.hashValue)|\(fitsSingleLineBubble)|\(MarkdownReadingRhythm.layoutSignature)|\(fontSize)|\(lineSpacing)|\(resolvedListItemSpacing)|\(resolvedBlockSpacingScale)|\(rendersMarkdown)|\(fontName ?? "system")|\(String(describing: foregroundColor))|\(String(describing: largeHeadingColor))|\(String(describing: smallHeadingColor))|\(String(describing: resolvedLinkColor))|\(citationRenderSignature)|\(assistantColors?.hashValue ?? 0)",
                     linkColor: UIColor(resolvedLinkColor),
                     selectionTintColor: UIColor(selectionTintColor),
                     widthPolicy: resolvedCompactMaximumWidth.map { .fit(maxWidth: $0) } ?? .fill,
                     allowsSelection: allowsTextSelection && !isStreaming,
+                    fitsSingleLineBubble: fitsSingleLineBubble,
                     preparesDisclosureContent: preparesDisclosureContent,
                     reasoningInk: reasoningInk(),
                     usesSharedMeasurementCache: !isStreaming,
@@ -818,7 +855,7 @@ struct MessageMarkdownView: View {
                 // only this native text view clears that layout state without
                 // changing the message, its Markdown, or the outer row.
                 .id(nativeTextLayoutPhaseID)
-                .conditionalFillWidth(fillsAvailableWidth && resolvedCompactMaximumWidth == nil)
+                .conditionalFillWidth(fillsAvailableWidth && !fitsSingleLineBubble && resolvedCompactMaximumWidth == nil)
             } else if selectionRoute == .mixed {
                 mixedContent(blocks: renderedBlocks)
                     .messageTextWidthLayout(
@@ -886,11 +923,12 @@ struct MessageMarkdownView: View {
                                 largeHeadingColor: largeHeadingColor.map { UIColor($0) },
                                 smallHeadingColor: smallHeadingColor.map { UIColor($0) },
                                 fontName: fontName,
-                                citationSources: citationSources,
-                                citationFavicons: citationFavicons
+                                citationSources: displayCitationSources,
+                                citationFavicons: citationFavicons,
+                                assistantColors: assistantColors
                             )
                         },
-                        renderSignature: "mixed|\(MarkdownReadingRhythm.layoutSignature)|\(segment.id)|\(proseBlocks.hashValue)|\(fontSize)|\(lineSpacing)|\(resolvedListItemSpacing)|\(resolvedBlockSpacingScale)|\(fontName ?? "system")|\(String(describing: foregroundColor))|\(String(describing: largeHeadingColor))|\(String(describing: smallHeadingColor))|\(String(describing: resolvedLinkColor))|\(citationRenderSignature)",
+                        renderSignature: "mixed|\(MarkdownReadingRhythm.layoutSignature)|\(segment.id)|\(proseBlocks.hashValue)|\(fontSize)|\(lineSpacing)|\(resolvedListItemSpacing)|\(resolvedBlockSpacingScale)|\(fontName ?? "system")|\(String(describing: foregroundColor))|\(String(describing: largeHeadingColor))|\(String(describing: smallHeadingColor))|\(String(describing: resolvedLinkColor))|\(citationRenderSignature)|\(assistantColors?.hashValue ?? 0)",
                         linkColor: UIColor(resolvedLinkColor),
                         selectionTintColor: UIColor(selectionTintColor),
                         widthPolicy: resolvedCompactMaximumWidth.map { .fit(maxWidth: $0) } ?? .fill,
@@ -929,6 +967,7 @@ struct MessageMarkdownView: View {
                 case let .table(table):
                     MarkdownTableBlock(
                         table: table,
+                        assistantColors: assistantColors,
                         fontSize: fontSize,
                         lineSpacing: lineSpacing,
                         allowsTextSelection: allowsTextSelection && !isStreaming,
@@ -1009,6 +1048,7 @@ struct MessageMarkdownView: View {
                         case let .table(table):
                             MarkdownTableBlock(
                                 table: table,
+                                assistantColors: assistantColors,
                                 fontSize: fontSize,
                                 lineSpacing: lineSpacing,
                                 allowsTextSelection: allowsTextSelection && !isStreaming,
@@ -1042,7 +1082,7 @@ struct MessageMarkdownView: View {
         let attributedText: NSAttributedString
         if sourceWeight >= 2_048, sourceWeight <= 32_768, citationSources.isEmpty {
             attributedText = CompletionProsePreparationCache.shared.text(
-                for: .init(blocks: blocks, plainText: rendersMarkdown ? nil : text,
+                for: .init(blocks: blocks, plainText: rendersMarkdown ? nil : text, assistantColors: assistantColors,
                            fontSize: fontSize, lineSpacing: lineSpacing,
                            listItemSpacing: resolvedListItemSpacing,
                            blockSpacingScale: resolvedBlockSpacingScale,
@@ -1074,8 +1114,9 @@ struct MessageMarkdownView: View {
                 largeHeadingColor: largeHeadingColor.map { UIColor($0) },
                 smallHeadingColor: smallHeadingColor.map { UIColor($0) },
                 fontName: fontName,
-                citationSources: citationSources,
-                citationFavicons: citationFavicons
+                citationSources: displayCitationSources,
+                citationFavicons: citationFavicons,
+                assistantColors: assistantColors
             )
         } else {
             attributedText = UnifiedSelectableProseBuilder.makePlainText(
@@ -1267,7 +1308,8 @@ struct MessageMarkdownView: View {
     private func loadCitationFavicons() async {
         var loadedFavicons = citationFavicons
         var didLoadNewFavicon = false
-        for source in citationSources {
+        // Provider results can include pages the user never opened or cited.
+        for source in citationSources where source.nativeReferenceIDs == nil {
             let key = source.faviconKey
             guard !key.isEmpty, loadedFavicons[key] == nil else { continue }
             guard let image = await CitationFaviconLoader.shared.image(for: source.url) else { continue }
@@ -1557,6 +1599,7 @@ private struct UnifiedSelectableProseText: UIViewRepresentable {
     let selectionTintColor: UIColor
     let widthPolicy: UnifiedTextWidthPolicy
     let allowsSelection: Bool
+    var fitsSingleLineBubble = false
     var preparesDisclosureContent = false
     var reasoningInk: ReasoningInkUpdate?
     let usesSharedMeasurementCache: Bool
@@ -1812,7 +1855,7 @@ private struct UnifiedSelectableProseText: UIViewRepresentable {
         StreamLayoutWorkProbe.hit("text.measure.miss")
         let measurementStartedAt = ProcessInfo.processInfo.systemUptime
         #if PROSE_MEASUREMENT_REUSE_CANDIDATE
-        if !usesSharedMeasurementCache, coordinator.horizontalRuleAttachments.isEmpty {
+        if !usesSharedMeasurementCache, !fitsSingleLineBubble, coordinator.horizontalRuleAttachments.isEmpty {
             let measurement = coordinator.streamingMeasurement ?? StreamingProseMeasurement()
             coordinator.streamingMeasurement = measurement
             let usedRect = measurement.usedRect(for: textView.attributedText, width: width)
@@ -1840,13 +1883,27 @@ private struct UnifiedSelectableProseText: UIViewRepresentable {
         // measured bottom so the final line fragment is not clipped initially.
         let hostLayoutPixel = 1 / displayScale
         let height = max(1, ceil(usedRect.maxY)) + hostLayoutPixel
-        let measuredSize = CGSize(width: width, height: height)
+        var measuredSize = CGSize(width: width, height: height)
+        // Reuse the height pass. Once text wraps, keep the proposed width and its line breaks.
+        if fitsSingleLineBubble, coordinator.horizontalRuleAttachments.isEmpty,
+           measurementLayoutManager.numberOfGlyphs > 0 {
+            var firstLine = NSRange()
+            _ = measurementLayoutManager.lineFragmentRect(forGlyphAt: 0, effectiveRange: &firstLine)
+            if firstLine.length == measurementLayoutManager.numberOfGlyphs {
+                measuredSize.width = min(width, naturalTextWidth(usedRect, scale: displayScale))
+            }
+        }
         coordinator.measuredLayoutSizes[cacheKey] = measuredSize
         if usesSharedMeasurementCache {
             UnifiedTextMeasurementCache.shared.insert(measuredSize, for: cacheKey)
         }
 
         return measuredSize
+    }
+
+    private func naturalTextWidth(_ usedRect: CGRect, scale: CGFloat) -> CGFloat {
+        let pixel = 1 / scale
+        return max(pixel, ceil(usedRect.maxX * scale) / scale + pixel)
     }
 
     private func fittedWidth(
@@ -1878,11 +1935,7 @@ private struct UnifiedSelectableProseText: UIViewRepresentable {
         measurementLayoutManager.ensureLayout(for: measurementContainer)
         let usedRect = measurementLayoutManager.usedRect(for: measurementContainer)
         let displayScale = max(1, textView.traitCollection.displayScale)
-        let pixel = 1 / displayScale
-        let naturalWidth = max(
-            pixel,
-            ceil(usedRect.maxX * displayScale) / displayScale + pixel
-        )
+        let naturalWidth = naturalTextWidth(usedRect, scale: displayScale)
         coordinator.naturalWidthSignature = renderSignature
         coordinator.naturalTextWidth = naturalWidth
         return min(cap, naturalWidth)
@@ -3154,6 +3207,78 @@ private extension NSAttributedString.Key {
     static let moccaInlineCode = NSAttributedString.Key("MoccaInlineCode")
 }
 
+/// Runs after Markdown has identified actual links and protected literal code.
+/// It never rewrites a message, guesses a numeric reference, or splits a block.
+private enum NativeCitationRenderer {
+    private static let reference = try! NSRegularExpression(
+        pattern: #"(?<![\\!\[])\[([A-Za-z0-9_-]{3,128})\](?![\[\(:\]])"#
+    )
+
+    static func apply(to text: NSMutableAttributedString, markdown: String, sources: [MessageCitationSource]) {
+        guard !sources.isEmpty, text.length > 0 else { return }
+        let original = text.string as NSString
+        let all = NSRange(location: 0, length: original.length)
+        var replacements: [(NSRange, MessageCitationSource)] = []
+        let cited = sources.filter(\.isNativeCitation)
+        let hasReferences = sources.contains(where: { $0.nativeReferenceIDs?.isEmpty == false })
+        if !cited.isEmpty || hasReferences {
+            var destinations: [(NSRange, URL)] = []
+            text.enumerateAttribute(.link, in: all) { value, range, _ in
+                let link = (value as? URL)?.absoluteString ?? (value as? String)
+                guard let link, text.attribute(.attachment, at: range.location, effectiveRange: nil) == nil else { return }
+                if link.hasPrefix("search-result://") {
+                    let mapped = sources.filter { $0.nativeReferenceIDs?.contains(link) == true }
+                    if mapped.count == 1 { destinations.append((range, mapped[0].url)) }
+                    return
+                }
+                let intent = text.attribute(.init("NSInlinePresentationIntent"), at: range.location, effectiveRange: nil) as? NSNumber
+                guard (intent?.intValue ?? 0) & 4 == 0,
+                      let source = cited.first(where: { $0.url.absoluteString == link }) else { return }
+                let label = original.substring(with: range)
+                guard label.lowercased() == source.siteName || label.lowercased() == source.url.host?.lowercased()
+                        || label == link else { return }
+                var anchor = range
+                // Parentheses emitted with a standalone domain are part of this
+                // citation. Preserve punctuation around ordinary prose links.
+                if range.location > 0, NSMaxRange(range) < original.length,
+                   original.character(at: range.location - 1) == 40,
+                   original.character(at: NSMaxRange(range)) == 41,
+                   markdown.contains("([\(label)](") {
+                    anchor = NSRange(location: range.location - 1, length: range.length + 2)
+                }
+                replacements.append((anchor, source))
+            }
+            for (range, url) in destinations { text.addAttribute(.link, value: url, range: range) }
+        }
+
+        // Mistral can stream split [sourceID] references across function rounds.
+        // Wait for the entire token and require an exact, unambiguous tool ID.
+        if hasReferences, markdown.contains("[") {
+            for match in reference.matches(in: text.string, range: all) {
+                let id = original.substring(with: match.range(at: 1))
+                let matches = sources.filter { $0.nativeReferenceIDs?.contains(id) == true }
+                guard matches.count == 1, id.contains(where: { $0.isLetter }),
+                      !markdown.contains("\\[\(id)]"), !markdown.contains("[\(id)]:") else { continue }
+                var literal = false
+                text.enumerateAttributes(in: match.range) { attributes, _, stop in
+                    let intent = attributes[.init("NSInlinePresentationIntent")] as? NSNumber
+                    if attributes[.link] != nil || (intent?.intValue ?? 0) & 4 != 0 {
+                        literal = true
+                        stop.pointee = true
+                    }
+                }
+                if !literal { replacements.append((match.range, matches[0])) }
+            }
+        }
+        var boundary = original.length
+        for (range, source) in replacements.sorted(by: { $0.0.location > $1.0.location }) {
+            guard NSMaxRange(range) <= boundary else { continue }
+            text.replaceCharacters(in: range, with: CitationPillRenderer.attributedString(for: source, favicon: nil))
+            boundary = range.location
+        }
+    }
+}
+
 private struct CitationMarkupToken {
     let marker: String
     let source: MessageCitationSource
@@ -3255,6 +3380,11 @@ private enum CitationPillRenderer {
         for source: MessageCitationSource,
         favicon: UIImage?
     ) -> NSAttributedString {
+        if source.useTextLabel {
+            // TextKit exposes an attachment link without a spoken name on some
+            // systems. Keep a real, selectable domain label for assistive input.
+            return NSAttributedString(string: source.siteName, attributes: [.link: source.url])
+        }
         let image = pillImage(source: source, favicon: favicon)
         let attachment = NSTextAttachment()
         attachment.image = image
@@ -3430,7 +3560,8 @@ private enum UnifiedSelectableProseBuilder {
         smallHeadingColor: UIColor?,
         fontName: String?,
         citationSources: [MessageCitationSource] = [],
-        citationFavicons: [String: UIImage] = [:]
+        citationFavicons: [String: UIImage] = [:],
+        assistantColors: AssistantTextColors? = nil
     ) -> NSAttributedString {
         let result = NSMutableAttributedString()
         let baseFont = AppFontStore.uiFont(postScriptName: fontName, size: fontSize)
@@ -3466,7 +3597,8 @@ private enum UnifiedSelectableProseBuilder {
                         ),
                         textColor: textColor,
                         citationSources: citationSources,
-                        citationFavicons: citationFavicons
+                        citationFavicons: citationFavicons,
+                        assistantColors: assistantColors
                     )
                 )
 
@@ -3490,7 +3622,8 @@ private enum UnifiedSelectableProseBuilder {
                         ),
                         textColor: (level <= 2 ? largeHeadingColor : smallHeadingColor) ?? textColor,
                         citationSources: citationSources,
-                        citationFavicons: citationFavicons
+                        citationFavicons: citationFavicons,
+                        assistantColors: assistantColors
                     )
                 )
 
@@ -3513,7 +3646,8 @@ private enum UnifiedSelectableProseBuilder {
                     listItemSpacing: listItemSpacing,
                     textColor: textColor,
                     citationSources: citationSources,
-                    citationFavicons: citationFavicons
+                    citationFavicons: citationFavicons,
+                    assistantColors: assistantColors
                 )
 
             case .horizontalRule:
@@ -3573,7 +3707,8 @@ private enum UnifiedSelectableProseBuilder {
         listItemSpacing: CGFloat,
         textColor: UIColor,
         citationSources: [MessageCitationSource],
-        citationFavicons: [String: UIImage]
+        citationFavicons: [String: UIImage],
+        assistantColors: AssistantTextColors?
     ) {
         for (index, entry) in entries.enumerated() {
             let leadingIndent = 6 + CGFloat(entry.depth) * baseFont.pointSize
@@ -3607,7 +3742,8 @@ private enum UnifiedSelectableProseBuilder {
                     paragraphSpacing: 0,
                     textColor: textColor,
                     citationSources: citationSources,
-                    citationFavicons: citationFavicons
+                    citationFavicons: citationFavicons,
+                    assistantColors: assistantColors
                 )
             )
 
@@ -3713,18 +3849,18 @@ private enum UnifiedSelectableProseBuilder {
         paragraphSpacing: CGFloat,
         textColor: UIColor,
         citationSources: [MessageCitationSource],
-        citationFavicons: [String: UIImage]
+        citationFavicons: [String: UIImage],
+        assistantColors: AssistantTextColors?
     ) -> NSMutableAttributedString {
+        let native = citationSources.filter { $0.nativeReferenceIDs != nil }
         let prepared = CitationMarkupResolver.prepare(
             source,
-            citationSources: citationSources
+            citationSources: native.isEmpty ? citationSources : citationSources.filter { $0.nativeReferenceIDs == nil }
         )
         let math = MarkdownMathSyntax.prepare(prepared.markdown)
-        let rendered = NSMutableAttributedString(
-            attributedString: NSAttributedString(
-                MarkdownRenderCache.attributedText(for: math.markdown)
-            )
-        )
+        let parse = MarkdownRenderCache.attributedText(for:)
+        let richText = assistantColors?.rendered(math.markdown, parse: parse) ?? parse(math.markdown)
+        let rendered = NSMutableAttributedString(attributedString: NSAttributedString(richText))
 
         for token in prepared.tokens {
             let range = (rendered.string as NSString).range(of: token.marker)
@@ -3737,19 +3873,22 @@ private enum UnifiedSelectableProseBuilder {
                 )
             )
         }
+        if !native.isEmpty {
+            NativeCitationRenderer.apply(to: rendered, markdown: source, sources: native)
+        }
         let fullRange = NSRange(location: 0, length: rendered.length)
         guard fullRange.length > 0 else { return rendered }
 
-        rendered.addAttributes(
-            [
-                .foregroundColor: textColor,
-                .paragraphStyle: paragraphStyle(
-                    lineSpacing: lineSpacing,
-                    paragraphSpacing: 0
-                )
-            ],
-            range: fullRange
-        )
+        if assistantColors?.enabled == true && math.markdown.contains("{{color:") {
+            rendered.enumerateAttribute(.foregroundColor, in: fullRange) { value, range, _ in
+                if value == nil { rendered.addAttribute(.foregroundColor, value: textColor, range: range) }
+            }
+        } else {
+            rendered.addAttribute(.foregroundColor, value: textColor, range: fullRange)
+        }
+        rendered.addAttribute(.paragraphStyle, value: paragraphStyle(
+            lineSpacing: lineSpacing, paragraphSpacing: 0
+        ), range: fullRange)
         if paragraphSpacing > 0 {
             let finalParagraphRange = (rendered.string as NSString).paragraphRange(
                 for: NSRange(location: max(0, rendered.length - 1), length: 0)
@@ -4172,6 +4311,7 @@ private struct MarkdownHorizontalRule: View {
 // SwiftUI text even if the shared image cache has evicted older formulas.
 private struct MarkdownTableCellText: View, Equatable {
     let source: String
+    let assistantColors: AssistantTextColors?
     let width: CGFloat
     let tableFontSize: CGFloat
     let usesCache: Bool
@@ -4181,8 +4321,8 @@ private struct MarkdownTableCellText: View, Equatable {
     // copy/share source stay intact even when SwiftMath rejects a formula.
     var body: Text {
         func text(_ value: String) -> AttributedString {
-            usesCache ? MarkdownRenderCache.attributedText(for: value)
-                : MarkdownRenderCache.makeAttributedText(for: value)
+            let parse = usesCache ? MarkdownRenderCache.attributedText(for:) : MarkdownRenderCache.makeAttributedText(for:)
+            return assistantColors?.rendered(value, parse: parse) ?? parse(value)
         }
         guard MarkdownMathSyntax.mayContainMath(source) else { return Text(text(source)) }
         let math = MarkdownMathSyntax.prepare(source)
@@ -4215,12 +4355,13 @@ private struct MarkdownTableCellText: View, Equatable {
             let suffix = Text(AttributedString(remainder))
             result = Text("\(result)\(suffix)")
         }
-        return result.accessibilityLabel(Text(verbatim: source))
+        return result.accessibilityLabel(Text(verbatim: assistantColors == nil ? source : AssistantTextColors.plain(source)))
     }
 }
 
 private struct MarkdownTableBlock: View {
     let table: MarkdownTableContent
+    var assistantColors: AssistantTextColors? = nil
     let fontSize: CGFloat
     let lineSpacing: CGFloat
     let allowsTextSelection: Bool
@@ -4280,7 +4421,7 @@ private struct MarkdownTableBlock: View {
         }
         guard usesCache, table.rows.count >= 24 else { return measure() }
         return SettledMarkdownPreparationCache.shared.columnWidths(
-            for: .init(font: baseFont, headerFont: headerFont, table: table), make: measure
+            for: .init(font: baseFont, headerFont: headerFont, table: table, assistant: assistantColors != nil), make: measure
         )
     }
 
@@ -4355,14 +4496,18 @@ private struct MarkdownTableBlock: View {
         let alignment = table.alignments[columnIndex]
         let contentWidth = max(56, columnWidth - 24)
 
-        return MarkdownTableCellText(source: source, width: contentWidth, tableFontSize: tableFontSize, usesCache: usesCache)
+        return MarkdownTableCellText(
+            source: source,
+            assistantColors: assistantColors.map { AssistantTextColors(enabled: $0.enabled, streaming: $0.streaming) },
+            width: contentWidth, tableFontSize: tableFontSize, usesCache: usesCache
+        )
             .equatable()
             .fixedSize(horizontal: false, vertical: true)
             .multilineTextAlignment(textAlignment(for: alignment))
             // A table cell is the visible interaction unit. Keep its menu tied
             // to the complete source text instead of presenting a selection
             // menu without a visible selection range.
-            .tableCellActions(source, enabled: allowsTextSelection)
+            .tableCellActions(assistantColors == nil ? source : AssistantTextColors.plain(source), enabled: allowsTextSelection)
             .frame(width: contentWidth, alignment: viewAlignment(for: alignment))
             .padding(.horizontal, 12)
             .padding(.vertical, 9)
@@ -4371,7 +4516,7 @@ private struct MarkdownTableBlock: View {
     }
 
     private func measuredWidth(_ source: String, font: UIFont) -> CGFloat {
-        (source as NSString).boundingRect(
+        ((assistantColors == nil ? source : AssistantTextColors.plain(source)) as NSString).boundingRect(
             with: CGSize(width: 10_000, height: 10_000),
             options: [.usesLineFragmentOrigin, .usesFontLeading],
             attributes: [.font: font],
@@ -5377,6 +5522,7 @@ private final class CompletionProsePreparationCache: NSObject {
     struct Key: Equatable {
         let blocks: [MarkdownRenderBlock]
         let plainText: String?
+        let assistantColors: AssistantTextColors?
         let fontSize: CGFloat
         let lineSpacing: CGFloat
         let listItemSpacing: CGFloat

@@ -2,6 +2,7 @@ import Foundation
 #if canImport(UIKit)
 import SwiftUI
 import UIKit
+import UniformTypeIdentifiers
 #endif
 
 struct ComposerInputIdentity: Hashable, Sendable {
@@ -228,7 +229,9 @@ private final class LegacyEditorContactObserver: UIGestureRecognizer {
 
 struct ComposerNativeTextInput: UIViewRepresentable {
     @Binding var text: String
-    @Binding var isFocused: Bool
+    // UIKit owns editing focus. An older SwiftUI render must never
+    // resign and immediately reacquire the editor after a tap.
+    let onFocusChange: (Bool) -> Void
     let placeholder: String
     let selectionColor: UIColor
     let enterToSend: Bool
@@ -236,6 +239,7 @@ struct ComposerNativeTextInput: UIViewRepresentable {
     let onSubmit: () -> Void
     let onLongPaste: (ComposerLongPasteRequest) -> Void
 
+    var onPasteImages: (([NSItemProvider]) -> Void)? = nil
     var editorFont: UIFont = .systemFont(ofSize: 17)
     var onMeasuredHeight: (CGFloat) -> Void = { _ in }
     var currentText: (() -> String)? = nil
@@ -262,7 +266,7 @@ struct ComposerNativeTextInput: UIViewRepresentable {
         }
         view.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
         view.setContentCompressionResistancePriority(.defaultLow, for: .vertical)
-        configure(view, coordinator: context.coordinator)
+        configure(view)
         view.applyExternalText(text)
         return view
     }
@@ -274,7 +278,7 @@ struct ComposerNativeTextInput: UIViewRepresentable {
             // this path safe if SwiftUI reuses it during a reconciliation.
             view.changeIdentity(to: identity)
         }
-        configure(view, coordinator: context.coordinator)
+        configure(view)
         // A local height-state update can run before SwiftUI refreshes the
         // Binding's cached value. Read the owning draft directly when supplied,
         // so layout never writes an older snapshot over a just-typed character.
@@ -282,16 +286,6 @@ struct ComposerNativeTextInput: UIViewRepresentable {
             let current = currentText?() ?? text
             if !ComposerPastePolicy.identicalText(view.text ?? "", current) {
                 view.applyExternalText(current)
-            }
-        }
-        // Native responder changes can synchronously flush a SwiftUI update
-        // before its focus binding catches up. That older value must not
-        // reverse the responder transition currently publishing the new value.
-        if !view.isChangingFirstResponder {
-            if isFocused, !view.isFirstResponder {
-                view.becomeFirstResponder()
-            } else if !isFocused, view.isFirstResponder {
-                view.resignFirstResponder()
             }
         }
     }
@@ -309,7 +303,7 @@ struct ComposerNativeTextInput: UIViewRepresentable {
         view.pasteDelegate = nil
     }
 
-    private func configure(_ view: ComposerInputTextView, coordinator: Coordinator) {
+    private func configure(_ view: ComposerInputTextView) {
         view.applyEditorFont(editorFont)
         view.placeholder = placeholder
         view.tintColor = selectionColor
@@ -318,9 +312,7 @@ struct ComposerNativeTextInput: UIViewRepresentable {
         sendSource?.input = view
         view.onMeasuredHeight = onMeasuredHeight
         view.onLongPaste = onLongPaste
-        view.onFocusRequested = { [weak coordinator] in
-            coordinator?.parent.isFocused = true
-        }
+        view.onPasteImages = onPasteImages
     }
 
     final class Coordinator: NSObject, UITextViewDelegate, UITextPasteDelegate {
@@ -343,12 +335,12 @@ struct ComposerNativeTextInput: UIViewRepresentable {
 
         func textViewDidBeginEditing(_ textView: UITextView) {
             guard let view = textView as? ComposerInputTextView, !view.isRetired else { return }
-            if !parent.isFocused { parent.isFocused = true }
+            parent.onFocusChange(true)
         }
 
         func textViewDidEndEditing(_ textView: UITextView) {
             guard let view = textView as? ComposerInputTextView, !view.isRetired else { return }
-            if parent.isFocused { parent.isFocused = false }
+            parent.onFocusChange(false)
         }
 
         func textView(
@@ -383,7 +375,6 @@ struct ComposerNativeTextInput: UIViewRepresentable {
 
 @MainActor
 final class ComposerInputTextView: UITextView {
-    private(set) var isChangingFirstResponder = false
     private(set) var identity: ComposerInputIdentity
     private(set) var isRetired = false
     private(set) var isInsertingPaste = false
@@ -391,7 +382,7 @@ final class ComposerInputTextView: UITextView {
     private var nativeEditDepth = 0
     var isApplyingNativeEdit: Bool { nativeEditDepth > 0 || isInsertingPaste }
     var onLongPaste: ((ComposerLongPasteRequest) -> Void)?
-    var onFocusRequested: (() -> Void)?
+    var onPasteImages: (([NSItemProvider]) -> Void)?
     var onMeasuredHeight: ((CGFloat) -> Void)?
     private var lastMeasuredWidth: CGFloat = 0
     private var lastMeasuredHeight: CGFloat?
@@ -481,22 +472,6 @@ final class ComposerInputTextView: UITextView {
         invalidateIntrinsicContentSize()
         setNeedsLayout()
         publishMeasuredHeight(deferred: true)
-    }
-
-    override func becomeFirstResponder() -> Bool {
-        let previous = isChangingFirstResponder
-        isChangingFirstResponder = true
-        defer { isChangingFirstResponder = previous }
-        let result = super.becomeFirstResponder()
-        return result
-    }
-
-    override func resignFirstResponder() -> Bool {
-        let previous = isChangingFirstResponder
-        isChangingFirstResponder = true
-        defer { isChangingFirstResponder = previous }
-        let result = super.resignFirstResponder()
-        return result
     }
 
     override func layoutSubviews() {
@@ -606,6 +581,9 @@ final class ComposerInputTextView: UITextView {
 
     override var contentOffset: CGPoint {
         didSet {
+            if abs(contentOffset.y - oldValue.y) > 0.5, layer.animation(forKey: "composer.wrap") != nil {
+                layer.removeAnimation(forKey: "composer.wrap")
+            }
             if contentSizeUpdateDepth > 0, contentOffset.y < oldValue.y - 0.5 {
                 pendingScrollClamp = (contentSize.height, contentOffset.y, oldValue.y)
             }
@@ -714,7 +692,31 @@ final class ComposerInputTextView: UITextView {
         return CGSize(width: width, height: ceil(min(max(natural, lineHeight), maximumHeight)))
     }
 
+    private func revealWrappedComposition(from start: CGFloat, previousHeight: CGFloat) {
+        let end = contentSize.height - bounds.height + adjustedContentInset.bottom
+        let delta = end - start
+        // Only reveal a new last line once the editor has stopped growing.
+        guard let lastMeasuredHeight, abs(lastMeasuredHeight - bounds.height) <= 0.5,
+              isFirstResponder, !isRetired, !isInsertingPaste,
+              !isTracking, !isDragging, !isDecelerating,
+              !UIAccessibility.isReduceMotionEnabled,
+              selectedRange.length == 0, selectedRange.location == textStorage.length,
+              abs(previousHeight - bounds.height + adjustedContentInset.bottom - start) < 1,
+              let font, abs(delta - font.lineHeight) < 1.5 else { return }
+        // Preserve the native edit. Give the single-line reveal to the layer
+        // so the marked-text candidate refresh cannot skip its middle frames.
+        let motion = CABasicAnimation(keyPath: "bounds.origin.y")
+        motion.fromValue = start
+        motion.toValue = end
+        motion.duration = 0.105
+        motion.timingFunction = CAMediaTimingFunction(name: .easeInEaseOut)
+        setContentOffset(CGPoint(x: contentOffset.x, y: end), animated: false)
+        layer.add(motion, forKey: "composer.wrap")
+    }
+
     private func performNativeEdit(_ edit: () -> Void) {
+        let previousHeight = contentSize.height
+        let previousY = contentOffset.y
         let previousRevision = revision
         nativeEditDepth += 1
         defer {
@@ -725,6 +727,9 @@ final class ComposerInputTextView: UITextView {
                 }
                 applyPendingEditorFont()
                 finishEditingHeightPublication()
+                if revision != previousRevision, markedTextRange != nil {
+                    revealWrappedComposition(from: previousY, previousHeight: previousHeight)
+                }
             }
         }
         edit()
@@ -788,9 +793,30 @@ final class ComposerInputTextView: UITextView {
         performNativeEdit { super.replace(range, withText: text) }
     }
 
+    override func canPerformAction(_ action: Selector, withSender sender: Any?) -> Bool {
+        if action == #selector(UIResponderStandardEditActions.paste(_:)),
+           isEditable, !isRetired, pendingRequest == nil, onPasteImages != nil,
+           UIPasteboard.general.hasImages { return true }
+        return super.canPerformAction(action, withSender: sender)
+    }
+
     override func paste(_ sender: Any?) {
         guard !isRetired, pendingRequest == nil else { return }
         let board = UIPasteboard.general
+        // Fetch providers only for an explicit paste. One image may advertise
+        // several formats; reserve one attachment slot per item, in order.
+        if board.hasImages, let onPasteImages {
+            let providers = board.itemProviders
+            let images = providers.filter { $0.hasItemConformingToTypeIdentifier(UTType.image.identifier) }
+            if !images.isEmpty {
+                let strings = board.hasStrings ? (board.strings ?? []) : []
+                if markedTextRange != nil { unmarkText() }
+                onPasteImages(images)
+                let caption = strings.filter { !$0.isEmpty && $0 != "\u{FFFC}" }.joined(separator: "\n")
+                if !caption.isEmpty { insertPastedText(caption) }
+                return
+            }
+        }
         // A single textual representation is captured exactly once. If UIKit
         // needs to combine items or decode rich-only content, leave that work
         // to its ordinary paste pipeline rather than dropping unknown payloads.
@@ -913,7 +939,7 @@ final class ComposerInputTextView: UITextView {
         onMeasuredHeight = nil
         pendingRequest = nil
         onLongPaste = nil
-        onFocusRequested = nil
+        onPasteImages = nil
         undoManager?.removeAllActions()
     }
 
@@ -928,7 +954,6 @@ final class ComposerInputTextView: UITextView {
         let expectedIdentity = request.identity
         DispatchQueue.main.async { [weak self] in
             guard let self, !self.isRetired, self.identity == expectedIdentity, self.window != nil else { return }
-            self.onFocusRequested?()
             self.becomeFirstResponder()
         }
     }

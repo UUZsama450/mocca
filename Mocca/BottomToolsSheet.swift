@@ -216,6 +216,7 @@ struct BottomToolsSheet: View {
     @State private var isSearchSettingsPresented = false
     @State private var isWorldBookSettingsPresented = false
     @State private var isContextManagementConfirmationPresented = false
+    @State private var compressionConfirmation: ContextManagementConfirmation?
 
     private let detailDetent = PresentationDetent.fraction(0.82)
 
@@ -237,6 +238,7 @@ struct BottomToolsSheet: View {
             && !isSearchSettingsPresented
             && !isWorldBookSettingsPresented
             && !isContextManagementConfirmationPresented
+            && compressionConfirmation == nil
     }
 
     var body: some View {
@@ -304,7 +306,9 @@ struct BottomToolsSheet: View {
             appModel.cancelContextManagementConfirmation()
         }
         .onChange(of: appModel.pendingContextManagementConfirmation?.id, initial: true) {
-            isContextManagementConfirmationPresented = appModel.pendingContextManagementConfirmation != nil
+            let pending = appModel.pendingContextManagementConfirmation
+            compressionConfirmation = pending?.operation == .compress ? pending : nil
+            isContextManagementConfirmationPresented = pending != nil && pending?.operation != .compress
         }
         .onDisappear {
             isToolsSheetVisible = false
@@ -326,6 +330,20 @@ struct BottomToolsSheet: View {
             }
         } message: { confirmation in
             Text(confirmation.operation.confirmationMessage)
+        }
+        .sheet(item: $compressionConfirmation, onDismiss: {
+            if appModel.pendingContextManagementConfirmation?.operation == .compress {
+                appModel.cancelContextManagementConfirmation()
+            }
+        }) { confirmation in
+            if let input = confirmation.compression {
+                ContextCompressionSheet(input: input, retention: appModel.preferences.compressionRetention) { choice in
+                    appModel.resolveContextManagementConfirmation(
+                        confirmation, confirmed: choice != nil, retention: choice
+                    )
+                }
+                .tint(themeAction)
+            }
         }
         .sheet(isPresented: $isMCPSelectionPresented) {
             MCPServerSelectionView(assistantID: appModel.currentAssistantID)
@@ -873,6 +891,7 @@ struct ToolsSheetHeader: View {
     var trailingAction: (() -> Void)? = nil
     var trailingAccessibilityLabel = ""
     var trailingIdentifier = ""
+    var trailingSymbol = "plus"
 
     var body: some View {
         HStack {
@@ -893,7 +912,7 @@ struct ToolsSheetHeader: View {
             Spacer()
             if let trailingAction {
                 Button(action: trailingAction) {
-                    Image(systemName: "plus")
+                    Image(systemName: trailingSymbol)
                         .font(.system(size: 19, weight: .semibold))
                         .frame(width: 48, height: 48)
                         .background(Color.primary.opacity(0.06), in: Circle())
@@ -1076,10 +1095,28 @@ private struct ContextToolsView: View {
     @Environment(AppModel.self) private var appModel
     @Bindable var model: BottomToolsModel
     let onAction: (BottomToolAction) -> Void
+    @State private var summary: CompressionSummaryItem?
+
+    private var summaryAction: (() -> Void)? {
+        guard appModel.selectedConversation?.compressedContextText != nil else { return nil }
+        return { showSummary() }
+    }
+
+    private func showSummary() {
+        guard let conversation = appModel.selectedConversation,
+              let text = conversation.compressedContextText else { return }
+        summary = CompressionSummaryItem(id: conversation.id, text: text)
+    }
 
     var body: some View {
         VStack(spacing: 0) {
-            ToolsSheetHeader(title: L10n.lookup("上下文管理"), back: model.back)
+            ToolsSheetHeader(
+                title: L10n.lookup("上下文管理"), back: model.back,
+                trailingAction: summaryAction,
+                trailingAccessibilityLabel: L10n.lookup("上下文已压缩，查看摘要"),
+                trailingIdentifier: "context.compression.shortcuts",
+                trailingSymbol: "exclamationmark.circle"
+            )
             VStack(spacing: 12) {
                 contextRow(
                     systemName: "shippingbox",
@@ -1100,6 +1137,10 @@ private struct ContextToolsView: View {
             .toolsContentHeight(.contextManagement, headerHeight: 62)
             Spacer()
         }
+        .sheet(item: $summary) { item in
+            ContextSummarySheet(item: item)
+        }
+        .onChange(of: appModel.selectedConversationID) { summary = nil }
     }
 
     private func contextRow(

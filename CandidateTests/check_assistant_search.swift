@@ -34,6 +34,24 @@ import Foundation
         var officialBody: [String: Any] = [:]
         try AIChatService.applyBuiltInSearch(official, modelID: "gpt-5.1", enabled: true, into: &officialBody)
         check(((officialBody["tools"] as? [[String: Any]])?.first?["type"] as? String) == "web_search", "official API opts into Responses search")
+        let google = provider(.google, "https://generativelanguage.googleapis.com/v1beta")
+        var googleBody: [String: Any] = ["toolConfig": ["custom": true]]
+        try AIChatService.applyBuiltInSearch(google, modelID: "gemini-3.8-flash", enabled: true, into: &googleBody)
+        let config = googleBody["toolConfig"] as? [String: Any]
+        check(config?["includeServerSideToolInvocations"] as? Bool == true && config?["custom"] as? Bool == true,
+              "Gemini 3 typed parts preserve other tool options")
+        for (model, endpoint, enabled) in [("gemini-2.5-flash", google, true),
+                                           ("gemini-3.8-flash", provider(.google, base), true),
+                                           ("gemini-3.8-flash", google, false)] {
+            var body: [String: Any] = [:]
+            try AIChatService.applyBuiltInSearch(endpoint, modelID: model, enabled: enabled, into: &body)
+            check(body["toolConfig"] == nil, "no incompatible flags")
+        }
+        var explicit: [String: Any] = ["toolConfig": ["includeServerSideToolInvocations": false]]
+        try AIChatService.applyBuiltInSearch(google, modelID: "gemini-3-flash", enabled: true, into: &explicit)
+        check((explicit["toolConfig"] as? [String: Bool])?["includeServerSideToolInvocations"] == false, "explicit disable wins")
+        check(!ChatStreamEvent.nativeSearch(NativeSearchSummary(phase: .searching)).containsReplyContent,
+              "progress is not an answer")
         do {
             var body: [String: Any] = [:]
             try AIChatService.applyBuiltInSearch(provider(.openAI, base), modelID: "unsupported", enabled: true, into: &body)
@@ -49,10 +67,17 @@ import Foundation
                 let messages = [ChatRequestMessage(role: "user", content: "synthetic search")]
                 let stream = withTools ? AIChatService.streamReplyWithTools(provider: provider, modelID: id, messages: messages, options: options, toolHandler: { _,_,_ in fatalError("server tool must never run locally") }) : AIChatService.streamReply(provider: provider, modelID: id, messages: messages, options: options)
                 var text = ""
-                for try await e in stream { if case .text(let value) = e { text += value } }
-                check(text.contains("answer"), "answer preserved \(id)")
-                check(text.components(separatedBy: "https://example.org/source").count == 2, "citation once \(id)")
-                check(text.contains("A \\[source\\]"), "citation title escaped")
+                var search: NativeSearchSummary?
+                for try await event in stream {
+                    switch event {
+                    case .text(let value): text += value
+                    case .nativeSearch(let update): search = update
+                    default: break
+                    }
+                }
+                check(text == "answer", "plain answer preserved \(id)")
+                check(search?.sources.map(\.url) == ["https://example.org/source"], "deduplicated metadata \(id)")
+                check(search?.sources.first?.title == "A [source]", "verbatim title \(id)")
             }
         }
         let mixed = AIChatService.streamReplyWithTools(provider: router, modelID: "mixed", messages: [.init(role: "user", content: "test")], options: .init(tools: [["type": "function", "function": ["name": "calculate", "parameters": ["type": "object"]]]], builtInSearch: true, sessionID: "fixture-session"), toolHandler: { name,_,_ in precondition(name == "calculate"); return "2" })
@@ -65,8 +90,7 @@ import Foundation
             for try await _ in AIChatService.streamReply(provider: provider(.openAI, base, responses: true), modelID: "failed", messages: [], options: .init(builtInSearch: true)) {}
             fatalError("stream error must propagate")
         } catch AIChatServiceError.providerStreamError(let message) { check(message == "fixture search unavailable", "real provider error retained") }
-        var citations = NativeSearchCitations()
-        check(citations.annotations([["url": "javascript:alert(1)"], ["url": "file:///secret"]]) == nil, "reject unsafe citation schemes")
+        check(NativeSearchSource.destination("javascript:alert(1)") == nil && NativeSearchSource.destination("file:///secret") == nil, "reject unsafe citation schemes")
         for modelID in ["anthropic/claude-sonnet-5.5", "openai/gpt-5.1"] {
             for enabled in [false, true] {
                 var configured = router

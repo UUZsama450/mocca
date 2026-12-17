@@ -279,6 +279,20 @@
 			<key>isa</key>
 			<string>PBXBuildFile</string>
 		</dict>
+		<key>61BB385646E068D20E873B66</key>
+		<dict>
+			<key>fileRef</key>
+			<string>DF40A6D1BDEA55D6C6701BD6</string>
+			<key>isa</key>
+			<string>PBXBuildFile</string>
+		</dict>
+		<key>90BE2E32E9AE2E597211731B</key>
+		<dict>
+			<key>fileRef</key>
+			<string>BDC9FC9BAD5B627C95ACBDC3</string>
+			<key>isa</key>
+			<string>PBXBuildFile</string>
+		</dict>
 		<key>1A57A5D201B7C0DEA1140014</key>
 		<dict>
 			<key>includeInIndex</key>
@@ -289,6 +303,32 @@
 			<string>sourcecode.swift</string>
 			<key>path</key>
 			<string>ToolCalling.swift</string>
+			<key>sourceTree</key>
+			<string>&lt;group&gt;</string>
+		</dict>
+		<key>DF40A6D1BDEA55D6C6701BD6</key>
+		<dict>
+			<key>includeInIndex</key>
+			<string>1</string>
+			<key>isa</key>
+			<string>PBXFileReference</string>
+			<key>lastKnownFileType</key>
+			<string>sourcecode.swift</string>
+			<key>path</key>
+			<string>ChatSearchSheet.swift</string>
+			<key>sourceTree</key>
+			<string>&lt;group&gt;</string>
+		</dict>
+		<key>BDC9FC9BAD5B627C95ACBDC3</key>
+		<dict>
+			<key>includeInIndex</key>
+			<string>1</string>
+			<key>isa</key>
+			<string>PBXFileReference</string>
+			<key>lastKnownFileType</key>
+			<string>sourcecode.swift</string>
+			<key>path</key>
+			<string>ReplyFiles.swift</string>
 			<key>sourceTree</key>
 			<string>&lt;group&gt;</string>
 		</dict>
@@ -430,6 +470,9 @@
 				<string>C51680000000000000000001</string>
 				<string>1A57A5D201B7C0DEA1140011</string>
 				<string>1A57A5D201B7C0DEA1140013</string>
+				<string>61BB385646E068D20E873B66</string>
+				<string>FAC360C491155166B2B3FDCB</string>
+				<string>90BE2E32E9AE2E597211731B</string>
 				<string>1A57A5D201B7C0DEA1140019</string>
 				<string>1A57A5D201B7C0DEA114001B</string>
 				<string>A1C0DE130000000000000002</string>
@@ -467,8 +510,12 @@
 				<string>DE7322247C839A373058F03E</string>
 				<string>C7F91797F7F6555781CD4C07</string>
 				<string>128E081A38A8680AB06FF5D5</string>
+				<string>BEE550000000000000000002</string>
 				<string>F12612110000000000000005</string>
 				<string>A2C4C3A641BF487490D486FC</string>
+				<string>C3E2716BEC29485DB5462E86</string>
+				<string>3974D2FA534D4DBABC66AD0A</string>
+				<string>7D25C2140A77C2F001577A2D</string>
 			</array>
 			<key>isa</key>
 			<string>PBXSourcesBuildPhase</string>
@@ -832,7 +879,7 @@
 				<key>CODE_SIGN_STYLE</key>
 				<string>Automatic</string>
 				<key>CURRENT_PROJECT_VERSION</key>
-				<string>5470</string>
+				<string>5507</string>
 				<key>DEVELOPMENT_TEAM</key>
 				<string>$(MOCCA_DEVELOPMENT_TEAM)</string>
 				<key>GENERATE_INFOPLIST_FILE</key>
@@ -1031,7 +1078,7 @@
 				<key>CODE_SIGN_STYLE</key>
 				<string>Automatic</string>
 				<key>CURRENT_PROJECT_VERSION</key>
-				<string>5470</string>
+				<string>5507</string>
 				<key>DEVELOPMENT_TEAM</key>
 				<string>$(MOCCA_DEVELOPMENT_TEAM)</string>
 				<key>GENERATE_INFOPLIST_FILE</key>
@@ -1120,6 +1167,9 @@
 				<string>C51680000000000000000003</string>
 				<string>1A57A5D201B7C0DEA1140012</string>
 				<string>1A57A5D201B7C0DEA1140014</string>
+				<string>DF40A6D1BDEA55D6C6701BD6</string>
+				<string>D7BCC1625068513F90597070</string>
+				<string>BDC9FC9BAD5B627C95ACBDC3</string>
 				<string>1A57A5D201B7C0DEA114001A</string>
 				<string>1A57A5D201B7C0DEA114001C</string>
 				<string>A1C0DE130000000000000001</string>
@@ -1165,8 +1215,12 @@
 				<string>FB7AE1EB72858775D4C3C4AE</string>
 				<string>2C799938D5C4D7AC85CAF018</string>
 				<string>8A08A659F33985A1C049AEFC</string>
+				<string>BEE550000000000000000001</string>
 				<string>F12612110000000000000004</string>
 				<string>3D94F0A5B7284211A91A53BB</string>
+				<string>D9B26AEEC6764831972B881E</string>
+				<string>4841061F8696D9355A836213</string>
+				<string>6E124EB8EEDA9CA78A2F446E</string>
 			</array>
 			<key>isa</key>
 			<string>PBXGroup</string>
@@ -1657,7 +1711,7 @@
 				<key>CODE_SIGN_STYLE</key>
 				<string>Automatic</string>
 				<key>CURRENT_PROJECT_VERSION</key>
-				<string>5470</string>
+				<string>5507</string>
 				<key>DEVELOPMENT_TEAM</key>
 				<string>$(MOCCA_DEVELOPMENT_TEAM)</string>
 				<key>GENERATE_INFOPLIST_FILE</key>
@@ -1709,7 +1763,7 @@
 				<key>CODE_SIGN_STYLE</key>
 				<string>Automatic</string>
 				<key>CURRENT_PROJECT_VERSION</key>
-				<string>5470</string>
+				<string>5507</string>
 				<key>DEVELOPMENT_TEAM</key>
 				<string>$(MOCCA_DEVELOPMENT_TEAM)</string>
 				<key>GENERATE_INFOPLIST_FILE</key>
@@ -2882,6 +2936,24 @@ rm -f "${temporary_icon}"
 			<key>fileRef</key>
 			<string>8A08A659F33985A1C049AEFC</string>
 		</dict>
+		<key>BEE550000000000000000001</key>
+		<dict>
+			<key>isa</key>
+			<string>PBXFileReference</string>
+			<key>lastKnownFileType</key>
+			<string>sourcecode.swift</string>
+			<key>path</key>
+			<string>NativeWebSearch.swift</string>
+			<key>sourceTree</key>
+			<string>&lt;group&gt;</string>
+		</dict>
+		<key>BEE550000000000000000002</key>
+		<dict>
+			<key>isa</key>
+			<string>PBXBuildFile</string>
+			<key>fileRef</key>
+			<string>BEE550000000000000000001</string>
+		</dict>
 		<key>F12612110000000000000001</key>
 		<dict>
 			<key>isa</key>
@@ -2947,6 +3019,84 @@ rm -f "${temporary_icon}"
 			<string>PBXBuildFile</string>
 			<key>fileRef</key>
 			<string>3D94F0A5B7284211A91A53BB</string>
+		</dict>
+		<key>D9B26AEEC6764831972B881E</key>
+		<dict>
+			<key>isa</key>
+			<string>PBXFileReference</string>
+			<key>lastKnownFileType</key>
+			<string>sourcecode.swift</string>
+			<key>path</key>
+			<string>AssistantTextColors.swift</string>
+			<key>sourceTree</key>
+			<string>&lt;group&gt;</string>
+		</dict>
+		<key>C3E2716BEC29485DB5462E86</key>
+		<dict>
+			<key>isa</key>
+			<string>PBXBuildFile</string>
+			<key>fileRef</key>
+			<string>D9B26AEEC6764831972B881E</string>
+		</dict>
+		<key>4841061F8696D9355A836213</key>
+		<dict>
+			<key>includeInIndex</key>
+			<string>1</string>
+			<key>isa</key>
+			<string>PBXFileReference</string>
+			<key>lastKnownFileType</key>
+			<string>sourcecode.swift</string>
+			<key>path</key>
+			<string>ContextCompression.swift</string>
+			<key>sourceTree</key>
+			<string>&lt;group&gt;</string>
+		</dict>
+		<key>3974D2FA534D4DBABC66AD0A</key>
+		<dict>
+			<key>fileRef</key>
+			<string>4841061F8696D9355A836213</string>
+			<key>isa</key>
+			<string>PBXBuildFile</string>
+		</dict>
+		<key>6E124EB8EEDA9CA78A2F446E</key>
+		<dict>
+			<key>includeInIndex</key>
+			<string>1</string>
+			<key>isa</key>
+			<string>PBXFileReference</string>
+			<key>lastKnownFileType</key>
+			<string>sourcecode.swift</string>
+			<key>path</key>
+			<string>ContextCompressionViews.swift</string>
+			<key>sourceTree</key>
+			<string>&lt;group&gt;</string>
+		</dict>
+		<key>7D25C2140A77C2F001577A2D</key>
+		<dict>
+			<key>fileRef</key>
+			<string>6E124EB8EEDA9CA78A2F446E</string>
+			<key>isa</key>
+			<string>PBXBuildFile</string>
+		</dict>
+		<key>D7BCC1625068513F90597070</key>
+		<dict>
+			<key>includeInIndex</key>
+			<string>1</string>
+			<key>isa</key>
+			<string>PBXFileReference</string>
+			<key>lastKnownFileType</key>
+			<string>sourcecode.swift</string>
+			<key>path</key>
+			<string>MessageSelection.swift</string>
+			<key>sourceTree</key>
+			<string>&lt;group&gt;</string>
+		</dict>
+		<key>FAC360C491155166B2B3FDCB</key>
+		<dict>
+			<key>fileRef</key>
+			<string>D7BCC1625068513F90597070</string>
+			<key>isa</key>
+			<string>PBXBuildFile</string>
 		</dict>
 	</dict>
 	<key>rootObject</key>

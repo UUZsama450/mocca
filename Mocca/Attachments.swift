@@ -6,6 +6,16 @@ import UIKit
 import UniformTypeIdentifiers
 
 extension MessageAttachment {
+    var isGeneratedReplyFile: Bool {
+        kind == .file && (metadata["source"] == AttachmentStore.generatedFileSource || metadata["source"] == ReplyFileRequest.source)
+    }
+
+    /// Local send_files outputs are user-requested text, just like a code
+    /// block. Remote provider artifacts (PDFs, binaries, etc.) remain name-only.
+    var includesReplyFileContent: Bool {
+        kind == .file && metadata["source"] == ReplyFileRequest.source && metadata["file_context"] != "excluded"
+    }
+
     var allowsGeneratedHistory: Bool {
         metadata["generated_history"] == "enabled"
     }
@@ -57,7 +67,7 @@ enum SearchImageLayout {
             }
             guard let byte = text.utf8.index(text.startIndex, offsetBy: offset, limitedBy: text.endIndex),
                   let anchor = String.Index(byte, within: text) else {
-                if !streaming { legacy.append(event) }
+                if !streaming || event.metadata["file_batch"] != nil { legacy.append(event) }
                 continue
             }
             actions[anchor, default: []].append(event)
@@ -239,7 +249,7 @@ enum AttachmentStore {
         )
     }
 
-    static func storeGeneratedFile(_ file: GeneratedChatFile) throws -> MessageAttachment {
+    static func storeGeneratedFile(_ file: GeneratedChatFile, source: String = generatedFileSource) throws -> MessageAttachment {
         let id = UUID()
         let ext = (file.name as NSString).pathExtension
         var url = try directory().appendingPathComponent(id.uuidString)
@@ -249,7 +259,7 @@ enum AttachmentStore {
         try FileManager.default.moveItem(at: file.url, to: url)
         return MessageAttachment(id: id, kind: .file, localURL: url, fileName: file.name,
                                  mimeType: file.mimeType, byteCount: Int64(file.byteCount),
-                                 metadata: ["source": generatedFileSource])
+                                 metadata: ["source": source])
     }
 
     static func savePastedText(_ text: String) async throws -> MessageAttachment {
@@ -1043,7 +1053,12 @@ struct MessageAttachmentsView: View {
                 }
             }
             ForEach(files) { attachment in
-                if attachment.metadata["source"] == AttachmentStore.generatedFileSource {
+                if attachment.metadata["source"] == ReplyFileRequest.source, let generatedMessageID {
+                    fileLabel(attachment).modifier(ReplyFileActions(attachment: attachment, messageID: generatedMessageID))
+                } else if attachment.isGeneratedReplyFile, let name = attachment.fileName,
+                          ReplyFileReading.supports(name), (try? ReplyFileRequest.safeName(name)) != nil {
+                    fileLabel(attachment).modifier(ReplyFileActions(attachment: attachment, messageID: nil))
+                } else if attachment.isGeneratedReplyFile {
                     fileLabel(attachment).modifier(AttachmentFilePreview(attachment: attachment))
                 } else if DocumentAttachmentReader.supports(attachment), let sourceMessageID {
                     DocumentAttachmentButton(attachment: attachment, messageID: sourceMessageID) {
@@ -1063,7 +1078,11 @@ struct MessageAttachmentsView: View {
     private func fileLabel(_ attachment: MessageAttachment) -> some View {
         HStack(spacing: 7) {
             Image(systemName: "doc.fill").font(.system(size: 14)).foregroundStyle(Color.accentColor)
-            Text(attachment.fileName ?? L10n.lookup("文件")).font(.system(size: 13)).lineLimit(1)
+            Text(attachment.fileName ?? L10n.lookup("文件")).font(.system(size: 13)).lineLimit(1).truncationMode(.middle)
+            if attachment.metadata["source"] == ReplyFileRequest.source && !attachment.includesReplyFileContent {
+                Image(systemName: "eye.slash").font(.caption2)
+                    .accessibilityLabel(L10n.lookup("已从上下文排除"))
+            }
             if DocumentOptions(metadata: attachment.metadata).textOnly { Image(systemName: "text.alignleft").font(.caption2) }
         }
         .padding(.horizontal, 11).frame(height: 34)
@@ -1771,5 +1790,32 @@ private final class MessageImageScrollView: UIScrollView {
         hostedImageView.transform = .identity
         hostedImageView.frame = CGRect(origin: .zero, size: fittedSize)
         contentSize = fittedSize
+    }
+}
+
+extension AppModel {
+    /// Capture the draft owner and reserve slots before the first asynchronous
+    /// load. Switching chats or removing a placeholder never redirects a paste.
+    func addPastedImages(_ providers: [NSItemProvider], for conversationID: UUID) {
+        let ids = beginPendingImages(count: providers.count, for: conversationID)
+        guard !ids.isEmpty else { return }
+        Task {
+            for (id, provider) in zip(ids, providers) {
+                guard canPreparePendingImage(id, for: conversationID) else { continue }
+                let type = provider.registeredTypeIdentifiers.first {
+                    UTType($0)?.conforms(to: .image) == true
+                } ?? UTType.image.identifier
+                let data: Data? = await withCheckedContinuation { completion in
+                    provider.loadDataRepresentation(forTypeIdentifier: type) { data, _ in
+                        completion.resume(returning: data)
+                    }
+                }
+                if let data {
+                    await preparePendingImage(data, id: id, for: conversationID)
+                } else {
+                    finishPendingImageFailure(id, for: conversationID)
+                }
+            }
+        }
     }
 }

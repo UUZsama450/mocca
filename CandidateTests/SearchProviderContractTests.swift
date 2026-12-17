@@ -60,6 +60,38 @@ final class SearchMockProtocol: URLProtocol, @unchecked Sendable {
         func fixture(_ text: String, status: Int = 200) {
             SearchMockProtocol.handler = { _ in (status, Data(text.utf8)) }
         }
+        let duck = SearchServiceConfiguration.defaultDuckDuckGo
+        fixture("""
+        <div class="result web-result">
+          <a class="result__a" href="https://example.com/a?x=1&amp;y=2">关于 <b>Mocca</b></a>
+          <a class="result__snippet"><b>支持</b>，但仅限测试版。</a>
+        </div>
+        <div class='web-result result'>
+          <a href="https://example.com/b" class='other result__a'>第二条</a>
+          <div class="result__snippet">关于 <b><span>Mocca</span></b> 的完整说明，
+              包括限制和解决方法。&amp; &#x4E2D;&#25991; 🎈</div>
+        </div>
+        <div class="result"><a class="result__a" href="https://example.com/c">超出条数</a></div>
+        """)
+        let highlighted = try await search(duck)["items"] as! [[String: Any]]
+        require(highlighted.count == 2, "DuckDuckGo limit")
+        require(highlighted[0]["text"] as? String == "支持，但仅限测试版。", "keep suffix after highlight")
+        require(highlighted[0]["title"] as? String == "关于 Mocca", "title with markup")
+        require(highlighted[0]["url"] as? String == "https://example.com/a?x=1&y=2", "href decoding")
+        require(highlighted[1]["text"] as? String == "关于 Mocca 的完整说明， 包括限制和解决方法。& 中文 🎈", "nested markup, Unicode and entities")
+        fixture("""
+        <div class="result"><a class="result__a" href="https://example.com/one">空摘要</a></div>
+        <div class="result"><a class="result__a" href="">第二条</a>
+          <span class="result__url">https://example.com/two</span>
+          <a class="result__snippet">普通摘要</a></div>
+        """)
+        let separate = try await search(duck)["items"] as! [[String: Any]]
+        require(separate.count == 2 && separate[0]["text"] as? String == "", "no borrowed snippet")
+        require(separate[1]["text"] as? String == "普通摘要" && separate[1]["url"] as? String == "https://example.com/two", "plain result and URL fallback")
+        fixture("<html><body>no results</body></html>")
+        let empty = try await search(duck)
+        require((empty["items"] as? [[String: Any]])?.isEmpty == true, "no results")
+
         let response = #"{"results":[{"title":"标题","url":"https://example.com/a","summary":"长摘要","snippet":"短摘要","content":"完整正文"}]}"#
         var deepseek = SearchServiceConfiguration(kind: .deepseek, apiKey: "synthetic-key")
         SearchMockProtocol.handler = { request in

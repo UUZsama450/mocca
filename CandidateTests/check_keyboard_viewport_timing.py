@@ -70,6 +70,32 @@ for name in [willChange, willShow] {
     }
 }
 
+let rounded = open.offsetBy(dx: 0, dy: -1.0 / 3)
+for name in [willChange, willShow] {
+    for (from, to) in [(rounded, rounded), (closed, open), (closed, rounded)] {
+        let clock = started()
+        let duration = clock.updateViewportTiming(from: event(name, from, to, 0, 2), mayDeferOpening: false,
+                                                  conversationID: conversation, scrollView: list)
+        check(duration == nil, "a duplicate would interrupt the input animation")
+        check(clock.animationDuration == 0.3833 && clock.animationCurve == 7, "a duplicate reset the list clock")
+    }
+}
+
+// A fixed bottom edge can leave one measured top edge one pixel away.
+let onePixelUp = CGRect(x: 0, y: open.minY - 1.0 / 3, width: 402, height: open.height + 1.0 / 3)
+let onePixelDown = CGRect(x: 0, y: open.minY + 1.0 / 3, width: 402, height: open.height - 1.0 / 3)
+for shifted in [onePixelUp, onePixelDown] {
+    for (from, to) in [(open, shifted), (shifted, open)] {
+        let clock = started()
+        for name in [willChange, willShow] {
+            let duration = clock.updateViewportTiming(from: event(name, from, to, 0, 0), mayDeferOpening: false,
+                                                      conversationID: conversation, scrollView: list)
+            check(duration == nil, "a stationary repeat rounded just one frame")
+            check(clock.animationDuration == 0.3833 && clock.animationCurve == 7, "lost deferred animation")
+        }
+    }
+}
+
 let paired = started()
 paired.updateViewportTiming(from: event(willShow, closed, open, 0.34, 5), mayDeferOpening: false,
                             conversationID: conversation, scrollView: list)
@@ -77,14 +103,27 @@ paired.updateViewportTiming(from: repeated, mayDeferOpening: false, conversation
 check(paired.animationDuration == 0.34 && paired.animationCurve == 5, "drag ended between opening callbacks")
 
 for (name, from, to, chat, view) in [
+    (willChange, onePixelUp, onePixelDown, conversation, list),
+    (willChange, open.offsetBy(dx: 1, dy: 0), open, conversation, list),
+    (willChange, wider, open, conversation, list),
+    (willChange, open.offsetBy(dx: 0, dy: 0.6), open.offsetBy(dx: 0, dy: 0.3), conversation, list),
+    (willShow, open.insetBy(dx: 0, dy: -1), open, conversation, list),
+    (willShow, onePixelUp, open, otherChat, list),
+    (willShow, open, onePixelDown, conversation, otherList),
+    (UIResponder.keyboardWillHideNotification, open, onePixelDown, conversation, list),
+    (willChange, taller, open, conversation, list),
+    (willChange, closed, open.offsetBy(dx: 0, dy: 1), conversation, list),
+    (willChange, closed, open.offsetBy(dx: 1, dy: 0), conversation, list),
+    (willChange, closed, open.insetBy(dx: 0, dy: -1), conversation, list),
     (willChange, open, taller, conversation, list), (willChange, taller, taller, conversation, list),
     (willChange, wider, wider, conversation, list), (UIResponder.keyboardWillHideNotification, open, closed, conversation, list),
     (UIResponder.keyboardWillHideNotification, open, open, conversation, list),
     (willShow, open, open, otherChat, list), (willShow, open, open, conversation, otherList)
 ] {
     let clock = started()
-    clock.updateViewportTiming(from: event(name, from, to, 0, 2), mayDeferOpening: false,
-                               conversationID: chat, scrollView: view)
+    let duration = clock.updateViewportTiming(from: event(name, from, to, 0, 2), mayDeferOpening: false,
+                                              conversationID: chat, scrollView: view)
+    check(duration == 0, "the input must receive an independent immediate update")
     check(clock.animationDuration == 0 && clock.animationCurve == 2, "an independent immediate change must take effect")
     clock.updateViewportTiming(from: opening, mayDeferOpening: true, conversationID: chat, scrollView: view)
     check(clock.animationDuration == 0.3833 && clock.animationCurve == 7, "a later opening must have its own timing")

@@ -1,55 +1,45 @@
 import Foundation
 import Security
 
-enum SecureStore {
+private enum SecureStore {
     private static let service = "com.uuzsama450.mocca.providers"
+    enum Failure: Error { case unavailable }
 
-    static func value(for account: String) -> String {
-        let query: [String: Any] = [
+    private static func query(_ account: String) -> [String: Any] {
+        [
             kSecClass as String: kSecClassGenericPassword,
             kSecAttrService as String: service,
-            kSecAttrAccount as String: account,
-            kSecReturnData as String: true,
-            kSecMatchLimit as String: kSecMatchLimitOne
+            kSecAttrAccount as String: account
         ]
+    }
+
+    static func read(_ account: String) throws -> Data? {
+        var request = query(account)
+        request[kSecReturnData as String] = true
+        request[kSecMatchLimit as String] = kSecMatchLimitOne
         var item: CFTypeRef?
-        guard SecItemCopyMatching(query as CFDictionary, &item) == errSecSuccess,
-              let data = item as? Data,
-              let value = String(data: data, encoding: .utf8) else {
-            return ""
-        }
-        return value
+        let status = SecItemCopyMatching(request as CFDictionary, &item)
+        if status == errSecItemNotFound { return nil }
+        guard status == errSecSuccess, let data = item as? Data else { throw Failure.unavailable }
+        return data
     }
 
-    static func set(_ value: String, for account: String) {
-        let baseQuery: [String: Any] = [
-            kSecClass as String: kSecClassGenericPassword,
-            kSecAttrService as String: service,
-            kSecAttrAccount as String: account
-        ]
-
-        if value.isEmpty {
-            SecItemDelete(baseQuery as CFDictionary)
-            return
+    static func write(_ data: Data?, for account: String, replacingExisting: Bool) throws {
+        var request = query(account)
+        let status: OSStatus
+        if let data {
+            if replacingExisting {
+                status = SecItemUpdate(request as CFDictionary, [kSecValueData as String: data] as CFDictionary)
+            } else {
+                request[kSecValueData as String] = data
+                request[kSecAttrAccessible as String] = kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly
+                status = SecItemAdd(request as CFDictionary, nil)
+            }
+        } else {
+            status = SecItemDelete(request as CFDictionary)
+            if status == errSecItemNotFound { return }
         }
-
-        let data = Data(value.utf8)
-        let update: [String: Any] = [kSecValueData as String: data]
-        if SecItemUpdate(baseQuery as CFDictionary, update as CFDictionary) == errSecItemNotFound {
-            var insert = baseQuery
-            insert[kSecValueData as String] = data
-            insert[kSecAttrAccessible as String] = kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly
-            SecItemAdd(insert as CFDictionary, nil)
-        }
-    }
-
-    static func remove(account: String) {
-        let query: [String: Any] = [
-            kSecClass as String: kSecClassGenericPassword,
-            kSecAttrService as String: service,
-            kSecAttrAccount as String: account
-        ]
-        SecItemDelete(query as CFDictionary)
+        guard status == errSecSuccess else { throw Failure.unavailable }
     }
 }
 
@@ -106,40 +96,48 @@ enum ProviderPersistence {
         UserDefaults.standard.set(value, forKey: firstRunModelSetupPresentedKey)
     }
 
-    static func loadProviders() -> [ProviderConfiguration] {
+    // Publish the pair together. A locked keychain is not an instruction to clear either value.
+    static func loadCredentials(into provider: inout ProviderConfiguration) -> Bool {
+        do {
+            let key = try SecureStore.read(provider.id.uuidString) ?? Data()
+            guard let value = String(data: key, encoding: .utf8) else { return false }
+            if let keys = try SecureStore.read(multiKeyAccount(for: provider.id)) {
+                provider.apiKeys = try JSONDecoder().decode([ProviderAPIKey].self, from: keys)
+            }
+            provider.apiKey = value
+            return true
+        } catch { return false }
+    }
+
+    static func loadProviders() -> (providers: [ProviderConfiguration], unavailable: Set<UUID>) {
         let storedData = UserDefaults.standard.data(forKey: providersKey)
         var providers = storedData.flatMap {
             try? JSONDecoder().decode([ProviderConfiguration].self, from: $0)
         } ?? []
+        var unavailable = Set<UUID>()
         for index in providers.indices {
-            providers[index].apiKey = SecureStore.value(for: providers[index].id.uuidString)
-            let rawKeys = SecureStore.value(for: multiKeyAccount(for: providers[index].id))
-            if let data = rawKeys.data(using: .utf8),
-               let hydrated = try? JSONDecoder().decode([ProviderAPIKey].self, from: data) {
-                providers[index].apiKeys = hydrated
+            if !loadCredentials(into: &providers[index]) {
+                unavailable.insert(providers[index].id)
             }
         }
-
         let seedVersion = UserDefaults.standard.integer(forKey: providerPresetSeedVersionKey)
-        if seedVersion < moccaINRetirementSeedVersion,
-           let retiredProvider = providers.first(where: isUntouchedMoccaINPreset) {
-            providers.removeAll(where: isUntouchedMoccaINPreset)
-            removeProvider(retiredProvider)
-            removeRetiredMoccaINReferences()
+        guard unavailable.isEmpty, storedData == nil || seedVersion < currentProviderPresetSeedVersion else {
+            return (providers, unavailable)
         }
-        if storedData == nil || seedVersion < currentProviderPresetSeedVersion {
-            providers = ProviderPreset.mergingMissing(into: providers)
-            saveProviders(providers)
-            UserDefaults.standard.set(currentProviderPresetSeedVersion, forKey: providerPresetSeedVersionKey)
-        }
-        return providers
+        let retiring = seedVersion < moccaINRetirementSeedVersion && providers.contains(where: isUntouchedMoccaINPreset)
+        let kept = retiring ? providers.filter { !isUntouchedMoccaINPreset($0) } : providers
+        let seeded = ProviderPreset.mergingMissing(into: kept)
+        guard saveProviders(seeded, replacing: providers) else { return (providers, unavailable) }
+        if retiring { removeRetiredMoccaINReferences() }
+        UserDefaults.standard.set(currentProviderPresetSeedVersion, forKey: providerPresetSeedVersionKey)
+        return (seeded, unavailable)
     }
 
-    static func restoreMissingPresets(in providers: [ProviderConfiguration]) -> [ProviderConfiguration] {
+    static func restoreMissingPresets(in providers: [ProviderConfiguration]) -> [ProviderConfiguration]? {
         let restored = ProviderPreset.mergingMissing(
             into: providers.filter { !isUntouchedMoccaINPreset($0) }
         )
-        saveProviders(restored)
+        guard saveProviders(restored, replacing: providers) else { return nil }
         UserDefaults.standard.set(currentProviderPresetSeedVersion, forKey: providerPresetSeedVersionKey)
         return restored
     }
@@ -200,32 +198,67 @@ enum ProviderPersistence {
         }
     }
 
-    @discardableResult
-    static func saveProviders(_ providers: [ProviderConfiguration]) -> Bool {
-        for provider in providers {
-            SecureStore.set(provider.apiKey, for: provider.id.uuidString)
-            let encodedKeys = (try? JSONEncoder().encode(provider.apiKeys))
-                .flatMap { String(data: $0, encoding: .utf8) } ?? ""
-            SecureStore.set(encodedKeys, for: multiKeyAccount(for: provider.id))
-        }
+    // Ordinary edits pass the last accepted list. Restore writes a complete snapshot
+    // and performs its own readback and checkpoint verification.
+    static func saveProviders(
+        _ providers: [ProviderConfiguration],
+        replacing previous: [ProviderConfiguration] = [],
+        onRollbackFailure: (UUID) -> Void = { _ in }
+    ) -> Bool {
         let sanitized = providers.map { provider in
             var copy = provider
             copy.apiKey = ""
-            copy.apiKeys = copy.apiKeys.map { entry in
-                var sanitizedEntry = entry
-                sanitizedEntry.key = ""
-                return sanitizedEntry
-            }
+            for index in copy.apiKeys.indices { copy.apiKeys[index].key = "" }
             return copy
         }
         guard let data = try? JSONEncoder().encode(sanitized) else { return false }
-        UserDefaults.standard.set(data, forKey: providersKey)
-        return UserDefaults.standard.data(forKey: providersKey) == data
-    }
+        // Finish reading before the first mutation, so a failed read needs no rollback.
+        var changes: [(id: UUID, account: String, prior: Data?, value: Data?)] = []
+        var written = 0
+        func stage(_ id: UUID, multi: Bool = false, value: Data?) throws {
+            let account = multi ? multiKeyAccount(for: id) : id.uuidString
+            let prior = try SecureStore.read(account)
+            if prior != value { changes.append((id, account, prior, value)) }
+        }
 
-    static func removeProvider(_ provider: ProviderConfiguration) {
-        SecureStore.remove(account: provider.id.uuidString)
-        SecureStore.remove(account: multiKeyAccount(for: provider.id))
+        do {
+            var remaining = Dictionary(previous.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
+            for provider in providers {
+                let old = remaining.removeValue(forKey: provider.id)
+                if old?.apiKey != provider.apiKey {
+                    try stage(provider.id, value: provider.apiKey.isEmpty ? nil : Data(provider.apiKey.utf8))
+                }
+                if old?.apiKeys != provider.apiKeys {
+                    try stage(provider.id, multi: true, value: JSONEncoder().encode(provider.apiKeys))
+                }
+            }
+            for id in remaining.keys {
+                try stage(id, value: nil)
+                try stage(id, multi: true, value: nil)
+            }
+            for entry in changes {
+                try SecureStore.write(entry.value, for: entry.account, replacingExisting: entry.prior != nil)
+                written += 1
+            }
+            let defaults = UserDefaults.standard
+            let original = defaults.data(forKey: providersKey)
+            defaults.set(data, forKey: providersKey)
+            guard defaults.data(forKey: providersKey) == data else {
+                defaults.set(original, forKey: providersKey)
+                throw SecureStore.Failure.unavailable
+            }
+            return true
+        } catch {
+            // No persistent shadow copy of secrets. Undo only successful changes in this save.
+            for entry in changes.prefix(written).reversed() {
+                do {
+                    try SecureStore.write(entry.prior, for: entry.account, replacingExisting: entry.value != nil)
+                } catch {
+                    onRollbackFailure(entry.id)
+                }
+            }
+            return false
+        }
     }
 
     static func loadSelection() -> ModelSelection? {
@@ -296,6 +329,10 @@ enum ChatBubbleStyle: String, Codable, CaseIterable, Identifiable, Sendable {
         case .outline: "描边"
         case .glossy: "亮面"
         }
+    }
+
+    func usesWideTextLayout(opacity: Double) -> Bool {
+        self == .defaultStyle && opacity <= 0.14
     }
 
     static var bubbleCases: [ChatBubbleStyle] {
@@ -461,6 +498,7 @@ enum AssistantMessageInlineAction: String, Codable, CaseIterable, Identifiable, 
     case speech
     case branch
     case edit
+    case selectMessages
     case more
 
     static let defaultOrder: [Self] = [
@@ -470,10 +508,11 @@ enum AssistantMessageInlineAction: String, Codable, CaseIterable, Identifiable, 
         .speech,
         .branch,
         .reaction,
+        .selectMessages,
         .more
     ]
 
-    static let defaultHidden: Set<Self> = [.branch, .reaction]
+    static let defaultHidden: Set<Self> = [.branch, .reaction, .selectMessages]
 
     var id: String { rawValue }
 
@@ -485,6 +524,7 @@ enum AssistantMessageInlineAction: String, Codable, CaseIterable, Identifiable, 
         case .speech: "朗读"
         case .branch: "创建分支"
         case .edit: "编辑"
+        case .selectMessages: "选择消息"
         case .more: "更多"
         }
     }
@@ -497,6 +537,7 @@ enum AssistantMessageInlineAction: String, Codable, CaseIterable, Identifiable, 
         case .speech: "speaker.wave.2"
         case .branch: "arrow.triangle.branch"
         case .edit: "pencil"
+        case .selectMessages: "checkmark.circle"
         case .more: "ellipsis"
         }
     }
@@ -521,6 +562,7 @@ enum AssistantMessageMoreAction: String, Codable, CaseIterable, Identifiable, Ha
     case branch
     case edit
     case regenerate
+    case selectMessages
     case delete
 
     static let defaultOrder: [Self] = [
@@ -530,6 +572,7 @@ enum AssistantMessageMoreAction: String, Codable, CaseIterable, Identifiable, Ha
         .branch,
         .edit,
         .regenerate,
+        .selectMessages,
         .delete
     ]
 
@@ -545,6 +588,7 @@ enum AssistantMessageMoreAction: String, Codable, CaseIterable, Identifiable, Ha
         case .branch: "创建对话分支"
         case .edit: "编辑"
         case .regenerate: "重新生成"
+        case .selectMessages: "选择消息"
         case .delete: "删除"
         }
     }
@@ -557,6 +601,7 @@ enum AssistantMessageMoreAction: String, Codable, CaseIterable, Identifiable, Ha
         case .branch: "arrow.triangle.branch"
         case .edit: "pencil"
         case .regenerate: "arrow.clockwise"
+        case .selectMessages: "checkmark.circle"
         case .delete: "trash"
         }
     }
@@ -660,6 +705,7 @@ struct UserPreferences: Codable, Hashable, Sendable {
     var summaryModelSelection: ModelSelection?
     var suggestionModelSelection: ModelSelection?
     var compressionModelSelection: ModelSelection?
+    var compressionRetention = CompressionRetention()
     var readsRepliesFromStart = false
     var autoScrollEnabled: Bool
     var autoScrollIdleSeconds: Int
@@ -713,6 +759,7 @@ struct UserPreferences: Codable, Hashable, Sendable {
     var enableUserMarkdown: Bool
     var enableReasoningMarkdown: Bool
     var enableAssistantMarkdown: Bool
+    var aiTextColorsEnabled: Bool
     var htmlRunnerEnabled: Bool
     var htmlRunnerAllowCurrentChat: Bool
     var autoCollapseCodeBlock: Bool
@@ -851,6 +898,7 @@ struct UserPreferences: Codable, Hashable, Sendable {
         enableUserMarkdown: Bool = true,
         enableReasoningMarkdown: Bool = true,
         enableAssistantMarkdown: Bool = true,
+        aiTextColorsEnabled: Bool = false,
         htmlRunnerEnabled: Bool = true,
         htmlRunnerAllowCurrentChat: Bool = false,
         autoCollapseCodeBlock: Bool = false,
@@ -992,6 +1040,7 @@ struct UserPreferences: Codable, Hashable, Sendable {
         self.enableUserMarkdown = enableUserMarkdown
         self.enableReasoningMarkdown = enableReasoningMarkdown
         self.enableAssistantMarkdown = enableAssistantMarkdown
+        self.aiTextColorsEnabled = aiTextColorsEnabled
         self.htmlRunnerEnabled = htmlRunnerEnabled
         self.htmlRunnerAllowCurrentChat = htmlRunnerAllowCurrentChat
         self.autoCollapseCodeBlock = autoCollapseCodeBlock
@@ -1091,6 +1140,8 @@ struct UserPreferences: Codable, Hashable, Sendable {
         summaryModelSelection = try container.decodeIfPresent(ModelSelection.self, forKey: .summaryModelSelection)
         suggestionModelSelection = try container.decodeIfPresent(ModelSelection.self, forKey: .suggestionModelSelection)
         compressionModelSelection = try container.decodeIfPresent(ModelSelection.self, forKey: .compressionModelSelection)
+        compressionRetention = (try? container.decode(CompressionRetention.self, forKey: .compressionRetention)) ?? CompressionRetention()
+        compressionRetention.manualCount = max(0, compressionRetention.manualCount)
         readsRepliesFromStart = try container.decodeIfPresent(Bool.self, forKey: .readsRepliesFromStart) ?? false
         autoScrollEnabled = true
         let idleSeconds = try container.decodeIfPresent(Int.self, forKey: .autoScrollIdleSeconds) ?? 8
@@ -1203,6 +1254,11 @@ struct UserPreferences: Codable, Hashable, Sendable {
         if !decodedAssistantMessageActionOrder.contains(.edit) {
             decodedHiddenAssistantMessageActions.insert(.edit)
         }
+        // Upgrades keep the visible footer unchanged. The menu entry is on by default.
+        if !container.contains(.assistantMessageActionOrder)
+            || !decodedAssistantMessageActionOrder.contains(.selectMessages) {
+            decodedHiddenAssistantMessageActions.insert(.selectMessages)
+        }
         hiddenAssistantMessageActions = decodedHiddenAssistantMessageActions
         hiddenAssistantMessageActions.formIntersection(AssistantMessageInlineAction.allCases)
         let decodedAssistantMessageMoreActionOrder = try container.decodeIfPresent(
@@ -1242,6 +1298,7 @@ struct UserPreferences: Codable, Hashable, Sendable {
         enableUserMarkdown = try container.decodeIfPresent(Bool.self, forKey: .enableUserMarkdown) ?? true
         enableReasoningMarkdown = try container.decodeIfPresent(Bool.self, forKey: .enableReasoningMarkdown) ?? true
         enableAssistantMarkdown = try container.decodeIfPresent(Bool.self, forKey: .enableAssistantMarkdown) ?? true
+        aiTextColorsEnabled = try container.decodeIfPresent(Bool.self, forKey: .aiTextColorsEnabled) ?? false
         htmlRunnerEnabled = try container.decodeIfPresent(Bool.self, forKey: .htmlRunnerEnabled) ?? true
         htmlRunnerAllowCurrentChat = try container.decodeIfPresent(Bool.self, forKey: .htmlRunnerAllowCurrentChat) ?? false
         autoCollapseCodeBlock = try container.decodeIfPresent(Bool.self, forKey: .autoCollapseCodeBlock) ?? false
@@ -1414,7 +1471,7 @@ enum AppPreferences {
     static func loadPreferences(isNewInstallation: Bool = false) -> UserPreferences {
         let storedData = UserDefaults.standard.data(forKey: preferencesKey)
         let usesFreshDefaults = isNewInstallation && storedData == nil
-        let storedPreferences: UserPreferences
+        var storedPreferences: UserPreferences
         if let data = storedData,
            let decoded = try? JSONDecoder().decode(UserPreferences.self, from: data) {
             storedPreferences = decoded
@@ -1423,9 +1480,11 @@ enum AppPreferences {
             // Existing settings, legacy backups and missing legacy preferences
             // retain their previous animation and message-navigation behavior.
             storedPreferences = UserPreferences(
+                useLiquidGlassComposer: usesFreshDefaults,
                 composerHeightAnimationEnabled: !usesFreshDefaults,
                 mobileMessageNavButtonsMode: usesFreshDefaults ? .simple : .scroll
             )
+            storedPreferences.readsRepliesFromStart = usesFreshDefaults
         }
 
         if usesFreshDefaults, let data = try? JSONEncoder().encode(storedPreferences) {

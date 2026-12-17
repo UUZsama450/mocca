@@ -37,6 +37,27 @@ enum MarkdownDocumentParser {
         parse(DocumentSource(source), stream: nil)
     }
 
+    /// The file reader lays out visible sections lazily. Keep every top-level
+    /// container intact and give each section its own source for TextKit caches.
+    struct FileSection: Sendable {
+        let source: String
+        let blocks: [MarkdownRenderBlock]
+    }
+
+    static func fileSections(in source: String) -> [FileSection]? {
+        let input = DocumentSource(source)
+        var cuts = [(byte: 0, block: 0)]
+        guard let blocks = parse(input, stream: nil, sectionBreak: { byte, block in
+            cuts.append((byte, block))
+        }), !blocks.isEmpty else { return nil }
+        if cuts.count == 1 { return [FileSection(source: source, blocks: blocks)] }
+        cuts.append((input.bytes.count, blocks.count))
+        return zip(cuts, cuts.dropFirst()).map { start, end in
+            FileSection(source: input.text(start.byte..<end.byte),
+                        blocks: Array(blocks[start.block..<end.block]))
+        }
+    }
+
     // Store one unstyled snapshot per active reply. A transient emphasis preview
     // is applied to a copy by the view and cannot reach the next update.
     final class Stream {
@@ -74,7 +95,8 @@ enum MarkdownDocumentParser {
         let prose: Range<Int>?
     }
 
-    private static func parse(_ original: DocumentSource, stream: Stream?) -> [MarkdownRenderBlock]? {
+    private static func parse(_ original: DocumentSource, stream: Stream?,
+                              sectionBreak: ((Int, Int) -> Void)? = nil) -> [MarkdownRenderBlock]? {
         let mark = stream?.boundary
         var input = original
         input.firstLine = mark?.line ?? 0
@@ -241,9 +263,22 @@ enum MarkdownDocumentParser {
             prose = (prose?.lowerBound ?? lo)..<(hi + 1)
         }
 
+        var sectionStart = 0, firstBlock = 0
         for node in document.children {
             guard let range = input.bounds(node), covered <= range.lowerBound else { return nil }
             preserveGap(to: range.lowerBound)
+            if let sectionBreak,
+               range.lowerBound - sectionStart >= 8_192 || blocks.count - firstBlock >= 12 {
+                guard !Task.isCancelled else { return nil }
+                flushProse()
+                if blocks.count > firstBlock, let line = node.range?.lowerBound.line,
+                   input.lineStarts[line - 1] >= covered {
+                    // Include any leading indentation in the next raw row.
+                    sectionStart = input.lineStarts[line - 1]
+                    firstBlock = blocks.count
+                    sectionBreak(sectionStart, firstBlock)
+                }
+            }
             covered = range.upperBound
             // Split only before a top-level node confirmed by swift-markdown,
             // after a blank line and with the opening line already complete.

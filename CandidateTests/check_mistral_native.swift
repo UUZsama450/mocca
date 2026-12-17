@@ -114,11 +114,13 @@ final class NativeFixtureProtocol: URLProtocol {
             return String(n * 2)
         }) : AIChatService.streamReply(provider: config, modelID: "mistral-small-latest", messages: history, options: opts)
         var row: [String: Any] = ["case": label]
+        var search: NativeSearchSummary?
         var text = "", reasoning = "", calls = 0, images = 0, files = 0, usage = 0
         do {
             for try await event in stream {
                 switch event {
                 case .text(let value): text += value
+                case .nativeSearch(let summary): search = summary
                 case .reasoning(let value): reasoning += value
                 case .toolCalls(let value): calls += value.count
                 case .generatedFile(let file):
@@ -130,6 +132,13 @@ final class NativeFixtureProtocol: URLProtocol {
             }
         } catch { row["error"] = error.localizedDescription }
         row.merge(["text": text, "reasoningChars": reasoning.count, "calls": calls, "images": images, "files": files, "usageEvents": usage]) { _, new in new }
+        let sources = search?.sources ?? []
+        let references = sources.filter { $0.isCitation && NativeSearchSource.destination($0.url) != nil }
+        row["referenceCount"] = references.count
+        row["hasReference"] = !references.isEmpty || text.contains("https://")
+        row["preservedTestReference"] = sources.contains {
+            $0.url == "https://example.org/a" && $0.isCitation && $0.referenceIDs.contains("qaRef")
+        }
         rows.append(row)
         print("\(label): \(row["error"] ?? "OK") text=\(text.prefix(100)) calls=\(calls) images=\(images)")
         return row
@@ -162,13 +171,16 @@ final class NativeFixtureProtocol: URLProtocol {
             let row = await run("replay-\(name)", config: provider("replay-\(name)", code: name == "code" || name == "files"))
             check(row["error"] == nil && !(row["text"] as? String ?? "").isEmpty, "real \(name) SSE parses")
             check(row["usageEvents"] as? Int == 1, "\(name) usage")
-            if name == "search" || name == "premium" { check((row["text"] as? String)?.contains("](<https://") == true, "\(name) clickable citation") }
+            if name == "search" || name == "premium" {
+                check((row["referenceCount"] as? Int ?? 0) > 0, "\(name) has structured web citations")
+                check((row["text"] as? String)?.contains("](<https://") == false, "\(name) generated titles kept out of text")
+            }
             if name == "files" { check(row["images"] as? Int == 1, "generated image delivered once") }
         }
         check(NativeFixtureProtocol.captured.filter { ($0["url"] as? String)?.hasPrefix("https://files.example") == true }.allSatisfy { $0["hasAuthorization"] as? Bool == false }, "signed file download has no API key")
         let mixed = await run("mixed", config: provider("mixed"), tools: true)
         check(mixed["error"] == nil && mixed["calls"] as? Int == 1 && (mixed["text"] as? String)?.contains("42") == true, "server search plus app function round trip")
-        check((mixed["text"] as? String)?.contains("[qaRef]") == false && (mixed["text"] as? String)?.contains("[found](<https://example.org/a>)") == true, "fragmented source IDs resolve across local tool rounds")
+        check(mixed["text"] as? String == "42 [qaRef]" && mixed["preservedTestReference"] as? Bool == true, "fragmented source IDs resolve across local tool rounds")
         check(mixed["reasoningChars"] as? Int == 5, "thinking content preserved once")
         let replay = NativeFixtureProtocol.captured.last?["body"] as? [String: Any] ?? [:]
         let inputs = replay["inputs"] as? [[String: Any]] ?? []
@@ -210,7 +222,7 @@ final class NativeFixtureProtocol: URLProtocol {
             let premiumOnly = CommandLine.arguments.contains("premium-only")
             for premium in premiumOnly ? [true] : [false, true] {
                 let row = await run(premium ? "recorded-premium" : "recorded-search", config: liveProvider(premium: premium), prompt: premium ? "Search the web for one science news article published this week. Use your available search tool and return the article title and its source URL in one sentence." : "Search the web for Python's official downloads page. Reply with its URL and a citation.")
-                check(row["error"] == nil && (row["text"] as? String)?.contains("https://") == true, "recorded search result premium=\(premium)")
+                check(row["error"] == nil && row["hasReference"] as? Bool == true, "recorded search result premium=\(premium)")
             }
             if premiumOnly { return }
             let file = await run("recorded-code-files", config: liveProvider(code: true), prompt: "Use code_interpreter to calculate 17*23 and create a 16 by 16 solid red PNG with Pillow and a tiny CSV containing x,y and 1,2. Return both files for download and the numeric result in one sentence.", search: false)
@@ -228,7 +240,7 @@ final class NativeFixtureProtocol: URLProtocol {
             check(tool["error"] == nil && tool["calls"] as? Int == 1 && (tool["text"] as? String)?.contains("42") == true, "explicit app function continuation")
             for premium in [false, true] {
                 let row = await run(premium ? "explicit-premium-search" : "explicit-search", config: liveProvider(premium: premium), prompt: premium ? "Use web_search_premium to find one recent science news article. Reply with its title and source URL in one sentence." : "Use web_search to find Python's official downloads page. Reply with its URL and a citation.")
-                check(row["error"] == nil && (row["text"] as? String)?.contains("https://") == true, "explicit search citation premium=\(premium)")
+                check(row["error"] == nil && row["hasReference"] as? Bool == true, "explicit search citation premium=\(premium)")
             }
             let code = await run("explicit-code", config: liveProvider(code: true), prompt: "Use code_interpreter to calculate 17*23. Reply only with the result.", search: false)
             check(code["error"] == nil && (code["text"] as? String)?.contains("391") == true, "explicit code-only")
@@ -262,7 +274,7 @@ final class NativeFixtureProtocol: URLProtocol {
                     ? "First use code_interpreter to calculate 17*23, then call double with n=21 exactly once. Return both numbers."
                     : "First use web_search to find Python's official downloads page. Then call double with n=21 exactly once. Reply with the number and cite the page.", tools: true, search: !code)
                 check(row["error"] == nil && row["calls"] as? Int == 1 && (row["text"] as? String)?.contains("42") == true, "official mixed roundtrip code=\(code)")
-                check((row["text"] as? String)?.contains(code ? "391" : "https://") == true, "server tool result retained code=\(code)")
+                check(code ? (row["text"] as? String)?.contains("391") == true : row["hasReference"] as? Bool == true, "server tool result retained code=\(code)")
             }
             let files = await run("official-generated-files", config: liveProvider(code: true), prompt: "Use code_interpreter with Pillow to create a 16x16 solid red PNG image and a tiny CSV containing x,y and 1,2. Return both files.", search: false)
             check(files["error"] == nil && files["images"] as? Int == 1 && files["files"] as? Int == 1, "official files downloaded")
@@ -274,12 +286,12 @@ final class NativeFixtureProtocol: URLProtocol {
         check(tool["error"] == nil && tool["calls"] as? Int == 1 && (tool["text"] as? String)?.contains("42") == true, "official chat function roundtrip")
         for premium in [false, true] {
             let row = await run(premium ? "official-premium-search" : "official-search", config: liveProvider(premium: premium), prompt: premium ? "Use web_search_premium once to find one science news article. Reply in one short sentence citing its source." : "Use web_search once to find the official Python downloads page. Reply in one short sentence citing the source.")
-            check(row["error"] == nil && (row["text"] as? String)?.contains("https://") == true, "official search citation premium=\(premium)")
+            check(row["error"] == nil && row["hasReference"] as? Bool == true, "official search citation premium=\(premium)")
         }
         let code = await run("official-code", config: liveProvider(code: true), prompt: "Use code_interpreter to calculate 17*23. Return just the number.", search: false)
         check(code["error"] == nil && (code["text"] as? String)?.contains("391") == true, "official code result")
         let mixed = await run("official-search-with-function", config: liveProvider(), prompt: "First use web_search to find Python's official downloads page. Then call double with n=21 once. Reply with the number and a citation for the page.", tools: true)
-        check(mixed["error"] == nil && mixed["calls"] as? Int == 1 && (mixed["text"] as? String)?.contains("42") == true && (mixed["text"] as? String)?.contains("](<https://") == true, "official mixed search/function replay")
+        check(mixed["error"] == nil && mixed["calls"] as? Int == 1 && (mixed["text"] as? String)?.contains("42") == true && mixed["hasReference"] as? Bool == true, "official mixed search/function replay")
         let followup = await run("official-history", config: liveProvider(), prompt: "", messages: [.init(role: "user", content: "Remember the synthetic token MOCCA_8451."), .init(role: "assistant", content: "Remembered MOCCA_8451."), .init(role: "user", content: "What was the token? Reply with only that token; no search needed.")])
         check(followup["error"] == nil && (followup["text"] as? String)?.contains("MOCCA_8451") == true, "local multi-turn history")
     }

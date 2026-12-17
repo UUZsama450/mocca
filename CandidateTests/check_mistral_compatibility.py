@@ -64,7 +64,7 @@ enum ExternalImageGenerationService {
 }
 '''
     (args.output / 'Support.swift').write_text(support)
-    files = [ROOT / 'Mocca/ProviderModels.swift', ROOT / 'Mocca/OpenAIRequestPolicy.swift', ROOT / 'Mocca/MistralProtocol.swift', ROOT / 'Mocca/ImageGenerationProtocol.swift', ROOT / 'Mocca/MarkdownLiteralRanges.swift', args.output / 'Service.swift',
+    files = [ROOT / 'Mocca/ProviderModels.swift', ROOT / 'Mocca/OpenAIRequestPolicy.swift', ROOT / 'Mocca/MistralProtocol.swift', ROOT / 'Mocca/NativeWebSearch.swift', ROOT / 'Mocca/ImageGenerationProtocol.swift', ROOT / 'Mocca/MarkdownLiteralRanges.swift', args.output / 'Service.swift',
              args.output / 'Support.swift', args.harness or Path(__file__).with_suffix('.swift')]
     build = subprocess.run(['xcrun', 'swiftc', '-swift-version', '5', '-parse-as-library',
                             *map(str, files), '-o', str(args.output / 'runner')],

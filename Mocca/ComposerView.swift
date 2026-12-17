@@ -154,6 +154,7 @@ private struct ComposerKeyboardGap: UIViewRepresentable {
 
 struct ComposerView: View {
     let inputHeight: ComposerInputHeightAccess
+    let onEditorFocus: (ComposerInputTextView) -> Void
     var onInputHeightChange: (CGFloat) -> Void = { _ in }
     var onShellHeightChange: (CGFloat) -> Void = { _ in }
     var onMeasuredHeight: (ComposerShellMeasurement, Bool) -> Void = { _, _ in }
@@ -177,7 +178,14 @@ struct ComposerView: View {
     private let controlVisualHeight: CGFloat = 38
     private let leadingControlsVerticalOffset: CGFloat = 3
 
-    // Observe contact on the surfaces that focus the editor. UIKit handles text selection.
+    private var usesNativeGlass: Bool {
+        if #available(iOS 26.0, *) {
+            return model.preferences.useLiquidGlassComposer
+        }
+        return false
+    }
+
+    // Observe only focus areas so UIKit can keep handling text selection.
     private var inputPress: some Gesture {
         LongPressGesture(minimumDuration: .infinity)
             .updating($isPressingInput) { pressing, state, _ in state = pressing }
@@ -190,7 +198,9 @@ struct ComposerView: View {
     private var promptPlaceholder: String {
         let custom = model.preferences.chatInputPlaceholder.trimmingCharacters(in: .whitespacesAndNewlines)
         if !custom.isEmpty { return custom }
-        return model.selectedConversationIsGroupChat ? L10n.lookup("给群聊发消息") : L10n.format("给 %@发消息", [String(describing: model.currentAssistant.name)])
+        return model.selectedConversationIsGroupChat
+            ? L10n.lookup("给群聊发消息")
+            : L10n.assistantPrompt("给%@发消息", name: model.currentAssistant.name)
     }
 
     private var composerBackgroundOpacity: Double {
@@ -221,289 +231,293 @@ struct ComposerView: View {
         let conversationID = model.selectedConversationID
         let inputRevision = inputResetID
         let inputIdentity = ComposerInputIdentity(conversationID: conversationID, resetRevision: inputRevision)
-        let showsInputPress = isPressingInput || pressedLegacyEditor == inputIdentity
+        let tracksPress = !usesNativeGlass || reduceMotion
+        let focusPress = tracksPress ? inputPress : nil
+        let showsInputPress = tracksPress && (isPressingInput || pressedLegacyEditor == inputIdentity)
         let pressScale: CGFloat = showsInputPress && !reduceMotion ? 1.018 : 1
         let pressAnimation: Animation = showsInputPress ? .easeOut(duration: 0.10) : .spring(duration: 0.22, bounce: 0.08)
         let wholeComposerScale: CGFloat = if #available(iOS 18.0, *) { pressScale } else { 1 }
-        let showsAttachments = !model.pendingAttachmentItems.isEmpty
         let shellShape = RoundedRectangle(cornerRadius: 30, style: .continuous)
         let editorFont = AppFontStore.uiFont(
             postScriptName: model.preferences.appFontPostScriptName,
             size: 18 * CGFloat(model.preferences.chatFontScale)
         )
         let targetHeight = inputHeight.get().flatMap { $0.identity == inputIdentity ? $0.height : nil }
-        let draftBinding = Binding(
-            get: {
-                model.composerDraftText(for: conversationID)
-            },
-            set: { value in
-                // Ignore only callbacks from an input control that was already
-                // replaced after a successful send. During a conversation
-                // switch, the retiring field still writes to its original
-                // conversation instead of contaminating the newly selected one.
-                guard inputRevision == inputResetID else { return }
-                model.setComposerDraftText(value, for: conversationID)
-            }
-        )
-
-        VStack(spacing: 8) {
-            PendingAttachmentsStrip()
-
-            let pendingCount = model.pendingUserBatch(for: conversationID).count
-            if pendingCount > 0 {
-                HStack(spacing: 10) {
-                    Text(L10n.format("%@ 条待发送", [String(pendingCount)]))
-                    Text(L10n.lookup(model.userBatchSendTokens[conversationID] == nil
-                        ? "已暂停" : (model.selectedConversationIsStreaming ? "等待本轮回复结束" : "等待合并发送")))
-                        .foregroundStyle(.secondary)
-                    Spacer(minLength: 0)
-                    if model.userBatchSendTokens[conversationID] != nil {
-                        Button(L10n.lookup("暂停")) { model.pauseUserBatch(for: conversationID) }
-                            .accessibilityIdentifier("batchSend.pause")
-                    }
-                    Button(L10n.lookup("立即发送")) { model.sendUserBatchNow(for: conversationID) }
-                        .disabled(model.selectedConversationIsStreaming)
-                        .accessibilityIdentifier("batchSend.now")
-                }
-                .font(.caption)
-                .buttonStyle(.plain)
-            }
-
-            if model.selectedConversationIsGroupChat,
-               let conversationID = model.selectedConversation?.id {
-                GroupReplyControl(
-                    conversationID: conversationID,
-                    isExpanded: $isGroupReplyControlExpanded,
-                    onHeightChange: { delta in
-                        guard conversationID == model.selectedConversationID else { return }
-                        onShellHeightChange(delta)
-                    }
-                )
-            }
-
-            let editor = ComposerNativeTextInput(
-                text: draftBinding,
-                isFocused: Binding(
-                    get: { isFocused },
-                    set: { focused in
-                        guard conversationID == model.selectedConversationID,
-                              inputRevision == inputResetID else { return }
-                        isFocused = focused
-                    }
-                ),
-                placeholder: promptPlaceholder,
-                selectionColor: model.themeTextSelectionUIColor,
-                enterToSend: model.preferences.enterToSendOnMobile,
-                identity: inputIdentity,
-                onSubmit: { submitDraft(for: conversationID) },
-                onLongPaste: receiveLongPaste,
-                editorFont: editorFont,
-                onMeasuredHeight: { height in
-                    updateInputHeight(height, identity: inputIdentity)
+        let shell = ComposerContents {
+            let draftBinding = Binding(
+                get: {
+                    model.composerDraftText(for: conversationID)
                 },
-                currentText: { model.composerDraftText(for: conversationID) },
-                sendSource: sendSource,
-                onLegacyPressChange: { pressed in
-                    if pressed {
-                        pressedLegacyEditor = inputIdentity
-                    } else if pressedLegacyEditor == inputIdentity {
-                        pressedLegacyEditor = nil
-                    }
+                set: { value in
+                    // Ignore only callbacks from an input control that was already
+                    // replaced after a successful send. During a conversation
+                    // switch, the retiring field still writes to its original
+                    // conversation instead of contaminating the newly selected one.
+                    guard inputRevision == inputResetID else { return }
+                    model.setComposerDraftText(value, for: conversationID)
                 }
             )
-                .id(inputIdentity)
-                // Shell controls may animate independently. Their geometry
-                // must not refresh UIKit text traits or marked-text layout.
-                .environment(\.composerHeightPresentation, nil)
-                .frame(height: targetHeight, alignment: .top)
-                .clipped()
-                .frame(maxWidth: .infinity, alignment: .leading)
-                // Use the shell's existing inset without changing text wrapping.
-                .offset(x: 4)
-                // Share the existing padding above and below the editor so
-                // text and caret sit lower without moving the toolbar.
-                .padding(.vertical, inputFocusExpansion / 2)
 
-            // Extend the focus target into the existing gap above the toolbar.
-            let focusPadding = Color.clear
-                .padding(.bottom, -8)
-                .contentShape(Rectangle())
-                .onTapGesture { requestInputFocus(inputIdentity) }
-            if #available(iOS 18.0, *) {
-                editor.background(focusPadding).simultaneousGesture(inputPress)
-            } else {
-                editor.background(focusPadding.simultaneousGesture(inputPress))
-            }
+            VStack(spacing: 8) {
+                PendingAttachmentsStrip()
 
-            HStack(spacing: showsNamedModelEntry ? 6 : 10) {
-                HStack(spacing: 4) {
-                    Button {
-                        presentBottomToolsAfterDismissingKeyboard()
-                    } label: {
-                        Image(systemName: "plus")
-                            .font(.system(size: 19, weight: .medium))
-                            .frame(width: controlVisualHeight, height: controlVisualHeight)
-                            .contentShape(Rectangle())
+                let pendingCount = model.pendingUserBatch(for: conversationID).count
+                if pendingCount > 0 {
+                    HStack(spacing: 10) {
+                        Text(L10n.format("%@ 条待发送", [String(pendingCount)]))
+                        Text(L10n.lookup(model.userBatchSendTokens[conversationID] == nil
+                            ? "已暂停" : (model.selectedConversationIsStreaming ? "等待本轮回复结束" : "等待合并发送")))
+                            .foregroundStyle(.secondary)
+                        Spacer(minLength: 0)
+                        if model.userBatchSendTokens[conversationID] != nil {
+                            Button(L10n.lookup("暂停")) { model.pauseUserBatch(for: conversationID) }
+                                .accessibilityIdentifier("batchSend.pause")
+                        }
+                        Button(L10n.lookup("立即发送")) { model.sendUserBatchNow(for: conversationID) }
+                            .disabled(model.selectedConversationIsStreaming)
+                            .accessibilityIdentifier("batchSend.now")
                     }
+                    .font(.caption)
                     .buttonStyle(.plain)
-                    .accessibilityLabel(L10n.lookup("打开工具菜单"))
                 }
-                .overlay(alignment: .top) {
-                    // The strip ends at the lowered tool button's top edge.
-                    Color.clear
-                        .frame(height: leadingControlsVerticalOffset)
-                        .contentShape(Rectangle())
-                        .onTapGesture { requestInputFocus(inputIdentity) }
-                        .simultaneousGesture(inputPress)
-                        .accessibilityHidden(true)
-                        .offset(y: -leadingControlsVerticalOffset)
-                }
-                .offset(x: -3, y: leadingControlsVerticalOffset)
 
-                // The newly freed toolbar space focuses the editor. This is a
-                // sibling of the buttons, so their hit regions stay separate.
-                Color.clear
-                    .frame(maxWidth: .infinity)
-                    .frame(height: controlVisualHeight)
+                if model.selectedConversationIsGroupChat,
+                   let conversationID = model.selectedConversation?.id {
+                    GroupReplyControl(
+                        conversationID: conversationID,
+                        isExpanded: $isGroupReplyControlExpanded,
+                        onHeightChange: { delta in
+                            guard conversationID == model.selectedConversationID else { return }
+                            onShellHeightChange(delta)
+                        }
+                    )
+                }
+
+                let editor = ComposerNativeTextInput(
+                    text: draftBinding,
+                    onFocusChange: { focused in
+                        guard conversationID == model.selectedConversationID,
+                              inputRevision == inputResetID else { return }
+                        // A rapid dismissal can leave no first responder by the time
+                        // the keyboard notification reaches the outer layout.
+                        if focused, usesNativeGlass, let input = sendSource.input,
+                           input.identity == inputIdentity, !input.isRetired {
+                            onEditorFocus(input)
+                        }
+                        isFocused = focused
+                    },
+                    placeholder: promptPlaceholder,
+                    selectionColor: model.themeTextSelectionUIColor,
+                    enterToSend: model.preferences.enterToSendOnMobile,
+                    identity: inputIdentity,
+                    onSubmit: { submitDraft(for: conversationID) },
+                    onLongPaste: receiveLongPaste,
+                    onPasteImages: { providers in
+                        guard conversationID == model.selectedConversationID, inputRevision == inputResetID else { return }
+                        model.addPastedImages(providers, for: conversationID)
+                    },
+                    editorFont: editorFont,
+                    onMeasuredHeight: { height in
+                        updateInputHeight(height, identity: inputIdentity)
+                    },
+                    currentText: { model.composerDraftText(for: conversationID) },
+                    sendSource: sendSource,
+                    onLegacyPressChange: { pressed in
+                        if pressed {
+                            pressedLegacyEditor = inputIdentity
+                        } else if pressedLegacyEditor == inputIdentity {
+                            pressedLegacyEditor = nil
+                        }
+                    }
+                )
+                    .id(inputIdentity)
+                    // Shell controls may animate independently. Their geometry
+                    // must not refresh UIKit text traits or marked-text layout.
+                    .environment(\.composerHeightPresentation, nil)
+                    .frame(height: targetHeight, alignment: .top)
+                    .clipped()
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    // Use the shell's existing inset without changing text wrapping.
+                    .offset(x: 4)
+                    // Share the existing padding above and below the editor so
+                    // text and caret sit lower without moving the toolbar.
+                    .padding(.vertical, inputFocusExpansion / 2)
+
+                // Extend the focus target into the existing gap above the toolbar.
+                let focusPadding = Color.clear
+                    .padding(.bottom, -8)
                     .contentShape(Rectangle())
                     .onTapGesture { requestInputFocus(inputIdentity) }
-                    .simultaneousGesture(inputPress)
-                    .accessibilityHidden(true)
+                if #available(iOS 18.0, *) {
+                    editor.background(focusPadding).simultaneousGesture(focusPress)
+                } else {
+                    editor.background(focusPadding.simultaneousGesture(inputPress))
+                }
 
-                if !model.visibleQuickPhrases.isEmpty {
-                    Menu {
-                        ForEach(model.visibleQuickPhrases) { phrase in
-                            Button(phrase.title.isEmpty ? String(phrase.content.prefix(18)) : phrase.title) {
-                                model.insertQuickPhrase(phrase)
+                HStack(spacing: showsNamedModelEntry ? 6 : 10) {
+                    HStack(spacing: 4) {
+                        Button {
+                            presentBottomToolsAfterDismissingKeyboard()
+                        } label: {
+                            Image(systemName: "plus")
+                                .font(.system(size: 19, weight: .medium))
+                                .frame(width: controlVisualHeight, height: controlVisualHeight)
+                                .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityLabel(L10n.lookup("打开工具菜单"))
+                    }
+                    .overlay(alignment: .top) {
+                        // The strip ends at the lowered tool button's top edge.
+                        Color.clear
+                            .frame(height: leadingControlsVerticalOffset)
+                            .contentShape(Rectangle())
+                            .onTapGesture { requestInputFocus(inputIdentity) }
+                            .simultaneousGesture(focusPress)
+                            .accessibilityHidden(true)
+                            .offset(y: -leadingControlsVerticalOffset)
+                    }
+                    .offset(x: -3, y: leadingControlsVerticalOffset)
+
+                    // The newly freed toolbar space focuses the editor. This is a
+                    // sibling of the buttons, so their hit regions stay separate.
+                    Color.clear
+                        .frame(maxWidth: .infinity)
+                        .frame(height: controlVisualHeight)
+                        .contentShape(Rectangle())
+                        .onTapGesture { requestInputFocus(inputIdentity) }
+                        .simultaneousGesture(focusPress)
+                        .accessibilityHidden(true)
+
+                    if !model.visibleQuickPhrases.isEmpty {
+                        Menu {
+                            ForEach(model.visibleQuickPhrases) { phrase in
+                                Button(phrase.title.isEmpty ? String(phrase.content.prefix(18)) : phrase.title) {
+                                    model.insertQuickPhrase(phrase)
+                                }
                             }
+                        } label: {
+                            Image(systemName: "bolt")
+                                .font(.system(size: 14, weight: .medium))
+                                .frame(width: 22, height: 22)
+                                .background(Color.primary.opacity(0.055), in: Circle())
+                                .frame(width: controlVisualHeight, height: controlVisualHeight)
+                                .contentShape(Circle())
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityLabel(L10n.lookup("快捷短语"))
+                    }
+
+                    Button {
+                        model.isModelSelectorPresented = true
+                    } label: {
+                        if showsNamedModelEntry {
+                            ComposerModelEntryLayout(maximumWidth: 220) {
+                                HStack(spacing: 5) {
+                                    if model.selectedConversationIsGroupChat {
+                                        Image(systemName: "person.2")
+                                            .font(.system(size: 16, weight: .regular))
+                                            .foregroundStyle(colorScheme == .dark ? Color.white : Color.secondary)
+                                            .fixedSize()
+                                            .accessibilityHidden(true)
+                                    } else {
+                                        ComposerModelBrandIcon(icon: model.composerModelBrandIcon)
+                                            .foregroundStyle(colorScheme == .dark ? Color.white : Color.secondary)
+                                            .fixedSize()
+                                            .accessibilityHidden(true)
+                                    }
+                                    Text(model.selectedConversationIsGroupChat ? L10n.lookup("群聊成员") : model.composerModelTitle)
+                                        .font(.system(size: 14, weight: .medium))
+                                        .lineLimit(1)
+                                        .truncationMode(.tail)
+                                    Image(systemName: "chevron.down")
+                                        .font(.system(size: 9, weight: .semibold))
+                                        .foregroundStyle(.secondary)
+                                        .fixedSize()
+                                        .offset(y: 3)
+                                }
+                                .padding(.horizontal, 5)
+                                .offset(y: 2)
+                            }
+                            .frame(height: controlVisualHeight)
+                            .contentShape(Rectangle())
+                        } else {
+                            ComposerModelBubbleIcon()
+                                .frame(width: 23, height: 23)
+                                .scaleEffect(0.84)
+                                .frame(width: controlVisualHeight, height: controlVisualHeight)
+                                .contentShape(Rectangle())
+                        }
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel(L10n.lookup(model.selectedConversationIsGroupChat ? "群聊成员" : "选择模型"))
+                    .accessibilityValue(model.selectedConversationIsGroupChat ? model.selectedConversationAssistantNames : model.composerModelTitle)
+                    .accessibilityIdentifier("composer.modelSelector")
+                    .layoutPriority(1)
+
+                    if model.selectedConversationIsStreaming && !showsStopAction {
+                        Button { model.stopStreaming() } label: {
+                            Image(systemName: "stop.fill")
+                                .frame(width: controlVisualHeight, height: controlVisualHeight)
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityLabel(L10n.lookup("停止生成"))
+                    }
+
+                    Button {
+                        if showsStopAction {
+                            model.stopStreaming()
+                        } else {
+                            submitDraft(for: conversationID)
                         }
                     } label: {
-                        Image(systemName: "bolt")
-                            .font(.system(size: 14, weight: .medium))
-                            .frame(width: 22, height: 22)
-                            .background(Color.primary.opacity(0.055), in: Circle())
+                        Image(systemName: showsStopAction ? "stop.fill" : "arrow.up")
+                            .font(.system(size: 18, weight: .bold))
+                            .foregroundStyle(canSend && colorScheme == .dark ? Color.black : Color.white)
+                            .contentTransition(.identity)
                             .frame(width: controlVisualHeight, height: controlVisualHeight)
+                            .background(canSend ? Color.primary : Color.secondary)
+                            .clipShape(Circle())
                             .contentShape(Circle())
                     }
                     .buttonStyle(.plain)
-                    .accessibilityLabel(L10n.lookup("快捷短语"))
-                }
-
-                Button {
-                    model.isModelSelectorPresented = true
-                } label: {
-                    if showsNamedModelEntry {
-                        ComposerModelEntryLayout(maximumWidth: 220) {
-                            HStack(spacing: 5) {
-                                if model.selectedConversationIsGroupChat {
-                                    Image(systemName: "person.2")
-                                        .font(.system(size: 16, weight: .regular))
-                                        .foregroundStyle(colorScheme == .dark ? Color.white : Color.secondary)
-                                        .fixedSize()
-                                        .accessibilityHidden(true)
-                                } else {
-                                    ComposerModelBrandIcon(icon: model.composerModelBrandIcon)
-                                        .foregroundStyle(colorScheme == .dark ? Color.white : Color.secondary)
-                                        .fixedSize()
-                                        .accessibilityHidden(true)
-                                }
-                                Text(model.selectedConversationIsGroupChat ? L10n.lookup("群聊成员") : model.composerModelTitle)
-                                    .font(.system(size: 14, weight: .medium))
-                                    .lineLimit(1)
-                                    .truncationMode(.tail)
-                                Image(systemName: "chevron.down")
-                                    .font(.system(size: 9, weight: .semibold))
-                                    .foregroundStyle(.secondary)
-                                    .fixedSize()
-                                    .offset(y: 3)
-                            }
-                            .padding(.horizontal, 5)
-                            .offset(y: 2)
-                        }
-                        .frame(height: controlVisualHeight)
-                        .contentShape(Rectangle())
-                    } else {
-                        ComposerModelBubbleIcon()
-                            .frame(width: 23, height: 23)
-                            .scaleEffect(0.84)
-                            .frame(width: controlVisualHeight, height: controlVisualHeight)
-                            .contentShape(Rectangle())
+                    .disabled(!canSend)
+                    .transaction { transaction in
+                        transaction.disablesAnimations = true
                     }
                 }
-                .buttonStyle(.plain)
-                .accessibilityLabel(L10n.lookup(model.selectedConversationIsGroupChat ? "群聊成员" : "选择模型"))
-                .accessibilityValue(model.selectedConversationIsGroupChat ? model.selectedConversationAssistantNames : model.composerModelTitle)
-                .accessibilityIdentifier("composer.modelSelector")
-                .layoutPriority(1)
-
-                if model.selectedConversationIsStreaming && !showsStopAction {
-                    Button { model.stopStreaming() } label: {
-                        Image(systemName: "stop.fill")
-                            .frame(width: controlVisualHeight, height: controlVisualHeight)
-                    }
-                    .buttonStyle(.plain)
-                    .accessibilityLabel(L10n.lookup("停止生成"))
-                }
-
-                Button {
-                    if showsStopAction {
-                        model.stopStreaming()
-                    } else {
-                        submitDraft(for: conversationID)
-                    }
-                } label: {
-                    Image(systemName: showsStopAction ? "stop.fill" : "arrow.up")
-                        .font(.system(size: 18, weight: .bold))
-                        .foregroundStyle(canSend && colorScheme == .dark ? Color.black : Color.white)
-                        .contentTransition(.identity)
-                        .frame(width: controlVisualHeight, height: controlVisualHeight)
-                        .background(canSend ? Color.primary : Color.secondary)
-                        .clipShape(Circle())
-                        .contentShape(Circle())
-                }
-                .buttonStyle(.plain)
-                .disabled(!canSend)
-                .transaction { transaction in
-                    transaction.disablesAnimations = true
-                }
+                .legacyComposerPressScale(pressScale, animation: pressAnimation)
             }
-            .legacyComposerPressScale(pressScale, animation: pressAnimation)
         }
         .padding(.horizontal, 14)
         .padding(.vertical, 12)
-        .background(
-            ComposerBackgroundSurface(
-                shape: shellShape,
-                backgroundOpacity: composerBackgroundOpacity,
-                usesLiquidGlass: model.preferences.useLiquidGlassComposer
-            )
-            .modifier(StableComposerGlassGeometryModifier(
-                enabled: model.preferences.useLiquidGlassComposer
-            ))
-            .overlay {
-                shellShape
-                    .fill(reduceMotion ? Color.primary : Color.white)
-                    .opacity(showsInputPress ? (reduceMotion ? 0.06 : 0.10) : 0)
-                    .animation(.easeOut(duration: 0.10), value: showsInputPress)
-                    .allowsHitTesting(false)
-            }
-            .legacyComposerPressScale(pressScale, animation: pressAnimation)
-            .contentShape(shellShape)
-            .onTapGesture { requestInputFocus(inputIdentity) }
-            .simultaneousGesture(inputPress)
-        )
-        // Keep the shell and its controls in the same render group during a
-        // keyboard-driven frame change. Liquid Glass otherwise may settle its
-        // background one layout pass later than the input controls.
-        .modifier(StableComposerRenderGroupModifier(
-            enabled: model.preferences.useLiquidGlassComposer
-        ))
-        // Resolve keyboard motion once for the whole composer. A replacement
-        // editor must enter at the shell's current position, not its endpoint.
-        .geometryGroup()
+        .background {
+            composerBackground(shellShape)
+                .overlay {
+                    if tracksPress {
+                        shellShape
+                            .fill(reduceMotion ? Color.primary : Color.white)
+                            .opacity(showsInputPress ? (reduceMotion ? 0.06 : 0.10) : 0)
+                            .animation(.easeOut(duration: 0.10), value: showsInputPress)
+                            .allowsHitTesting(false)
+                    }
+                }
+                .legacyComposerPressScale(pressScale, animation: pressAnimation)
+                .contentShape(shellShape)
+                .onTapGesture { requestInputFocus(inputIdentity) }
+                .simultaneousGesture(focusPress)
+        }
+
+        let surface = composerSurface(shell, in: shellShape)
+        // Keep selection visibility inside the moving shell. Its parent
+        // must keep the same position animation as the press scale settles.
+        .opacity(model.messageSelection == nil ? 1 : 0)
         .animation(pressAnimation) { shell in
             shell.scaleEffect(wholeComposerScale)
         }
+        // Resolve keyboard motion once for the whole composer. A replacement
+        // editor must enter at the shell's current position, not its endpoint.
+        .geometryGroup()
         .padding(.bottom, bottomGap)
         .overlay(alignment: .bottom) {
             if isFocused {
@@ -513,18 +527,23 @@ struct ComposerView: View {
             }
         }
         .padding(.horizontal, 12)
-        .onGeometryChange(for: ComposerShellMeasurement.self) { proxy in
-            ComposerShellMeasurement(height: proxy.size.height, identity: inputIdentity, showsAttachments: showsAttachments)
-        } action: { measurement in
-            guard measurement.identity.conversationID == model.selectedConversationID,
-                  measurement.identity.resetRevision == inputResetID else { return }
-            onMeasuredHeight(measurement, !reduceMotion)
+
+        ComposerContents {
+            let showsAttachments = !model.pendingAttachmentItems.isEmpty
+            surface.onGeometryChange(for: ComposerShellMeasurement.self) { proxy in
+                ComposerShellMeasurement(height: proxy.size.height, identity: inputIdentity, showsAttachments: showsAttachments)
+            } action: { measurement in
+                guard measurement.identity.conversationID == model.selectedConversationID,
+                      measurement.identity.resetRevision == inputResetID else { return }
+                onMeasuredHeight(measurement, !reduceMotion)
+            }
         }
         .onAppear {
             model.isComposerFocused = isFocused
         }
         .onDisappear {
             cancelLongPaste()
+            if let input = sendSource.input, input.isFirstResponder { input.resignFirstResponder() }
             isFocused = false
             if model.isComposerFocused {
                 model.isComposerFocused = false
@@ -557,10 +576,45 @@ struct ComposerView: View {
         .onChange(of: model.debugFocusComposerRequest) { _, _ in
             Task { @MainActor in
                 try? await Task.sleep(for: .milliseconds(350))
-                isFocused = true
+                sendSource.input?.becomeFirstResponder()
             }
         }
         #endif
+    }
+
+    @ViewBuilder
+    private func composerBackground(_ shape: RoundedRectangle) -> some View {
+        if usesNativeGlass {
+            Color.clear
+        } else {
+            let opacity = composerBackgroundOpacity * (model.preferences.useLiquidGlassComposer ? 0.18 : 1)
+            shape.fill(.ultraThinMaterial)
+                .overlay(shape.fill(Color(uiColor: .systemBackground).opacity(opacity)))
+                .overlay(shape.stroke(Color.primary.opacity(0.10), lineWidth: 0.6))
+        }
+    }
+
+    @ViewBuilder
+    private func composerSurface<S: View>(_ shell: S, in shape: RoundedRectangle) -> some View {
+        if #available(iOS 26.0, *), usesNativeGlass {
+            let tint = Color(uiColor: model.themeActionUIColor)
+            ComposerGlassHost(shell: shell
+                .environment(\.backgroundMaterial, nil)
+                .glassEffect(.regular.tint(Color(uiColor: .systemBackground).opacity(0))
+                    .interactive(!reduceMotion), in: shape)
+                .glassEffectTransition(.identity)
+                .compositingGroup()
+                .environment(model)
+                .environment(\.locale, AppLocalization.shared.locale)
+                .environment(\.colorScheme, colorScheme)
+                .tint(tint)
+                .accentColor(tint)
+                .appFontEnvironment(model.preferences.appFontPostScriptName))
+        } else if model.preferences.useLiquidGlassComposer {
+            shell.compositingGroup()
+        } else {
+            shell
+        }
     }
 
     private func requestInputFocus(_ identity: ComposerInputIdentity) {
@@ -620,9 +674,7 @@ struct ComposerView: View {
                 conversationID: conversationID, resetRevision: inputResetID), readsFromStart: model.preferences.readsRepliesFromStart) : nil
         guard model.sendDraft(for: conversationID, origin: origin) else { return }
         cancelLongPaste()
-        // Clear declarative focus before UIKit starts dismissing. A pending
-        // update of the retiring input must not reacquire first responder
-        // while its keyboard is already animating out.
+        // A retired editor no longer publishes focus changes.
         isFocused = false
         UIApplication.shared.sendAction(
             #selector(UIResponder.resignFirstResponder),
@@ -798,32 +850,28 @@ private extension View {
     }
 }
 
-private struct StableComposerGlassGeometryModifier: ViewModifier {
-    let enabled: Bool
+// The outer SwiftUI layout already moves with the keyboard. Keep glass
+// deformation local, including when a press reverses an unfinished dismissal.
+@available(iOS 26.0, *)
+private struct ComposerGlassHost<Shell: View>: UIViewControllerRepresentable {
+    let shell: Shell
 
-    @ViewBuilder
-    func body(content: Content) -> some View {
-        if #available(iOS 26.0, *), enabled {
-            // The default Liquid Glass transition can add its own geometry
-            // motion while the keyboard changes the parent layout. Keep the
-            // composer shell on the exact same frame as its controls.
-            content.glassEffectTransition(.identity)
-        } else {
-            content
-        }
+    func makeUIViewController(context: Context) -> UIHostingController<Shell> {
+        let host = UIHostingController(rootView: shell)
+        host.safeAreaRegions = []
+        host.view.backgroundColor = .clear
+        host.sizingOptions = .intrinsicContentSize
+        return host
     }
-}
 
-private struct StableComposerRenderGroupModifier: ViewModifier {
-    let enabled: Bool
+    func updateUIViewController(_ host: UIHostingController<Shell>, context: Context) {
+        host.rootView = shell
+    }
 
-    @ViewBuilder
-    func body(content: Content) -> some View {
-        if enabled {
-            content.compositingGroup()
-        } else {
-            content
-        }
+    func sizeThatFits(_ proposal: ProposedViewSize, uiViewController host: UIHostingController<Shell>,
+                      context: Context) -> CGSize? {
+        guard let width = proposal.width, width.isFinite else { return nil }
+        return host.sizeThatFits(in: CGSize(width: width, height: .greatestFiniteMagnitude))
     }
 }
 
@@ -1099,44 +1147,9 @@ struct GlassSurface<S: Shape>: View {
     }
 }
 
-private struct ComposerBackgroundSurface<S: Shape>: View {
-    let shape: S
-    let backgroundOpacity: Double
-    let usesLiquidGlass: Bool
-
-    @ViewBuilder
-    var body: some View {
-        if usesLiquidGlass {
-            liquidGlassSurface
-        } else {
-            classicSurface
-        }
-    }
-
-    @ViewBuilder
-    private var liquidGlassSurface: some View {
-        if #available(iOS 26.0, *) {
-            // Match the top-bar controls: native Liquid Glass without an
-            // extra white fill, white tint, or milky outline layered over it.
-            GlassSurface(shape: shape)
-        } else {
-            shape
-                .fill(.ultraThinMaterial)
-                .overlay(
-                    shape.fill(
-                        Color(uiColor: .systemBackground).opacity(backgroundOpacity * 0.18)
-                    )
-                )
-                .overlay(shape.stroke(Color.primary.opacity(0.10), lineWidth: 0.6))
-        }
-    }
-
-    private var classicSurface: some View {
-        shape
-            .fill(.ultraThinMaterial)
-            .overlay(
-                shape.fill(Color(uiColor: .systemBackground).opacity(backgroundOpacity))
-            )
-            .overlay(shape.stroke(Color.primary.opacity(0.10), lineWidth: 0.6))
-    }
+// Keep draft reads in the fields and the measurement observer, so that
+// a keystroke that leaves the geometry unchanged can keep the hosted root.
+private struct ComposerContents<Content: View>: View {
+    @ViewBuilder let content: () -> Content
+    var body: some View { content() }
 }

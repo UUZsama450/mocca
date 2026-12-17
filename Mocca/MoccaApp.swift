@@ -58,6 +58,7 @@ struct MoccaApp: App {
                         for: UIApplication.protectedDataDidBecomeAvailableNotification
                     )
                 ) { _ in
+                    model.retryUnavailableProviderKeys()
                     model.retryConversationStoreLoadIfNeeded()
                     model.flushStreamingProgress()
                     if shouldRunStartupServices { model.handleAppBecameActive() }

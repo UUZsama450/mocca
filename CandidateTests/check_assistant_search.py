@@ -54,7 +54,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
   self.wfile.write(b'data: [DONE]\n\n')
 server=http.server.ThreadingHTTPServer(('127.0.0.1',0),Handler);threading.Thread(target=server.serve_forever,daemon=True).start()
 try:
- files=[ROOT/'Mocca/OpenAIRequestPolicy.swift',ROOT/'Mocca/MistralProtocol.swift',ROOT/'Mocca/ImageGenerationProtocol.swift',ROOT/'Mocca/MarkdownLiteralRanges.swift',ROOT/'Mocca/ProviderModels.swift',OUT/'Service.swift',OUT/'Support.swift',OUT/'Localization.swift',OUT/'Assistant.swift',Path(__file__).with_suffix('.swift')]
+ files=[ROOT/'Mocca/OpenAIRequestPolicy.swift',ROOT/'Mocca/MistralProtocol.swift',ROOT/'Mocca/NativeWebSearch.swift',ROOT/'Mocca/ImageGenerationProtocol.swift',ROOT/'Mocca/MarkdownLiteralRanges.swift',ROOT/'Mocca/ProviderModels.swift',OUT/'Service.swift',OUT/'Support.swift',OUT/'Localization.swift',OUT/'Assistant.swift',Path(__file__).with_suffix('.swift')]
  subprocess.run(['xcrun','swiftc','-swift-version','5','-parse-as-library',*map(str,files),'-o',str(OUT/'runner')],check=True)
  result=subprocess.run([str(OUT/'runner'),str(server.server_port)],text=True,capture_output=True);print(result.stdout+result.stderr);(OUT/'results.log').write_text(result.stdout+result.stderr);result.check_returncode()
  for request in requests:
