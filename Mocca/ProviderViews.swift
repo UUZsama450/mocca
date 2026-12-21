@@ -50,7 +50,7 @@ struct ProviderSettingsView: View {
             if showsSetupHint {
                 Section(L10n.lookup("第一次连接")) {
                     Label {
-                        Text(L10n.lookup("选择一个服务商，填写 API Key，再到编辑页底部的“模型”中获取并添加聊天模型。"))
+                        Text(L10n.lookup("选择服务商并填写 API Key，然后切换到“模型”添加聊天模型。"))
                             .font(.subheadline)
                             .foregroundStyle(.secondary)
                     } icon: {
@@ -413,8 +413,51 @@ private enum ProviderEditorTab: String, CaseIterable, Identifiable {
     case models
 
     var id: String { rawValue }
-    @MainActor var title: String { self == .configuration ? L10n.lookup("配置") : L10n.lookup("模型") }
-    var systemImage: String { self == .configuration ? "slider.horizontal.3" : "cube.transparent" }
+    @MainActor var title: String { self == .configuration ? L10n.lookup("配置") : L10n.lookup("providerEditor.models") }
+}
+
+private struct ProviderPageControl: UIViewRepresentable {
+    @Binding var selection: ProviderEditorTab
+
+    func makeCoordinator() -> Coordinator { Coordinator(selection: $selection) }
+
+    func makeUIView(context: Context) -> UISegmentedControl {
+        let control = UISegmentedControl(items: ProviderEditorTab.allCases.map { $0.title })
+        control.setTitleTextAttributes([.font: UIFont.systemFont(ofSize: 15, weight: .medium)], for: .normal)
+        control.setTitleTextAttributes([.font: UIFont.systemFont(ofSize: 15, weight: .semibold)], for: .selected)
+        control.addTarget(context.coordinator, action: #selector(Coordinator.changed(_:)), for: .valueChanged)
+        return control
+    }
+
+    func updateUIView(_ control: UISegmentedControl, context: Context) {
+        context.coordinator.selection = $selection
+        for (index, tab) in ProviderEditorTab.allCases.enumerated() {
+            let title = tab.title
+            if control.titleForSegment(at: index) != title {
+                control.setTitle(title, forSegmentAt: index)
+            }
+            if tab == selection, control.selectedSegmentIndex != index {
+                control.selectedSegmentIndex = index
+            }
+        }
+    }
+
+    func sizeThatFits(_ proposal: ProposedViewSize, uiView: UISegmentedControl, context: Context) -> CGSize? {
+        guard let width = proposal.width, let height = proposal.height else { return nil }
+        return CGSize(width: width, height: height)
+    }
+
+    @MainActor final class Coordinator: NSObject {
+        var selection: Binding<ProviderEditorTab>
+
+        init(selection: Binding<ProviderEditorTab>) { self.selection = selection }
+
+        @objc func changed(_ control: UISegmentedControl) {
+            let index = control.selectedSegmentIndex
+            guard ProviderEditorTab.allCases.indices.contains(index) else { return }
+            selection.wrappedValue = ProviderEditorTab.allCases[index]
+        }
+    }
 }
 
 struct ProviderEditorView: View {
@@ -432,8 +475,8 @@ struct ProviderEditorView: View {
     private let originalAvatar: String?
     let onSave: (ProviderConfiguration) -> Bool
 
-    private var themeAccent: Color {
-        Color(uiColor: appModel.themeAccentUIColor)
+    private var actionTint: Color {
+        Color(uiColor: appModel.themeActionUIColor)
     }
 
     init(
@@ -448,7 +491,7 @@ struct ProviderEditorView: View {
 
     var body: some View {
         NavigationStack {
-            Group {
+            ZStack {
                 switch selectedTab {
                 case .configuration:
                     configurationPage
@@ -456,15 +499,26 @@ struct ProviderEditorView: View {
                     ProviderModelsWorkspaceView(configuration: $configuration)
                 }
             }
+            .scrollContentTopBar {
+                // The bar rounds the native control to 41 pt on the reference iPhone.
+                ProviderPageControl(selection: $selectedTab)
+                    .frame(height: 40)
+                    .padding(.horizontal, 16)
+                    .padding(.vertical, 2)
+            }
+            .background(Color(uiColor: .systemGroupedBackground))
             .navigationTitle(configuration.name.isEmpty ? L10n.lookup("serviceProvider.field.label") : configuration.name)
             .navigationBarTitleDisplayMode(.inline)
-            .safeAreaInset(edge: .bottom, spacing: 0) {
-                editorTabBar
-            }
+            .scrollingNavigationBarBackground()
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
-                    Button(L10n.lookup("取消"), action: requestDismiss)
-                        .foregroundStyle(.primary)
+                    if #available(iOS 26.0, *) {
+                        Button(L10n.lookup("取消"), systemImage: "xmark", action: requestDismiss)
+                            .labelStyle(.iconOnly)
+                    } else {
+                        Button(L10n.lookup("取消"), action: requestDismiss)
+                            .foregroundStyle(.primary)
+                    }
                 }
                 if appModel.providers.contains(where: { $0.id == configuration.id }) {
                     ToolbarItem(placement: .topBarTrailing) {
@@ -476,13 +530,22 @@ struct ProviderEditorView: View {
                         }
                         .accessibilityLabel(appModel.isFavoriteProvider(configuration.id) ? L10n.lookup("取消收藏") : L10n.lookup("收藏供应商"))
                     }
+                    if #available(iOS 26.0, *) {
+                        ToolbarSpacer(.fixed, placement: .topBarTrailing)
+                    }
                 }
                 ToolbarItem(placement: .confirmationAction) {
-                    Button(L10n.lookup("保存")) {
-                        save()
+                    if #available(iOS 26.0, *) {
+                        Button(L10n.lookup("保存"), systemImage: "checkmark", action: save)
+                            .labelStyle(.iconOnly)
+                            .buttonStyle(.borderedProminent)
+                            .tint(actionTint)
+                            .disabled(!canSave)
+                    } else {
+                        Button(L10n.lookup("保存"), action: save)
+                            .tint(actionTint)
+                            .disabled(!canSave)
                     }
-                    .foregroundStyle(.primary)
-                    .disabled(!canSave)
                 }
             }
         }
@@ -518,7 +581,7 @@ struct ProviderEditorView: View {
 
     private var configurationPage: some View {
         Form {
-            Section(L10n.lookup("管理")) {
+            Section {
                 NavigationLink {
                     ProviderIconPickerView(
                         selection: $configuration.brandIcon,
@@ -529,16 +592,38 @@ struct ProviderEditorView: View {
                     )
                 } label: {
                     HStack(spacing: 12) {
-                        ProviderGlyph(provider: configuration, size: 46)
-                        VStack(alignment: .leading, spacing: 3) {
-                            Text(L10n.lookup("服务商头像"))
-                            Text(iconDescription)
-                                .font(.caption)
-                                .foregroundStyle(.secondary)
-                        }
+                        ProviderGlyph(provider: configuration, size: 40)
+                        SettingsRowText(title: L10n.lookup("服务商头像"), detail: iconDescription)
                     }
                 }
 
+                LabeledContent(L10n.lookup("名称")) {
+                    TextField(L10n.lookup("名称"), text: $configuration.name, prompt: Text(L10n.lookup("未填写")))
+                        .multilineTextAlignment(.trailing)
+                }
+
+                LabeledContent(L10n.lookup("分组")) {
+                    TextField(L10n.lookup("可选"), text: $configuration.group)
+                        .multilineTextAlignment(.trailing)
+                        .accessibilityLabel(L10n.lookup("分组"))
+                }
+                Toggle(L10n.lookup("启用"), isOn: $configuration.enabled)
+            }
+
+            Section(L10n.lookup("连接")) {
+                if configuration.multiKeyEnabled {
+                    NavigationLink {
+                        ProviderMultiKeyView(apiKeys: $configuration.apiKeys)
+                    } label: {
+                        LabeledContent(L10n.lookup("管理 API Keys"), value: L10n.format("%@ 个可用", [String(describing: configuration.enabledAPIKeys.count)]))
+                    }
+                } else {
+                    LabeledContent("API Key") {
+                        APIKeyField(title: L10n.lookup("未填写"), text: $configuration.apiKey)
+                            .multilineTextAlignment(.trailing)
+                    }
+                }
+                Toggle(L10n.lookup("多 Key 模式"), isOn: $configuration.multiKeyEnabled)
                 Picker(L10n.lookup("供应商类型"), selection: $configuration.type) {
                     ForEach(ProviderType.allCases) { type in
                         ProviderTypeMenuLabel(type: type)
@@ -546,20 +631,25 @@ struct ProviderEditorView: View {
                     }
                 }
                 .settingsMenuPickerStyle()
-                TextField(L10n.lookup("分组（可选）"), text: $configuration.group)
-                Toggle(L10n.lookup("是否启用"), isOn: $configuration.enabled)
-
-                Toggle(L10n.lookup("多 Key 模式"), isOn: $configuration.multiKeyEnabled)
-                if configuration.multiKeyEnabled {
-                    NavigationLink {
-                        ProviderMultiKeyView(apiKeys: $configuration.apiKeys)
-                    } label: {
-                        LabeledContent(L10n.lookup("管理 API Keys"), value: L10n.format("%@ 个可用", [String(describing: configuration.enabledAPIKeys.count)]))
-                    }
+                LabeledContent(L10n.lookup("API 地址")) {
+                    TextField("API Base URL", text: $configuration.baseURL)
+                        .multilineTextAlignment(.trailing)
+                        .textContentType(.URL)
+                        .textInputAutocapitalization(.never)
+                        .autocorrectionDisabled()
+                        .keyboardType(.URL)
                 }
 
                 if configuration.type == .openAI {
-                    Toggle("Response API (/responses)", isOn: $configuration.useResponsesAPI)
+                    Toggle("Responses API (/responses)", isOn: $configuration.useResponsesAPI)
+                }
+                if configuration.type == .mistral || (configuration.type == .openAI && !configuration.useResponsesAPI) {
+                    LabeledContent(L10n.lookup("API 路径")) {
+                        TextField("/chat/completions", text: $configuration.chatPath)
+                            .multilineTextAlignment(.trailing)
+                            .textInputAutocapitalization(.never)
+                            .autocorrectionDisabled()
+                    }
                 }
 
                 if configuration.supportsClaudePromptCaching {
@@ -571,14 +661,6 @@ struct ProviderEditorView: View {
                             }
                         }
                         .settingsMenuPickerStyle()
-                    }
-                }
-
-                Toggle(L10n.lookup("获取账户余额"), isOn: $configuration.balanceEnabled)
-                if configuration.balanceEnabled {
-                    ProviderBalanceSummaryView(configuration: configuration, query: balanceQuery)
-                    NavigationLink(L10n.lookup("余额查询设置")) {
-                        ProviderBalanceSettingsView(configuration: $configuration, query: balanceQuery)
                     }
                 }
 
@@ -621,20 +703,13 @@ struct ProviderEditorView: View {
                 }
             }
 
-            Section(L10n.lookup("连接")) {
-                TextField(L10n.lookup("名称"), text: $configuration.name)
-                if !configuration.multiKeyEnabled {
-                    APIKeyField(text: $configuration.apiKey)
-                }
-                TextField("API Base URL", text: $configuration.baseURL)
-                    .textContentType(.URL)
-                    .textInputAutocapitalization(.never)
-                    .autocorrectionDisabled()
-                    .keyboardType(.URL)
-                if configuration.type == .mistral || (configuration.type == .openAI && !configuration.useResponsesAPI) {
-                    TextField(L10n.lookup("API 路径"), text: $configuration.chatPath)
-                        .textInputAutocapitalization(.never)
-                        .autocorrectionDisabled()
+            Section {
+                Toggle(L10n.lookup("获取账户余额"), isOn: $configuration.balanceEnabled)
+                if configuration.balanceEnabled {
+                    ProviderBalanceSummaryView(configuration: configuration, query: balanceQuery)
+                    NavigationLink(L10n.lookup("余额查询设置")) {
+                        ProviderBalanceSettingsView(configuration: $configuration, query: balanceQuery)
+                    }
                 }
             }
 
@@ -700,32 +775,6 @@ struct ProviderEditorView: View {
         } header: {
             Text(title)
         }
-    }
-
-    private var editorTabBar: some View {
-        HStack(spacing: 8) {
-            ForEach(ProviderEditorTab.allCases) { tab in
-                Button {
-                    withAnimation(.snappy(duration: 0.22)) {
-                        selectedTab = tab
-                    }
-                } label: {
-                    Label(tab.title, systemImage: tab.systemImage)
-                        .font(.system(size: 16, weight: .semibold))
-                        .foregroundStyle(selectedTab == tab ? themeAccent : Color.secondary)
-                        .frame(maxWidth: .infinity)
-                        .frame(height: 48)
-                        .background(
-                            RoundedRectangle(cornerRadius: 16, style: .continuous)
-                                .fill(selectedTab == tab ? themeAccent.opacity(0.12) : Color.clear)
-                        )
-                }
-                .buttonStyle(.plain)
-            }
-        }
-        .padding(.horizontal, 14)
-        .padding(.vertical, 8)
-        .background(.ultraThinMaterial)
     }
 
     private func save() {
@@ -1321,6 +1370,7 @@ private struct ProviderBalanceSettingsView: View {
 
 private struct ProviderModelsWorkspaceView: View {
     @Environment(AppModel.self) private var appModel
+    @Environment(\.dynamicTypeSize) private var dynamicTypeSize
     @Binding var configuration: ProviderConfiguration
     @State private var isCatalogPresented = false
     @State private var isAddPresented = false
@@ -1328,43 +1378,47 @@ private struct ProviderModelsWorkspaceView: View {
     @State private var manualModelID = ""
     @State private var editingItem: ModelSelectorItem?
 
-    private var themeAccent: Color {
-        Color(uiColor: appModel.themeAccentUIColor)
-    }
-
     var body: some View {
-        VStack(spacing: 0) {
-            List {
-                ForEach(configuration.models) { model in
-                    modelRow(model)
-                        .listRowInsets(EdgeInsets(top: 5, leading: 16, bottom: 5, trailing: 16))
-                        .listRowSeparator(.hidden)
-                        .listRowBackground(Color.clear)
-                        .swipeActions(edge: .trailing, allowsFullSwipe: false) {
-                            Button(role: .destructive) {
-                                configuration.models.removeAll { $0.id == model.id }
-                            } label: {
-                                Label(L10n.lookup("删除"), systemImage: "trash")
+        List {
+            if !configuration.models.isEmpty {
+                Section {
+                    ForEach(configuration.models) { model in
+                        modelRow(model)
+                            .listRowInsets(EdgeInsets())
+                            .listRowSeparator(.hidden)
+                            .listRowBackground(Color.clear)
+                            .moveDisabled(configuration.models.count < 2)
+                            .swipeActions(edge: .trailing, allowsFullSwipe: false) {
+                                deleteButton(for: model)
+                                    .tint(.red)
                             }
-                        }
+                    }
+                    .onMove { offsets, destination in
+                        configuration.models.move(fromOffsets: offsets, toOffset: destination)
+                    }
+                } header: {
+                    modelListHeader
                 }
             }
-            .listStyle(.plain)
-            .scrollContentBackground(.hidden)
-            .contentMargins(.vertical, 9, for: .scrollContent)
-            .overlay {
-                if configuration.models.isEmpty {
-                    ContentUnavailableView(
-                        L10n.lookup("还没有模型"),
-                        systemImage: "cube.transparent",
-                        description: Text(L10n.lookup("点下方“从列表添加”从供应商目录添加，或手动输入模型 ID"))
-                    )
-                }
-            }
-
-            modelActionBar
         }
-        .background(Color(uiColor: .systemGroupedBackground))
+        .settingsGroupedPageStyle()
+        .listRowSpacing(10)
+        .overlay {
+            if configuration.models.isEmpty {
+                ContentUnavailableView(
+                    L10n.lookup("还没有模型"),
+                    systemImage: "cube.transparent",
+                    description: Text(L10n.lookup("从列表选择模型，或手动输入模型 ID。"))
+                )
+            }
+        }
+        .modifier(ModelActionsInset(actions: modelActions))
+        .alert(L10n.lookup("删除全部模型？"), isPresented: $isDeleteAllPresented) {
+            Button(L10n.lookup("删除全部"), role: .destructive) { configuration.models.removeAll() }
+            Button(L10n.lookup("取消"), role: .cancel) {}
+        } message: {
+            Text(L10n.lookup("保存后，将从此服务商移除全部模型。"))
+        }
         .sheet(isPresented: $isCatalogPresented) {
             ProviderModelManagerView(
                 configuration: configuration,
@@ -1392,109 +1446,166 @@ private struct ProviderModelsWorkspaceView: View {
                 .autocorrectionDisabled()
             Button(L10n.lookup("取消"), role: .cancel) { manualModelID = "" }
             Button(L10n.lookup("添加")) { addManualModel() }
+                .disabled(disableManualAdd)
         } message: {
-            Text(L10n.lookup("输入供应商使用的完整模型 ID。"))
+            Text(L10n.lookup("输入完整的模型 ID，不能与列表中的 ID 重复。"))
         }
-        .confirmationDialog(L10n.lookup("删除全部模型？"), isPresented: $isDeleteAllPresented, titleVisibility: .visible) {
-            Button(L10n.lookup("删除全部"), role: .destructive) { configuration.models.removeAll() }
-            Button(L10n.lookup("取消"), role: .cancel) {}
+    }
+
+    private var modelListHeader: some View {
+        HStack {
+            Text(L10n.format("已添加的模型（%@）", [configuration.models.count.formatted()]))
+                .textCase(nil)
+            Spacer()
+            Menu {
+                Button(role: .destructive) {
+                    isDeleteAllPresented = true
+                } label: {
+                    Label(L10n.lookup("删除全部模型"), systemImage: "trash")
+                }
+                .tint(.red)
+            } label: {
+                Label(L10n.lookup("更多"), systemImage: "ellipsis.circle")
+                    .labelStyle(.iconOnly)
+                    .font(.title3)
+                    .frame(minWidth: 44, minHeight: 44)
+                    .contentShape(Rectangle())
+            }
+        }
+    }
+
+    private var modelActions: some View {
+        let layout = dynamicTypeSize >= .xxLarge
+            ? AnyLayout(VStackLayout(spacing: 8))
+            : AnyLayout(HStackLayout(spacing: 12))
+        return layout {
+            Button {
+                isCatalogPresented = true
+            } label: {
+                Label(L10n.lookup("从列表添加"), systemImage: "checklist")
+                    .frame(maxWidth: .infinity)
+            }
+            Button {
+                isAddPresented = true
+            } label: {
+                Label(L10n.lookup("手动添加"), systemImage: "plus")
+                    .frame(maxWidth: .infinity)
+            }
+        }
+        .font(.body.weight(.medium))
+        .tint(Color(uiColor: appModel.themeActionUIColor))
+        .controlSize(.large)
+        .padding(.horizontal, 16)
+        .padding(.vertical, 8)
+    }
+
+    private struct ModelActionsInset<Actions: View>: ViewModifier {
+        let actions: Actions
+
+        func body(content: Content) -> some View {
+            if #available(iOS 26.0, *) {
+                content.safeAreaBar(edge: .bottom, spacing: 0) {
+                    actions.buttonStyle(.glass).foregroundStyle(.primary)
+                }
+            } else {
+                content.safeAreaInset(edge: .bottom, spacing: 0) {
+                    actions.buttonStyle(.bordered).background(.bar)
+                }
+            }
         }
     }
 
     private func modelRow(_ model: ModelConfiguration) -> some View {
-        Button {
+        let capabilities = model.capabilities
+        // Keep gateway names and the provider's custom avatar out of model identity.
+        let modelID = model.id.split(separator: "/").last.map(String.init) ?? model.id
+        let card = RoundedRectangle(cornerRadius: 20, style: .continuous)
+        return Button {
             editingItem = ModelSelectorItem(provider: configuration, model: model)
         } label: {
             HStack(spacing: 12) {
-                ProviderGlyph(provider: configuration, size: 42)
-                VStack(alignment: .leading, spacing: 7) {
+                ProviderBrandMark(
+                    icon: model.modelBrandIcon ?? ProviderBrandIcon.inferred(name: modelID, baseURL: ""),
+                    fallbackText: model.composerDisplayName,
+                    size: 36
+                )
+                .accessibilityHidden(true)
+                VStack(alignment: .leading, spacing: 3) {
                     Text(model.displayName)
-                        .font(.system(size: 18, weight: .semibold))
+                        .font(.body.weight(.medium))
                         .foregroundStyle(.primary)
-                        .lineLimit(1)
+                        .lineLimit(2)
+                        .truncationMode(.middle)
                     if model.displayName != model.id {
                         Text(model.id)
                             .font(.caption.monospaced())
                             .foregroundStyle(.secondary)
                             .lineLimit(1)
+                            .truncationMode(.middle)
                     }
-                    ProviderModelCapabilityChips(capabilities: model.capabilities)
+                    ProviderModelCapabilityChips(capabilities: capabilities)
+                        .fixedSize(horizontal: false, vertical: true)
+                        .padding(.top, 3)
+                        .accessibilityElement(children: .ignore)
+                        .accessibilityLabel(capabilitySummary(capabilities))
                 }
-                Spacer(minLength: 4)
-                Image(systemName: "slider.horizontal.3")
-                    .font(.system(size: 18, weight: .semibold))
-                    .foregroundStyle(.secondary)
+                Spacer(minLength: 0)
+                Image(systemName: "chevron.forward")
+                    .font(.footnote.weight(.semibold))
+                    .foregroundStyle(.tertiary)
+                    .accessibilityHidden(true)
             }
-            .padding(.horizontal, 14)
-            .padding(.vertical, 12)
-            .background(
-                RoundedRectangle(cornerRadius: 20, style: .continuous)
-                    .fill(Color(uiColor: .secondarySystemGroupedBackground))
-                    .overlay(
-                        RoundedRectangle(cornerRadius: 20, style: .continuous)
-                            .stroke(Color.primary.opacity(0.07), lineWidth: 0.7)
-                    )
-            )
+            // Keep the padding and background in the lifted card, too.
+            .padding(.vertical, 19)
+            .padding(.horizontal, 20)
+            .background(Color(uiColor: .secondarySystemGroupedBackground), in: card)
+            .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
-        .contextMenu {
-            Button(role: .destructive) {
-                configuration.models.removeAll { $0.id == model.id }
-            } label: {
-                Label(L10n.lookup("删除模型"), systemImage: "trash")
+        .contentShape(.dragPreview, card)
+    }
+
+    private func capabilitySummary(_ capabilities: ModelCapabilities) -> String {
+        var parts = [L10n.lookup(capabilities.kind.title)]
+        if capabilities.input.contains(.text), capabilities.output.contains(.text) {
+            if capabilities.input.contains(.image) { parts.append(L10n.lookup("识图")) }
+            if capabilities.output.contains(.image) { parts.append(L10n.lookup("生图")) }
+        } else {
+            // Image-only input or output must remain distinguishable from mixed modes.
+            func modalities(_ values: [ModelModality]) -> String {
+                values.map { L10n.lookup($0 == .text ? "文本" : "图片") }.joined(separator: " + ")
             }
+            parts.append("\(modalities(capabilities.input)) → \(modalities(capabilities.output))")
+        }
+        parts += capabilities.abilities.map { $0.shortTitle }
+        return parts.joined(separator: " · ")
+    }
+
+    private func deleteButton(for model: ModelConfiguration) -> some View {
+        Button(role: .destructive) {
+            configuration.models.removeAll { $0.id == model.id }
+        } label: {
+            Label(L10n.lookup("删除模型"), systemImage: "trash")
         }
     }
 
-    private var modelActionBar: some View {
-        HStack(spacing: 10) {
-            actionButton(L10n.lookup("从列表添加"), systemImage: "checklist") {
-                isCatalogPresented = true
-            }
-            actionButton(L10n.lookup("手动添加"), systemImage: "plus") {
-                isAddPresented = true
-            }
-            Button(role: .destructive) {
-                isDeleteAllPresented = true
-            } label: {
-                Image(systemName: "trash")
-                    .font(.system(size: 18, weight: .semibold))
-                    .foregroundStyle(.red)
-                    .frame(width: 48, height: 46)
-                    .background(Capsule().fill(Color.red.opacity(0.09)))
-            }
-            .buttonStyle(.plain)
-            .disabled(configuration.models.isEmpty)
-        }
-        .padding(.horizontal, 14)
-        .padding(.vertical, 10)
-        .background(.ultraThinMaterial)
+    private var newModelID: String? {
+        let id = manualModelID.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !id.isEmpty, !configuration.models.contains(where: { $0.id == id }) else { return nil }
+        return id
     }
 
-    private func actionButton(
-        _ title: String,
-        systemImage: String,
-        action: @escaping () -> Void
-    ) -> some View {
-        Button(action: action) {
-            Label(title, systemImage: systemImage)
-                .font(.system(size: 15, weight: .semibold))
-                .foregroundStyle(themeAccent)
-                .frame(maxWidth: .infinity)
-                .frame(height: 46)
-                .background(Capsule().fill(themeAccent.opacity(0.10)))
-        }
-        .buttonStyle(.plain)
+    private var disableManualAdd: Bool {
+        // On iOS 17 an initially disabled alert action can look enabled after
+        // typing but dismiss without running its closure. Validate on submit there.
+        if #available(iOS 26.0, *) { return newModelID == nil }
+        return false
     }
 
     private func addManualModel() {
-        let id = manualModelID.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !id.isEmpty, !configuration.models.contains(where: { $0.id == id }) else {
-            manualModelID = ""
-            return
-        }
+        defer { manualModelID = "" }
+        guard let id = newModelID else { return }
         configuration.models.append(ModelConfiguration(id: id))
-        manualModelID = ""
     }
 }
 

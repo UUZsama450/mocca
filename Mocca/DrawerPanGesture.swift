@@ -6,6 +6,9 @@ import UIKit.UIGestureRecognizerSubclass
 /// never contribute positions or release velocity to the drawer's motion.
 final class DrawerSingleContactPan: UIGestureRecognizer {
     private var primaryTouch: UITouch?
+    private var composerContactBeganAt: TimeInterval?
+    private static let caretHoldDuration: TimeInterval = 0.25
+    private static let caretHoldSlop: CGFloat = 10
     var onContactBegan: (CGPoint) -> Void = { _ in }
     private(set) var startLocation: CGPoint = .zero
     private(set) var location: CGPoint = .zero
@@ -16,6 +19,9 @@ final class DrawerSingleContactPan: UIGestureRecognizer {
         if primaryTouch == nil, state == .possible,
            let first = touches.min(by: { $0.timestamp < $1.timestamp }) {
             primaryTouch = first
+            // The native editor can replace the hit view when its loupe
+            // appears. Remember the origin before that small view disappears.
+            composerContactBeganAt = Self.startedInComposer(first) ? first.timestamp : nil
             startLocation = first.location(in: view)
             location = startLocation
             samples.append((location, first.timestamp))
@@ -28,8 +34,21 @@ final class DrawerSingleContactPan: UIGestureRecognizer {
     override func touchesMoved(_ touches: Set<UITouch>, with event: UIEvent) {
         guard let primaryTouch, touches.contains(primaryTouch) else { return }
         sample(primaryTouch)
+        let travel = max(abs(location.x - startLocation.x), abs(location.y - startLocation.y))
+        if let start = composerContactBeganAt {
+            // Check the hold before this move's distance: the first movement
+            // after a stationary long press can already be outside the editor.
+            if primaryTouch.timestamp - start >= Self.caretHoldDuration {
+                state = state == .possible ? .failed : .cancelled
+                return
+            }
+            if travel > Self.caretHoldSlop {
+                // A swipe that started promptly stays a swipe even if it pauses.
+                composerContactBeganAt = nil
+            }
+        }
         if state == .possible {
-            guard max(abs(location.x - startLocation.x), abs(location.y - startLocation.y)) >= 6 else { return }
+            guard travel >= 6 else { return }
             state = .began
         } else if state == .began || state == .changed {
             state = .changed
@@ -45,6 +64,15 @@ final class DrawerSingleContactPan: UIGestureRecognizer {
     override func touchesCancelled(_ touches: Set<UITouch>, with event: UIEvent) {
         guard let primaryTouch, touches.contains(primaryTouch) else { return }
         state = state == .possible ? .failed : .cancelled
+    }
+
+    private static func startedInComposer(_ touch: UITouch) -> Bool {
+        var view = touch.view
+        while let current = view {
+            if let editor = current as? ComposerInputTextView { return editor.isEditable }
+            view = current.superview
+        }
+        return false
     }
 
     private func sample(_ touch: UITouch) {
@@ -67,6 +95,7 @@ final class DrawerSingleContactPan: UIGestureRecognizer {
     override func reset() {
         super.reset()
         primaryTouch = nil
+        composerContactBeganAt = nil
         samples.removeAll(keepingCapacity: true)
         velocity = .zero
     }

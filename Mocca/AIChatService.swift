@@ -276,6 +276,7 @@ enum AIChatServiceError: LocalizedError {
     case httpStatus(Int, String?)
     case invalidResponse
     case emptyResponse
+    case incompleteReply
     case invalidGeneratedImage
     case incompleteToolCall
     case textOutputUnsupported
@@ -300,6 +301,7 @@ enum AIChatServiceError: LocalizedError {
                 ErrorLocalization.format("服务商返回 HTTP %@", [String(describing: code)])
             }
         case .invalidResponse: ErrorLocalization.lookup("服务商返回了无法识别的数据")
+        case .incompleteReply: ErrorLocalization.lookup("未能确认回复完整，内容可能有缺失。")
         case .emptyResponse: ErrorLocalization.lookup("服务商没有返回内容")
         case .incompleteToolCall: ErrorLocalization.lookup("服务商返回了不完整的工具参数，请重试。")
         case .invalidGeneratedImage: ErrorLocalization.lookup("服务商返回了图片，但图片数据格式无法读取")
@@ -1159,6 +1161,8 @@ enum AIChatService {
 
                     var pendingFunctionIDs = Set<String>()
                     var responseCompleted = false
+                    var responseID: String?
+                    var receivedText = Data()
                     var completedOutput: [[String: Any]] = []
                     var outputByIndex: [Int: [String: Any]] = [:]
                     var emittedImageKeys = Set<String>()
@@ -1181,22 +1185,25 @@ enum AIChatService {
                     var search = NativeSearchObserver()
 
                     var events = ChatEventReader(bytes)
-                    while let object = try await events.next() {
+                    defer { events.close() }
+                    while !responseCompleted, let object = try await events.next() {
                         guard let type = object["type"] as? String else { continue }
 
+                        if type == "response.output_text.delta" {
+                            if let delta = object["delta"] as? String, !delta.isEmpty {
+                                receivedText.append(contentsOf: delta.utf8)
+                                continuation.yield(.text(delta))
+                            }
+                            continue
+                        }
                         if let update = search.responses(object) {
                             continuation.yield(.nativeSearch(update))
                         }
                         switch type {
-                        case "error", "response.failed":
-                            let response = object["response"] as? [String: Any] ?? object
-                            let error = response["error"] as? [String: Any] ?? response
-                            throw AIChatServiceError.providerStreamError(error["message"] as? String ?? ErrorLocalization.lookup("服务商中断了回复"))
-                        case "response.output_text.delta":
-                            if let delta = object["delta"] as? String, !delta.isEmpty {
-                                let event = ChatStreamEvent.text(delta)
-                                continuation.yield(event)
-                            }
+                        case "response.created":
+                            responseID = (object["response"] as? [String: Any])?["id"] as? String
+                        case "response.failed", "response.error", "response.cancelled":
+                            throw streamError(object["response"] as? [String: Any] ?? object)
                         case "response.reasoning.delta",
                              "response.reasoning_summary_text.delta",
                              "response.reasoning_text.delta":
@@ -1230,45 +1237,60 @@ enum AIChatService {
                             ) {
                                 continuation.yield(event)
                             }
-                        case "response.incomplete":
-                            if options.requireCompleteSummary { throw truncatedSummaryError() }
-                            let response = object["response"] as? [String: Any]
-                            let output = response?["output"] as? [[String: Any]] ?? []
-                            if !pendingFunctionIDs.isEmpty || output.contains(where: { $0["type"] as? String == "function_call" }) { throw AIChatServiceError.incompleteToolCall }
-                        case "response.completed":
-                            responseCompleted = true
-                            if let responseObject = object["response"] as? [String: Any] {
-                                if let usage = responseObject["usage"] as? [String: Any] {
-                                    let event = ChatStreamEvent.usage(StreamUsage(
-                                        promptTokens: integerValue(usage["input_tokens"]),
-                                        completionTokens: integerValue(usage["output_tokens"]),
-                                        cachedTokens: cachedPromptTokens(in: usage),
-                                        cacheWriteTokens: cacheWriteTokens(in: usage),
-                                        cacheWrite30mTokens: cacheWriteTokens(in: usage, lifetime: "ttl_30m_tokens"),
-                                        cacheWrite12hTokens: cacheWriteTokens(in: usage, lifetime: "ttl_12h_tokens"),
-                                        totalTokens: integerValue(usage["total_tokens"])
-                                    ))
+                        case "response.completed", "response.incomplete":
+                            let responseObject = object["response"] as? [String: Any] ?? object
+                            if let responseID, let id = responseObject["id"] as? String, id != responseID {
+                                throw AIChatServiceError.incompleteReply
+                            }
+                            if let usage = responseObject["usage"] as? [String: Any] {
+                                let event = ChatStreamEvent.usage(StreamUsage(
+                                    promptTokens: integerValue(usage["input_tokens"]),
+                                    completionTokens: integerValue(usage["output_tokens"]),
+                                    cachedTokens: cachedPromptTokens(in: usage),
+                                    cacheWriteTokens: cacheWriteTokens(in: usage),
+                                    cacheWrite30mTokens: cacheWriteTokens(in: usage, lifetime: "ttl_30m_tokens"),
+                                    cacheWrite12hTokens: cacheWriteTokens(in: usage, lifetime: "ttl_12h_tokens"),
+                                    totalTokens: integerValue(usage["total_tokens"])
+                                ))
+                                continuation.yield(event)
+                            }
+                            let output = responseObject["output"] as? [[String: Any]] ?? []
+                            if responseObject["error"] is [String: Any] { throw streamError(responseObject) }
+                            let status = responseObject["status"] as? String
+                            guard type == "response.completed", status == nil || status == "completed" else {
+                                if options.requireCompleteSummary { throw truncatedSummaryError() }
+                                if !pendingFunctionIDs.isEmpty || output.contains(where: { $0["type"] as? String == "function_call" }) {
+                                    throw AIChatServiceError.incompleteToolCall
+                                }
+                                throw AIChatServiceError.incompleteReply
+                            }
+                            try reconcileResponseText(output, received: receivedText, into: continuation)
+                            completedOutput = output
+                            for (index, item) in output.enumerated() {
+                                if item["type"] as? String == "function_call" {
+                                    pendingFunctionIDs.insert(item["id"] as? String ?? String(index))
+                                } else if let event = try imageEvent(
+                                    from: item,
+                                    emittedKeys: &emittedImageKeys
+                                ) {
                                     continuation.yield(event)
                                 }
-                                let output = responseObject["output"] as? [[String: Any]] ?? []
-                                completedOutput = output
-                                for (index, item) in output.enumerated() {
-                                    if item["type"] as? String == "function_call" {
-                                        pendingFunctionIDs.insert(item["id"] as? String ?? String(index))
-                                    } else if let event = try imageEvent(
-                                        from: item,
-                                        emittedKeys: &emittedImageKeys
-                                    ) {
-                                        continuation.yield(event)
-                                    }
-                                }
                             }
+                            responseCompleted = true
                         default:
                             break
                         }
                     }
 
-                    if options.requireCompleteSummary && !responseCompleted { throw truncatedSummaryError() }
+                    try Task.checkCancellation()
+                    if !responseCompleted {
+                        if options.requireCompleteSummary { throw truncatedSummaryError() }
+                        if !pendingFunctionIDs.isEmpty { throw AIChatServiceError.incompleteToolCall }
+                        // Only response.completed certifies an official Responses reply.
+                        // Gateways can instead use [DONE] or a clean end of the HTTP body.
+                        if provider.isOfficialOpenAI { throw AIChatServiceError.incompleteReply }
+                        try events.validate(provider)
+                    }
                     let replayOutput = completedOutput.isEmpty
                         ? outputByIndex.sorted { $0.key < $1.key }.map(\.value)
                         : completedOutput
@@ -1304,6 +1326,33 @@ enum AIChatService {
             }
             continuation.onTermination = { _ in task.cancel() }
         }
+    }
+
+    // Only a completed assistant text snapshot can fill a missing suffix. Never
+    // promote reasoning, tool arguments or an item-level "done" to an answer.
+    private static func reconcileResponseText(
+        _ output: [[String: Any]], received: Data,
+        into stream: AsyncThrowingStream<ChatStreamEvent, Error>.Continuation
+    ) throws {
+        var text = ""
+        for item in output where item["type"] as? String == "message" && item["role"] as? String == "assistant" {
+            // Only ordinary answer text has a one-to-one match with the displayed stream.
+            if let phase = item["phase"] as? String, phase != "final_answer" { return }
+            guard (item["status"] as? String ?? "completed") == "completed" else {
+                throw AIChatServiceError.incompleteReply
+            }
+            for part in item["content"] as? [[String: Any]] ?? [] where part["type"] as? String == "output_text" {
+                if let value = part["text"] as? String { text.append(value) }
+            }
+        }
+        guard !text.isEmpty else { return }
+        let snapshot = Data(text.utf8)
+        if snapshot == received { return }
+        guard snapshot.count > received.count && snapshot.prefix(received.count) == received else {
+            if text == String(decoding: received, as: UTF8.self) { return }
+            throw AIChatServiceError.incompleteReply
+        }
+        stream.yield(.text(String(decoding: snapshot.dropFirst(received.count), as: UTF8.self)))
     }
 
     private static func openAIResponsesInput(_ messages: [ChatRequestMessage]) -> [[String: Any]] {
@@ -1487,7 +1536,7 @@ enum AIChatService {
                 )
                 return request
             },
-            parse: { object in
+            parse: { object, reader in
                 var events: [ChatStreamEvent] = []
                 // usage 那一段的 choices 通常为空，先单独处理。
                 if let usage = object["usage"] as? [String: Any] {
@@ -1502,6 +1551,7 @@ enum AIChatService {
                     )))
                 }
                 let choices = object["choices"] as? [[String: Any]]
+                reader.noteStop(choices?.first?["finish_reason"] as? String)
                 if let delta = choices?.first?["delta"] as? [String: Any]
                     ?? choices?.first?["message"] as? [String: Any] {
                     events += chatCompletionContentEvents(in: delta)
@@ -1511,9 +1561,9 @@ enum AIChatService {
         )
     }
 
-    private static func claudeStreamError(_ object: [String: Any]) -> AIChatServiceError {
-        let error = object["error"] as? [String: Any]
-        if let message = error?["message"] as? String,
+    private static func streamError(_ object: [String: Any]) -> AIChatServiceError {
+        let error = object["error"] as? [String: Any] ?? object
+        if let message = error["message"] as? String ?? object["error"] as? String,
            !message.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
             return .providerStreamError(message)
         }
@@ -1570,10 +1620,8 @@ enum AIChatService {
                 )
                 return request
             },
-            parse: { object in
+            parse: { object, reader in
                 switch object["type"] as? String {
-                case "error":
-                    throw claudeStreamError(object)
                 case "message_start":
                     if let message = object["message"] as? [String: Any],
                        let usage = message["usage"] as? [String: Any] {
@@ -1583,7 +1631,10 @@ enum AIChatService {
                             totalTokens: nil
                         ))]
                     }
+                case "message_stop":
+                    reader.sawDone = true
                 case "message_delta":
+                    reader.noteStop((object["delta"] as? [String: Any])?["stop_reason"] as? String)
                     if let usage = object["usage"] as? [String: Any] {
                         return [.usage(StreamUsage(
                             promptTokens: nil,
@@ -1672,9 +1723,10 @@ enum AIChatService {
                 )
                 return request
             },
-            parse: { object in
+            parse: { object, reader in
                 var events: [ChatStreamEvent] = []
                 let candidates = object["candidates"] as? [[String: Any]]
+                reader.noteStop(candidates?.first?["finishReason"] as? String, geminiUsage: object["usageMetadata"])
                 let content = candidates?.first?["content"] as? [String: Any]
                 if let parts = content?["parts"] as? [[String: Any]] {
                     for part in parts {
@@ -1866,6 +1918,7 @@ enum AIChatService {
                     var search = NativeSearchObserver()
 
                     var events = ChatEventReader(bytes)
+                    defer { events.close() }
                     while let object = try await events.next() {
 
                         if let update = search.chat(object) {
@@ -1886,8 +1939,9 @@ enum AIChatService {
                             ))
                             continuation.yield(event)
                         }
-                        guard let choices = object["choices"] as? [[String: Any]],
-                              let choice = choices.first else { continue }
+                        let choice = (object["choices"] as? [[String: Any]])?.first
+                        events.noteStop(choice?["finish_reason"] as? String)
+                        guard let choice else { continue }
                         let delta = choice["delta"] as? [String: Any]
                             ?? choice["message"] as? [String: Any] ?? [:]
 
@@ -1927,6 +1981,7 @@ enum AIChatService {
                         }
                     }
 
+                    try events.validate(provider)
                     if !toolCallAccumulator.isEmpty {
                         guard completedToolCalls else { throw AIChatServiceError.incompleteToolCall }
                         var calls: [ToolCallInfo] = []
@@ -2026,7 +2081,6 @@ enum AIChatService {
                     let (bytes, response) = try await makeSession(for: provider).bytes(for: request)
                     try await validateStreamingResponse(response, bytes: bytes)
 
-                    var toolStopReason: String?
                     var messageStopped = false
                     var currentBlockType: String?
                     var currentBlock: [String: Any]?
@@ -2039,6 +2093,7 @@ enum AIChatService {
                     var search = NativeSearchObserver()
 
                     var events = ChatEventReader(bytes)
+                    defer { events.close() }
                     while let object = try await events.next() {
 
                         let eventType = object["type"] as? String ?? ""
@@ -2047,8 +2102,6 @@ enum AIChatService {
                             continuation.yield(.nativeSearch(update))
                         }
                         switch eventType {
-                        case "error":
-                            throw claudeStreamError(object)
                         case "message_start":
                             if let message = object["message"] as? [String: Any],
                                let usage = message["usage"] as? [String: Any] {
@@ -2060,10 +2113,9 @@ enum AIChatService {
                             }
                         case "message_stop":
                             messageStopped = true
+                            events.sawDone = true
                         case "message_delta":
-                            if let delta = object["delta"] as? [String: Any], let reason = delta["stop_reason"] as? String {
-                                toolStopReason = reason
-                            }
+                            events.noteStop((object["delta"] as? [String: Any])?["stop_reason"] as? String)
                             if let usage = object["usage"] as? [String: Any] {
                                 let event = ChatStreamEvent.usage(StreamUsage(
                                     promptTokens: nil,
@@ -2139,9 +2191,10 @@ enum AIChatService {
                         }
                     }
 
+                    try events.validate(provider)
                     guard currentBlockType != "tool_use" else { throw AIChatServiceError.incompleteToolCall }
                     if !pendingToolCalls.isEmpty {
-                        guard messageStopped, toolStopReason == "tool_use" else { throw AIChatServiceError.incompleteToolCall }
+                        guard messageStopped, events.reason == "tool_use" else { throw AIChatServiceError.incompleteToolCall }
                         pendingToolCalls[0].metadata = ["claude_content_blocks": replayBlocks]
                         let event = ChatStreamEvent.toolCalls(pendingToolCalls)
                         continuation.yield(event)
@@ -2223,20 +2276,20 @@ enum AIChatService {
                     let (bytes, response) = try await makeSession(for: provider).bytes(for: request)
                     try await validateStreamingResponse(response, bytes: bytes)
 
-                    var finishReason: String?
                     var pendingToolCalls: [ToolCallInfo] = []
                     var replayParts: [[String: Any]] = []
 
                     var search = NativeSearchObserver()
 
                     var events = ChatEventReader(bytes)
+                    defer { events.close() }
                     while let object = try await events.next() {
 
                         let candidates = object["candidates"] as? [[String: Any]]
                         if let candidate = candidates?.first, let update = search.google(candidate) {
                             continuation.yield(.nativeSearch(update))
                         }
-                        if let reason = candidates?.first?["finishReason"] as? String { finishReason = reason }
+                        events.noteStop(candidates?.first?["finishReason"] as? String, geminiUsage: object["usageMetadata"])
                         let content = candidates?.first?["content"] as? [String: Any]
                         if let parts = content?["parts"] as? [[String: Any]] {
                             replayParts.append(contentsOf: parts)
@@ -2271,8 +2324,9 @@ enum AIChatService {
                         }
                     }
 
+                    try events.validate(provider)
                     if !pendingToolCalls.isEmpty {
-                        guard finishReason == "STOP" else { throw AIChatServiceError.incompleteToolCall }
+                        guard events.reason == "STOP" else { throw AIChatServiceError.incompleteToolCall }
                         var metadata = pendingToolCalls[0].metadata ?? [:]
                         metadata["gemini_parts"] = replayParts
                         pendingToolCalls[0].metadata = metadata
@@ -2294,18 +2348,79 @@ enum AIChatService {
     /// boundaries so a partial JSON value never borrows data from another event.
     private struct ChatEventReader {
         private var input: URLSession.AsyncBytes.AsyncIterator
+        private var line: [UInt8] = []
         private var afterCR = false
         private var firstLine = true
-        private(set) var sawDone = false
+        private let task: URLSessionTask
+        private var usageDeadline: Task<Void, Error>?
+        private(set) var reason: String?
+        private var conflictingReasons = false
+        var sawDone = false
 
-        init(_ bytes: URLSession.AsyncBytes) { input = bytes.makeAsyncIterator() }
+        init(_ bytes: URLSession.AsyncBytes) {
+            input = bytes.makeAsyncIterator()
+            task = bytes.task
+        }
+
+        func close() {
+            usageDeadline?.cancel()
+            task.cancel()
+        }
+
+        // Usage can follow a stop reason (even an initial usage estimate).
+        // End immediately on a terminal event or EOF. Bound metadata-only
+        // waiting without imposing any deadline on text, reasoning or tools.
+        mutating func noteStop(_ value: String?, geminiUsage: Any? = nil) {
+            if let value {
+                let value = value.trimmingCharacters(in: .whitespacesAndNewlines)
+                switch value.lowercased() {
+                case "", "null", "none", "finish_reason_unspecified": break
+                default:
+                    if let reason, reason.lowercased() != value.lowercased() { conflictingReasons = true }
+                    reason = value
+                }
+            }
+            guard let reason else { return }
+            if let usage = geminiUsage as? [String: Any], !usage.isEmpty {
+                sawDone = true
+            } else if usageDeadline == nil, reason != "tool_use", reason != "tool_calls" {
+                usageDeadline = Task { [task] in
+                    try await Task.sleep(for: .milliseconds(350), tolerance: .milliseconds(5))
+                    task.cancel()
+                }
+            }
+        }
+
+        func validate(_ provider: ProviderConfiguration, summary: Bool = false) throws {
+            try Task.checkCancellation()
+            if let reason = reason?.lowercased() {
+                if summary && !["stop", "end_turn", "stop_sequence"].contains(reason) { throw truncatedSummaryError() }
+                if conflictingReasons || (provider.type == .google && reason != "stop") ||
+                    ["length", "model_length", "max_tokens", "max_output_tokens", "model_context_window_exceeded",
+                     "content_filter", "error", "cancelled", "pause_turn"].contains(reason) {
+                    throw AIChatServiceError.incompleteReply
+                }
+            } else if !sawDone {
+                if summary { throw truncatedSummaryError() }
+                // Unrecognized compatible gateways may legitimately end with bare EOF.
+                let host = task.originalRequest?.url?.host?.lowercased()
+                if host == "openrouter.ai" || host == URL(string: provider.type.defaultBaseURL)?.host {
+                    throw AIChatServiceError.incompleteReply
+                }
+            }
+        }
 
         mutating func next() async throws -> [String: Any]? {
-            var line: [UInt8] = []
+            guard !sawDone else { return nil }
             var pending = Data()
             var event: String?
             while true {
-                let byte = try await input.next()
+                let byte: UInt8?
+                do { byte = try await input.next() }
+                catch let error as URLError where error.code == .cancelled && usageDeadline != nil {
+                    try Task.checkCancellation()
+                    return nil
+                }
                 if let byte {
                     if afterCR && byte == 10 { afterCR = false; continue }
                     afterCR = byte == 13
@@ -2315,14 +2430,15 @@ enum AIChatService {
                     }
                 }
                 try Task.checkCancellation()
-                defer { line.removeAll(keepingCapacity: true) }
+                // Reuse ordinary SSE lines, but release large image payload buffers.
+                defer { line.removeAll(keepingCapacity: line.capacity <= 32_768) }
                 if firstLine {
                     firstLine = false
                     if line.starts(with: [0xEF, 0xBB, 0xBF]) { line.removeFirst(3) }
                 }
                 if line.isEmpty {
                     if !pending.isEmpty {
-                        guard let object = decode(pending, event: event) else {
+                        guard let object = try decode(pending, event: event) else {
                             throw AIChatServiceError.invalidResponse
                         }
                         return object
@@ -2336,19 +2452,20 @@ enum AIChatService {
                     continue
                 }
                 guard line.starts(with: "data:".utf8) else { continue }
-                let value = line.dropFirst(5).drop(while: { $0 == 32 || $0 == 9 })
+                var start = 5
+                while start < line.count && (line[start] == 32 || line[start] == 9) { start += 1 }
+                let value = line[start...]
                 if pending.isEmpty {
                     guard !value.isEmpty else { continue }
                     if value.first == 91, value.starts(with: "[DONE]".utf8),
                        value.dropFirst(6).allSatisfy({ $0 == 32 || $0 == 9 }) {
                         sawDone = true
-                        event = nil
-                        continue
+                        return nil
                     }
                     // Gateways can omit blank separators between complete objects.
                     // Keep single-line replies immediate, even before the next line arrives.
                     pending = Data(value)
-                    if let object = decode(pending, event: event) { return object }
+                    if let object = try decode(pending, event: event) { return object }
                 } else {
                     pending.append(10)
                     pending.append(contentsOf: value)
@@ -2358,9 +2475,13 @@ enum AIChatService {
             }
         }
 
-        private func decode(_ data: Data, event: String?) -> [String: Any]? {
+        private func decode(_ data: Data, event: String?) throws -> [String: Any]? {
             guard var object = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { return nil }
             if object["type"] == nil, let event, !event.isEmpty { object["type"] = event }
+            if let error = object["error"], error is [String: Any] || (error as? String)?.isEmpty == false {
+                throw streamError(object)
+            }
+            if object["type"] as? String == "error" { throw streamError(object) }
             return object
         }
     }
@@ -2374,7 +2495,7 @@ enum AIChatService {
         requireCompleteSummary: Bool,
         receivesChatImages: Bool = false,
         request: Result<URLRequest, Error>,
-        parse: @escaping @Sendable ([String: Any]) throws -> [ChatStreamEvent]
+        parse: @escaping @Sendable ([String: Any], inout ChatEventReader) throws -> [ChatStreamEvent]
     ) -> AsyncThrowingStream<ChatStreamEvent, Error> {
         AsyncThrowingStream { continuation in
             let task = Task {
@@ -2385,27 +2506,14 @@ enum AIChatService {
                     try await validateStreamingResponse(response, bytes: bytes)
 
                     var events = ChatEventReader(bytes)
-                    var completed = false
+                    defer { events.close() }
                     while let object = try await events.next() {
-                        if requireCompleteSummary {
-                            let reason = (object["choices"] as? [[String: Any]])?.first?["finish_reason"] as? String
-                                ?? (object["candidates"] as? [[String: Any]])?.first?["finishReason"] as? String
-                                ?? (object["delta"] as? [String: Any])?["stop_reason"] as? String
-                            if let reason, !reason.isEmpty {
-                                guard ["stop", "end_turn", "stop_sequence"].contains(reason.lowercased()) else {
-                                    throw truncatedSummaryError()
-                                }
-                                completed = true
-                            }
-                            if object["type"] as? String == "message_stop" { completed = true }
-                            if object["error"] != nil { throw claudeStreamError(object) }
-                        }
                         let imageEvents = receivesChatImages ? try imageDecoder.events(from: object) : []
-                        for event in try parse(object) + imageEvents {
+                        for event in try parse(object, &events) + imageEvents {
                             continuation.yield(event)
                         }
                     }
-                    if requireCompleteSummary && !completed && !events.sawDone { throw truncatedSummaryError() }
+                    try events.validate(provider, summary: requireCompleteSummary)
                     continuation.finish()
                 } catch is CancellationError {
                     continuation.finish()

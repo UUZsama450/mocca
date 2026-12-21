@@ -707,6 +707,8 @@ struct UserPreferences: Codable, Hashable, Sendable {
     var compressionModelSelection: ModelSelection?
     var compressionRetention = CompressionRetention()
     var readsRepliesFromStart = false
+    var readingStreamFollowEnabled = true
+    var followsStreamingOutput: Bool { !readsRepliesFromStart || readingStreamFollowEnabled }
     var autoScrollEnabled: Bool
     var autoScrollIdleSeconds: Int
     var chatFontScale: Double
@@ -1143,6 +1145,7 @@ struct UserPreferences: Codable, Hashable, Sendable {
         compressionRetention = (try? container.decode(CompressionRetention.self, forKey: .compressionRetention)) ?? CompressionRetention()
         compressionRetention.manualCount = max(0, compressionRetention.manualCount)
         readsRepliesFromStart = try container.decodeIfPresent(Bool.self, forKey: .readsRepliesFromStart) ?? false
+        readingStreamFollowEnabled = try container.decodeIfPresent(Bool.self, forKey: .readingStreamFollowEnabled) ?? true
         autoScrollEnabled = true
         let idleSeconds = try container.decodeIfPresent(Int.self, forKey: .autoScrollIdleSeconds) ?? 8
         autoScrollIdleSeconds = min(max(idleSeconds, 2), 64)

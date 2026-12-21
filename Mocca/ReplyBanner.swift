@@ -143,7 +143,8 @@ final class ReplyBannerPresenter: NSObject, UIGestureRecognizerDelegate {
             current = notice
             card = view
             self.pull = pull
-            view.layoutIfNeeded()
+            // The entrance animates only opacity and translation. Let UIKit
+            // resolve the constraints with the window's normal layout pass.
             view.alpha = 0
             if !UIAccessibility.isReduceMotionEnabled {
                 view.transform = CGAffineTransform(translationX: 0, y: -8)

@@ -1,6 +1,17 @@
 {
   "sourceLanguage": "zh-Hans",
   "strings": {
+    "1 条待发送": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "1 message pending"
+          }
+        }
+      }
+    },
     "1 个网页结果": {
       "extractionState": "manual",
       "localizations": {
@@ -1119,6 +1130,38 @@
           "stringUnit": {
             "state": "translated",
             "value": "从容阅读"
+          }
+        }
+      }
+    },
+    "流式输出跟随": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Follow streaming output"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "流式输出跟随"
+          }
+        }
+      }
+    },
+    "滑到底部或点按向下箭头后，自动跟随新内容。": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Follow new text after scrolling to the bottom or tapping the down arrow."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "滑到底部或点按向下箭头后，自动跟随新内容。"
           }
         }
       }
@@ -5270,6 +5313,23 @@
         }
       }
     },
+    "停止生成": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Stop generating"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "停止生成"
+          }
+        }
+      }
+    },
     "停止朗读": {
       "extractionState": "manual",
       "localizations": {
@@ -5959,13 +6019,13 @@
         }
       }
     },
-    "关闭只会停止自动整理与聊天注入；已经生成的近期记忆和已有长期记忆都会保留。": {
+    "在后台整理近期记忆时，聊天可能会短暂卡顿。关闭后，近期记忆将停止自动更新，也不会用于聊天。已有的近期和长期记忆都会保留。": {
       "extractionState": "manual",
       "localizations": {
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Disabling stops automatic organization and chat injection. Existing recent and long-term memories are kept."
+            "value": "Chat may briefly slow down while Mocca organizes recent memories in the background. When turned off, recent memories won’t update automatically or be used in chats. All existing recent and long-term memories are kept."
           }
         }
       }
@@ -6329,6 +6389,17 @@
         }
       }
     },
+    "分组": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Group"
+          }
+        }
+      }
+    },
     "分组（可选）": {
       "extractionState": "manual",
       "localizations": {
@@ -6606,6 +6677,17 @@
           "stringUnit": {
             "state": "translated",
             "value": "Delete all"
+          }
+        }
+      }
+    },
+    "删除全部模型": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Delete All Models"
           }
         }
       }
@@ -7970,6 +8052,17 @@
         }
       }
     },
+    "可选": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Optional"
+          }
+        }
+      }
+    },
     "可用": {
       "extractionState": "manual",
       "localizations": {
@@ -8429,6 +8522,23 @@
           "stringUnit": {
             "state": "translated",
             "value": "After a reply finishes, generate a short title for group chats still using a member-based placeholder."
+          }
+        }
+      }
+    },
+    "未能确认回复完整，内容可能有缺失。": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "The reply may be incomplete. Completion could not be verified."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "未能确认回复完整，内容可能有缺失。"
           }
         }
       }
@@ -10882,6 +10992,45 @@
         }
       }
     },
+    "providerEditor.models": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Models"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "模型"
+          }
+        }
+      }
+    },
+    "保存后，将从此服务商移除全部模型。": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "All models will be removed from this provider when you save."
+          }
+        }
+      }
+    },
+    "已添加的模型（%@）": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Added Models (%@)"
+          }
+        }
+      }
+    },
     "已选择": {
       "extractionState": "manual",
       "localizations": {
@@ -11501,6 +11650,40 @@
           "stringUnit": {
             "state": "translated",
             "value": "Task"
+          }
+        }
+      }
+    },
+    "原附件无法读取，消息未重新发送。": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "An original attachment is unavailable. The message was not resent."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "原附件无法读取，消息未重新发送。"
+          }
+        }
+      }
+    },
+    "未发送": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Not sent"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "未发送"
           }
         }
       }
@@ -18889,19 +19072,19 @@
         }
       }
     },
-    "点下方“从列表添加”从供应商目录添加，或手动输入模型 ID": {
+    "从列表选择模型，或手动输入模型 ID。": {
       "extractionState": "manual",
       "localizations": {
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Tap “Add from list” to add models from the provider catalog, or enter a model ID manually."
+            "value": "Choose a model from the provider’s catalog or enter a model ID manually."
           }
         },
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "点下方“从列表添加”从服务商目录添加，或手动输入模型 ID"
+            "value": "从列表选择模型，或手动输入模型 ID。"
           }
         }
       }
@@ -19929,6 +20112,17 @@
         }
       }
     },
+    "立即发": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Send now"
+          }
+        }
+      }
+    },
     "立即发送": {
       "localizations": {
         "en": {
@@ -20111,6 +20305,17 @@
           "stringUnit": {
             "state": "translated",
             "value": "Wait time"
+          }
+        }
+      }
+    },
+    "等回复": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Waiting"
           }
         }
       }
@@ -23694,19 +23899,19 @@
         }
       }
     },
-    "输入供应商使用的完整模型 ID。": {
+    "输入完整的模型 ID，不能与列表中的 ID 重复。": {
       "extractionState": "manual",
       "localizations": {
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Enter the full model ID used by the provider."
+            "value": "Enter a full model ID that isn’t already in the list."
           }
         },
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "输入服务商使用的完整模型 ID。"
+            "value": "输入完整的模型 ID，不能与列表中的 ID 重复。"
           }
         }
       }
@@ -24885,13 +25090,13 @@
         }
       }
     },
-    "选择一个服务商，填写 API Key，再到编辑页底部的“模型”中获取并添加聊天模型。": {
+    "选择服务商并填写 API Key，然后切换到“模型”添加聊天模型。": {
       "extractionState": "manual",
       "localizations": {
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Choose a provider, enter your API key, then fetch and add a chat model under Models at the bottom of the editor."
+            "value": "Choose a provider, enter your API key, then switch to Models to add a chat model."
           }
         }
       }

@@ -831,7 +831,7 @@ struct MessageMarkdownView: View {
                     makeAttributedText: {
                         unifiedAttributedText(blocks: renderedBlocks)
                     },
-                    renderSignature: "\(text.hashValue)|\(fitsSingleLineBubble)|\(MarkdownReadingRhythm.layoutSignature)|\(fontSize)|\(lineSpacing)|\(resolvedListItemSpacing)|\(resolvedBlockSpacingScale)|\(rendersMarkdown)|\(fontName ?? "system")|\(String(describing: foregroundColor))|\(String(describing: largeHeadingColor))|\(String(describing: smallHeadingColor))|\(String(describing: resolvedLinkColor))|\(citationRenderSignature)|\(assistantColors?.hashValue ?? 0)",
+                    renderSignature: "\(isStreaming)|\(text.hashValue)|\(fitsSingleLineBubble)|\(MarkdownReadingRhythm.layoutSignature)|\(fontSize)|\(lineSpacing)|\(resolvedListItemSpacing)|\(resolvedBlockSpacingScale)|\(rendersMarkdown)|\(fontName ?? "system")|\(String(describing: foregroundColor))|\(String(describing: largeHeadingColor))|\(String(describing: smallHeadingColor))|\(String(describing: resolvedLinkColor))|\(citationRenderSignature)|\(assistantColors?.hashValue ?? 0)",
                     linkColor: UIColor(resolvedLinkColor),
                     selectionTintColor: UIColor(selectionTintColor),
                     widthPolicy: resolvedCompactMaximumWidth.map { .fit(maxWidth: $0) } ?? .fill,
@@ -840,6 +840,7 @@ struct MessageMarkdownView: View {
                     preparesDisclosureContent: preparesDisclosureContent,
                     reasoningInk: reasoningInk(),
                     usesSharedMeasurementCache: !isStreaming,
+                    updatesProseTail: isStreaming && !isUserMessage && !isReasoningText && citationSources.isEmpty,
                     preparationSource: settledPreparationSource,
                     shortQuotePreparationSource: shortQuotePreparationSource(
                         renderedBlocks, existingPreparationSource: settledPreparationSource
@@ -849,12 +850,9 @@ struct MessageMarkdownView: View {
                     versionFlashSegmentIndex: versionFlashSegmentIndex,
                     onOpenURL: { url in openURL(url) }
                 )
-                // A completed reply must not inherit TextKit geometry from its
-                // streaming instance. The stale instance can retain excess
-                // height even after revisiting the conversation; replacing
-                // only this native text view clears that layout state without
-                // changing the message, its Markdown, or the outer row.
-                .id(nativeTextLayoutPhaseID)
+                // Keep the native host for ordinary long replies. Completion still
+                // clears local sizes and verifies the final text before reusing layout.
+                .id(isStreaming || canFinishInPlace(renderedBlocks))
                 .conditionalFillWidth(fillsAvailableWidth && !fitsSingleLineBubble && resolvedCompactMaximumWidth == nil)
             } else if selectionRoute == .mixed {
                 mixedContent(blocks: renderedBlocks)
@@ -874,6 +872,19 @@ struct MessageMarkdownView: View {
         }
         .task(id: citationSources.map(\.id).joined(separator: "|")) {
             await loadCitationFavicons()
+        }
+    }
+
+    private func canFinishInPlace(_ blocks: [MarkdownRenderBlock]) -> Bool {
+        // Preserve the clean TextKit host for mixed, interactive and custom-font content.
+        guard !isUserMessage, !isReasoningText, !fitsSingleLineBubble, fontName == nil,
+              citationSources.isEmpty, text.utf16.count >= 1_024,
+              text.rangeOfCharacter(from: CharacterSet(charactersIn: "[<$\\")) == nil else {
+            return false
+        }
+        return !blocks.contains { block in
+            if case .horizontalRule = block.kind { return true }
+            return false
         }
     }
 
@@ -1545,7 +1556,7 @@ private final class StreamingProseMeasurement {
             }
         }
         if let layout, layout.container.size.width == width,
-           layout.storage.length > 32, text.length > layout.storage.length {
+           layout.storage.length > 32, text.length >= layout.storage.length {
             let previousLength = layout.storage.length
             let candidateEnd = previousLength - 32
             let boundary = (layout.storage.string as NSString)
@@ -1603,6 +1614,7 @@ private struct UnifiedSelectableProseText: UIViewRepresentable {
     var preparesDisclosureContent = false
     var reasoningInk: ReasoningInkUpdate?
     let usesSharedMeasurementCache: Bool
+    var updatesProseTail = false
     let preparationSource: String?
     // Mixed prose reuses immutable preparation without changing its initial
     // content-deferral or link-style timing.
@@ -1657,6 +1669,7 @@ private struct UnifiedSelectableProseText: UIViewRepresentable {
                     + " \(traceContext.traceSummary)"
             )
         }
+        if skipsRetiredPreparation(context) { return textView }
         applyOrDeferInitialContent(to: textView, coordinator: context.coordinator)
         prepareCompactLayoutIfNeeded(
             for: textView,
@@ -1672,6 +1685,7 @@ private struct UnifiedSelectableProseText: UIViewRepresentable {
 
     func updateUIView(_ uiView: UIView, context: Context) {
         guard let textView = selectableTextView(in: uiView) else { return }
+        guard !skipsRetiredPreparation(context) else { return }
         textView.preparesDisclosureContent = preparesDisclosureContent
         context.coordinator.textView = textView
         textView.usesVisibleGlyphHitTesting = usesCompactBubbleHitTesting
@@ -1693,6 +1707,7 @@ private struct UnifiedSelectableProseText: UIViewRepresentable {
         context: Context
     ) -> CGSize? {
         guard let textView = selectableTextView(in: uiView) else { return nil }
+        guard !skipsRetiredPreparation(context) else { return nil }
         // A measured size is sufficient for an unattached duplicate host.
         // Real content is installed synchronously before the host is displayed.
         if canDeferInitialContent(in: textView, coordinator: context.coordinator),
@@ -1752,6 +1767,15 @@ private struct UnifiedSelectableProseText: UIViewRepresentable {
 
     private func selectableTextView(in uiView: UIView) -> GlyphSelectableTextView? {
         Self.selectableTextView(in: uiView)
+    }
+
+    // Only bypass first installation into a retired, full-width prose host.
+    // Keep the real UITextView and leave its signature unset. A current host
+    // can still install and measure it normally. Never cache an empty size.
+    private func skipsRetiredPreparation(_ context: Context) -> Bool {
+        guard context.coordinator.appliedSignature == nil, usesSharedMeasurementCache,
+              case .fill = widthPolicy else { return false }
+        return context.environment.nativeChatTextHost?.isRetired == true
     }
 
     private func canDeferInitialContent(in textView: GlyphSelectableTextView, coordinator: Coordinator) -> Bool {
@@ -1831,7 +1855,7 @@ private struct UnifiedSelectableProseText: UIViewRepresentable {
     ) -> CGSize {
         StreamLayoutWorkProbe.hit("text.measure.request")
         #if PROSE_MEASUREMENT_REUSE_CANDIDATE
-        if usesSharedMeasurementCache { coordinator.streamingMeasurement = nil }
+        defer { if usesSharedMeasurementCache { coordinator.streamingMeasurement = nil } }
         #endif
         updateHorizontalRuleAttachments(in: textView, attachments: coordinator.horizontalRuleAttachments, width: width)
 
@@ -1853,9 +1877,11 @@ private struct UnifiedSelectableProseText: UIViewRepresentable {
         // to SwiftUI, so sizeThatFits must not mutate its bounds or force its
         // attached layout/drawing tree through a full-document pass.
         StreamLayoutWorkProbe.hit("text.measure.miss")
-        let measurementStartedAt = ProcessInfo.processInfo.systemUptime
+        // The final pass can use the detached layout once. It validates width
+        // and attributed text, and never publishes that size to the shared cache.
         #if PROSE_MEASUREMENT_REUSE_CANDIDATE
-        if !usesSharedMeasurementCache, !fitsSingleLineBubble, coordinator.horizontalRuleAttachments.isEmpty {
+        if (!usesSharedMeasurementCache || coordinator.streamingMeasurement != nil),
+           !fitsSingleLineBubble, coordinator.horizontalRuleAttachments.isEmpty {
             let measurement = coordinator.streamingMeasurement ?? StreamingProseMeasurement()
             coordinator.streamingMeasurement = measurement
             let usedRect = measurement.usedRect(for: textView.attributedText, width: width)
@@ -2008,7 +2034,7 @@ private struct UnifiedSelectableProseText: UIViewRepresentable {
         coordinator.naturalWidthSignature = nil
         coordinator.naturalTextWidth = nil
         coordinator.measuredLayoutSizes.removeAll(keepingCapacity: true)
-        textView.attributedText = attributedText
+        textView.installProse(attributedText, updatingTail: updatesProseTail)
         coordinator.horizontalRuleAttachments = horizontalRuleAttachments(in: textView)
         if !preparesInitialLinkStyle {
             textView.linkTextAttributes = linkAttributes
@@ -2823,6 +2849,7 @@ private final class GlyphSelectableTextView: UITextView {
             attachOuterScrollViewObservationIfNeeded()
             invalidateViewportDrawingIfNeeded(force: true, reason: "window-attach")
         } else {
+            previousStreamingProse = nil
             decorationLayoutManager.clearReasoningInk()
             DrawerViewportRefreshFreeze.remove(self)
             drawerViewportRefreshKey = nil
@@ -2838,6 +2865,54 @@ private final class GlyphSelectableTextView: UITextView {
 
     override func caretRect(for position: UITextPosition) -> CGRect {
         .zero
+    }
+
+    // Compare the renderer's inputs. TextKit can substitute fonts in its storage.
+    private var previousStreamingProse: NSAttributedString?
+
+    func installProse(_ next: NSAttributedString, updatingTail: Bool) {
+        if updatingTail {
+            // Keep only the most recent renderer input. TextKit may substitute
+            // fallback fonts in its storage. Leave live layout on the normal path.
+            previousStreamingProse = next.length >= 1_024 ? next.copy() as? NSAttributedString : nil
+            attributedText = next
+            return
+        }
+        let previous = previousStreamingProse
+        previousStreamingProse = nil
+        guard let previous, previous.length == textStorage.length,
+              next.length >= previous.length,
+              !hasInteractiveRuns(previous), !hasInteractiveRuns(next) else {
+            attributedText = next
+            return
+        }
+
+        // Replace whole paragraphs, including the moving fade. Cutting through
+        // a paragraph can change wrapping when TextKit fixes fallback fonts.
+        let tail = NSRange(location: previous.length - 32, length: 32)
+        let cut = (previous.string as NSString).paragraphRange(for: tail).location
+        let prefix = NSRange(location: 0, length: cut)
+        guard cut > 0, (next.string as NSString).paragraphRange(for: tail).location == cut,
+              previous.attributedSubstring(from: prefix).isEqual(to: next.attributedSubstring(from: prefix)) else {
+            attributedText = next
+            return
+        }
+        textStorage.replaceCharacters(
+            in: NSRange(location: cut, length: previous.length - cut),
+            with: next.attributedSubstring(from: NSRange(location: cut, length: next.length - cut))
+        )
+    }
+
+    private func hasInteractiveRuns(_ text: NSAttributedString) -> Bool {
+        var found = false
+        text.enumerateAttributes(in: NSRange(location: 0, length: text.length),
+                                 options: .longestEffectiveRangeNotRequired) { attributes, _, stop in
+            if attributes[.attachment] != nil || attributes[.link] != nil {
+                found = true
+                stop.pointee = true
+            }
+        }
+        return found
     }
 
     func contentDidChangeForViewportDrawing() {
@@ -5514,7 +5589,7 @@ private struct HTMLPreviewWebView: UIViewRepresentable {
 }
 
 // Only immutable preparation crosses the streaming/settled boundary. The native
-// text view still gets replaced at completion to discard stale TextKit geometry.
+// view owns its own layout and validates the final revision separately.
 @MainActor
 private final class CompletionProsePreparationCache: NSObject {
     static let shared = CompletionProsePreparationCache()

@@ -226,7 +226,7 @@ enum PromptInjectionEngine {
         systemPrompt: String?,
         messages: [ChatRequestMessage],
         instructions: [InstructionInjection],
-        books: [WorldBook]
+        matches: [WorldBookEntry]
     ) -> Result {
         var system = systemPrompt ?? ""
         var output = messages
@@ -239,19 +239,15 @@ enum PromptInjectionEngine {
             system = system.isEmpty ? joined : system + "\n\n" + joined
         }
 
-        applyWorldBooks(books, system: &system, messages: &output)
+        applyWorldBooks(matches, system: &system, messages: &output)
 
         let cleanedSystem = system.trimmingCharacters(in: .whitespacesAndNewlines)
         return Result(systemPrompt: cleanedSystem.isEmpty ? nil : cleanedSystem, messages: output)
     }
 
-    private static func applyWorldBooks(
-        _ books: [WorldBook],
-        system: inout String,
-        messages: inout [ChatRequestMessage]
-    ) {
+    static func matchingEntries(books: [WorldBook], messages: [ChatRequestMessage]) -> [WorldBookEntry] {
         let activeBooks = books.filter(\.enabled)
-        guard !activeBooks.isEmpty else { return }
+        guard !activeBooks.isEmpty else { return [] }
 
         func recentMessages(depth rawDepth: Int) -> [(role: String, content: String)] {
             let depth = max(1, rawDepth)
@@ -266,7 +262,10 @@ enum PromptInjectionEngine {
             return collected.reversed()
         }
 
-        func matchesKeyword(_ entry: WorldBookEntry, in context: String) -> Bool {
+        // Adjacent entries commonly use the same scan depth. Retain just
+        // one joined window, never one full string per possible depth.
+        var window: (depth: Int, text: String, lowercase: String?)?
+        func matchesKeyword(_ entry: WorldBookEntry, in context: String, joined: Bool = false) -> Bool {
             for raw in entry.keywords {
                 let keyword = raw.trimmingCharacters(in: .whitespaces)
                 guard !keyword.isEmpty else { continue }
@@ -281,8 +280,15 @@ enum PromptInjectionEngine {
                     }
                 } else if entry.caseSensitive {
                     if context.contains(keyword) { return true }
-                } else if context.lowercased().contains(keyword.lowercased()) {
-                    return true
+                } else {
+                    let lower: String
+                    if joined {
+                        lower = window?.lowercase ?? context.lowercased()
+                        window?.lowercase = lower
+                    } else {
+                        lower = context.lowercased()
+                    }
+                    if lower.contains(keyword.lowercased()) { return true }
                 }
             }
             return false
@@ -295,8 +301,10 @@ enum PromptInjectionEngine {
 
             let rounds = min(max(entry.injectionRounds, 0), 200)
             if rounds <= 0 {
-                let context = recent.map(\.content).joined(separator: "\n")
-                return matchesKeyword(entry, in: context)
+                if window?.depth != recent.count {
+                    window = (recent.count, recent.map(\.content).joined(separator: "\n"), nil)
+                }
+                return matchesKeyword(entry, in: window?.text ?? "", joined: true)
             }
 
             var userTurnsSinceMatch = 0
@@ -316,6 +324,7 @@ enum PromptInjectionEngine {
         var seq = 0
         for book in activeBooks {
             for entry in book.entries {
+                guard !Task.isCancelled else { return [] }
                 let depth = min(max(entry.scanDepth <= 0 ? 1 : entry.scanDepth, 1), 200)
                 let context: [(role: String, content: String)]
                 if let cached = contextCache[depth] {
@@ -330,7 +339,7 @@ enum PromptInjectionEngine {
                 seq += 1
             }
         }
-        guard !triggered.isEmpty else { return }
+        guard !triggered.isEmpty else { return [] }
 
         triggered.sort {
             if $0.entry.priority != $1.entry.priority {
@@ -339,6 +348,15 @@ enum PromptInjectionEngine {
             return $0.seq < $1.seq
         }
 
+        return triggered.map(\.entry)
+    }
+
+    private static func applyWorldBooks(
+        _ matches: [WorldBookEntry],
+        system: inout String,
+        messages: inout [ChatRequestMessage]
+    ) {
+        guard !matches.isEmpty else { return }
         func joinContents(_ entries: [WorldBookEntry]) -> String {
             entries
                 .map { $0.content.trimmingCharacters(in: .whitespacesAndNewlines) }
@@ -366,8 +384,8 @@ enum PromptInjectionEngine {
         }
 
         var byPosition: [WorldBookInjectionPosition: [WorldBookEntry]] = [:]
-        for item in triggered {
-            byPosition[item.entry.position, default: []].append(item.entry)
+        for entry in matches {
+            byPosition[entry.position, default: []].append(entry)
         }
 
         let beforeContent = joinContents(byPosition[.beforeSystemPrompt] ?? [])

@@ -294,7 +294,12 @@ struct ComposerNativeTextInput: UIViewRepresentable {
         _ proposal: ProposedViewSize, uiView: ComposerInputTextView, context: Context
     ) -> CGSize? {
         guard let width = proposal.width, width > 0 else { return nil }
-        return uiView.composerSize(fitting: width)
+        // A hosting view may probe several widths in one pass. Measuring the
+        // active UITextView at a trial width can change its scrollable extent.
+        // Real width changes are measured again in layoutSubviews.
+        let liveWidth = uiView.bounds.width
+        let height = uiView.composerSize(fitting: liveWidth > 0 ? liveWidth : width).height
+        return CGSize(width: width, height: height)
     }
 
     static func dismantleUIView(_ view: ComposerInputTextView, coordinator: Coordinator) {
@@ -393,9 +398,6 @@ final class ComposerInputTextView: UITextView {
     private var isUpdatingUnchangedMarkedText = false
     private var keyboardTransitionDeadline: TimeInterval = 0
     private var keyboardScreenFrame: CGRect?
-    private var needsImmediateSelectionLayout = false
-    private weak var selectionDisplay: UITextSelectionDisplayInteraction?
-
     /// Reuse the existing keyboard deadline. A focused or dismissing editor
     /// keeps the established send entrance; only a settled, unfocused editor
     /// supplies the new composer origin. No extra keyboard observer is needed.
@@ -474,22 +476,56 @@ final class ComposerInputTextView: UITextView {
         publishMeasuredHeight(deferred: true)
     }
 
-    override func layoutSubviews() {
-        super.layoutSubviews()
-        if needsImmediateSelectionLayout, !isApplyingNativeEdit {
-            needsImmediateSelectionLayout = false
-            if isFirstResponder {
-                if selectionDisplay == nil {
-                    selectionDisplay = interactions.compactMap { $0 as? UITextSelectionDisplayInteraction }.first
-                }
-                // A nonanimated height change must not display the previous
-                // line's cursor for one frame. Keep UIKit's normal idle blink.
-                UIView.performWithoutAnimation {
-                    selectionDisplay?.layoutManagedSubviews()
-                    selectionDisplay?.cursorView.resetBlinkAnimation()
-                }
+    override func caretRect(for position: UITextPosition) -> CGRect {
+        var rect = super.caretRect(for: position)
+        // A combining mark earlier on the line can make TextKit report the
+        // leading edge just before Pinyin's trailing separator. Keep the IME's
+        // text and selection intact and use its adjacent, same-line endpoint.
+        guard abs(rect.minX) <= 0.5, rect.height > 0, let marked = markedTextRange,
+              let selection = selectedTextRange, selection.isEmpty,
+              compare(position, to: selection.end) == .orderedSame,
+              compare(position, to: marked.start) == .orderedDescending,
+              offset(from: position, to: marked.end) == 1,
+              compare(marked.end, to: endOfDocument) == .orderedSame,
+              baseWritingDirection(for: position, in: .backward) != .rightToLeft,
+              let suffix = textRange(from: position, to: marked.end),
+              text(in: suffix) == "\u{2006}", let font else { return rect }
+        let end = super.caretRect(for: marked.end)
+        let x = end.minX - ("\u{2006}" as NSString).size(withAttributes: [.font: font]).width
+        if abs(end.minY - rect.minY) < 1, x > 1, x < bounds.width {
+            let scale = max(1, traitCollection.displayScale)
+            rect.origin.x = (x * scale).rounded() / scale
+        }
+        return rect
+    }
+
+    override var frame: CGRect {
+        didSet {
+            // Growing the editor can start a second reveal after UIKit has
+            // already placed the end of a multi-line insertion at the bottom.
+            guard oldValue.height > 0, bounds.height > oldValue.height,
+                  oldValue.width == bounds.width, contentSize.height > bounds.height,
+                  abs(bounds.maxY - contentSize.height) < 1, isFirstResponder,
+                  !isTracking, !isDragging, !isDecelerating, markedTextRange == nil,
+                  selectedRange.location == textStorage.length else { return }
+            if #available(iOS 17.4, *) {
+                stopScrollingAndZooming()
+            } else {
+                setContentOffset(contentOffset, animated: false)
             }
         }
+
+        willSet {
+            guard newValue.width != bounds.width, bounds.width > 0, newValue.width > 0,
+                  !isFirstResponder, hasText else { return }
+            // On a real resize, let UIKit reflow the reading position before
+            // committing the new frame. Reuse this measurement in layout.
+            _ = composerSize(fitting: newValue.width)
+        }
+    }
+
+    override func layoutSubviews() {
+        super.layoutSubviews()
         placeholderLabel.frame = CGRect(x: 0, y: 0, width: bounds.width, height: font?.lineHeight ?? 21)
         if !editingHeightPublicationScheduled, needsHeightCheck {
             publishMeasuredHeight(deferred: true)
@@ -547,10 +583,6 @@ final class ComposerInputTextView: UITextView {
         let publish: @MainActor @Sendable () -> Void = { [weak self] in
             guard let self, !self.isRetired, self.heightPublicationRevision == revision else { return }
             self.pendingHeightMeasurement = nil
-            if self.lastMeasuredHeight != measured {
-                self.needsImmediateSelectionLayout = true
-                self.setNeedsLayout()
-            }
             self.lastMeasuredWidth = width
             self.lastMeasuredHeight = measured
             self.isPublishingEditedHeight = !deferred
@@ -612,6 +644,15 @@ final class ComposerInputTextView: UITextView {
             let settledAtLowerOffset = bottom < clamp.previousOffsetY - 0.5
                 && abs(offset.y - bottom) <= 0.5
             guard clampStillApplies || settledAtLowerOffset else { return }
+            // Only large drafts need a full pass to prevent a late estimate
+            // beyond the last line. Use the storage length as a cheap upper
+            // bound on character count, without scanning text on backspace.
+            if offset.y > 0, abs(offset.y - bottom) < 1,
+               self.textStorage.length >= ComposerPastePolicy.longPasteCharacterThreshold,
+               self.selectedRange.location == self.textStorage.length,
+               let layout = self.textLayoutManager {
+                layout.ensureLayout(for: layout.documentRange)
+            }
             // The public setter records the position. Both assignments land
             // in the same turn, so the half-point step is never rendered.
             UIView.performWithoutAnimation {
@@ -663,11 +704,23 @@ final class ComposerInputTextView: UITextView {
         composerSizeRequests += 1
         #endif
         let lineHeight = font?.lineHeight ?? 21
+        var heightBudget = lineHeight * 5
         let natural: CGFloat
         if let cachedNaturalSize, cachedNaturalSize.width == width {
             natural = cachedNaturalSize.height
         } else {
-            natural = super.sizeThatFits(CGSize(width: width, height: .greatestFiniteMagnitude)).height
+            if bounds.width == width, let layout = textLayoutManager, textContainer.size.width == width {
+                // Ask TextKit for only the fragments needed to reach the height cap.
+                // Include the empty final line when the draft ends in a newline.
+                var measuredHeight: CGFloat = 0
+                layout.enumerateTextLayoutFragments(from: nil, options: [.ensuresLayout, .ensuresExtraLineFragment]) { fragment in
+                    measuredHeight = fragment.layoutFragmentFrame.maxY
+                    return measuredHeight < heightBudget
+                }
+                natural = measuredHeight
+            } else {
+                natural = super.sizeThatFits(CGSize(width: width, height: .greatestFiniteMagnitude)).height
+            }
             cachedNaturalSize = CGSize(width: width, height: natural)
             #if COMPOSER_INPUT_MEASUREMENT_PROBE
             textMeasurementCount += 1
@@ -675,7 +728,6 @@ final class ComposerInputTextView: UITextView {
         }
         // Grow naturally up to five lines, while leaving room for the chat
         // above the keyboard. Round the available budget down to whole lines.
-        var heightBudget = lineHeight * 5
         if let environment {
             var bottom = environment.windowBounds.maxY - environment.safeAreaInsets.bottom
             // A freshly-created editor may join an already-open keyboard.
@@ -714,7 +766,7 @@ final class ComposerInputTextView: UITextView {
         layer.add(motion, forKey: "composer.wrap")
     }
 
-    private func performNativeEdit(_ edit: () -> Void) {
+    private func performNativeEdit(inserting replacement: String = "", _ edit: () -> Void) {
         let previousHeight = contentSize.height
         let previousY = contentOffset.y
         let previousRevision = revision
@@ -732,14 +784,32 @@ final class ComposerInputTextView: UITextView {
                 }
             }
         }
-        edit()
+
+        guard nativeEditDepth == 1, replacement.utf16.count > 1,
+              replacement.contains(where: \.isNewline) else {
+            edit()
+            return
+        }
+        // A multi-paragraph paste can start a scroll toward an estimated
+        // endpoint. Resolve it once, leaving ordinary typing and Return alone.
+        UIView.performWithoutAnimation(edit)
+        guard contentSize.height > bounds.height, let layout = textLayoutManager else { return }
+        layout.ensureLayout(for: layout.documentRange)
+        setNeedsLayout()
+        layoutIfNeeded()
+        // Let UIKit reveal the insertion only if the final line still falls below the viewport.
+        if contentSize.height > bounds.maxY + 1, isFirstResponder,
+           !isTracking, !isDragging, !isDecelerating,
+           selectedRange.length == 0, selectedRange.location == textStorage.length {
+            scrollRangeToVisible(selectedRange)
+        }
     }
 
     override func insertText(_ text: String) {
         let previous = isHandlingCompositionCommit
         isHandlingCompositionCommit = previous || markedTextRange != nil
         defer { isHandlingCompositionCommit = previous }
-        performNativeEdit { super.insertText(text) }
+        performNativeEdit(inserting: text) { super.insertText(text) }
     }
 
     // Geometry updates may synchronously ask SwiftUI to update this editor
@@ -790,7 +860,7 @@ final class ComposerInputTextView: UITextView {
     }
 
     override func replace(_ range: UITextRange, withText text: String) {
-        performNativeEdit { super.replace(range, withText: text) }
+        performNativeEdit(inserting: text) { super.replace(range, withText: text) }
     }
 
     override func canPerformAction(_ action: Selector, withSender sender: Any?) -> Bool {
@@ -880,7 +950,7 @@ final class ComposerInputTextView: UITextView {
         manager?.beginUndoGrouping()
         // Native insertText replaces the selected range and owns the undo edit;
         // assigning .text here would lose the native selection/undo operation.
-        performNativeEdit { super.insertText(string) }
+        performNativeEdit(inserting: string) { super.insertText(string) }
         manager?.endUndoGrouping()
         manager?.setActionName("粘贴")
         observeNativeTextChange()
@@ -944,9 +1014,11 @@ final class ComposerInputTextView: UITextView {
     }
 
     private func updatePlaceholder() {
-        placeholderLabel.text = placeholder
-        placeholderLabel.isHidden = !(text ?? "").isEmpty
-        accessibilityLabel = placeholder
+        if placeholderLabel.text != placeholder {
+            placeholderLabel.text = placeholder
+            accessibilityLabel = placeholder
+        }
+        placeholderLabel.isHidden = hasText
     }
 
     private func restoreFocusIfNeeded(_ request: ComposerLongPasteRequest) {

@@ -383,15 +383,28 @@ struct AssistantNotificationSender: Sendable {
     let imageData: Data?
 
     @MainActor
-    init(profile: AssistantProfile, accentColor: UIColor) {
-        identifier = "mocca-assistant:\(profile.id.uuidString)"
-        name = profile.name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    static func prepare(profile: AssistantProfile, accentColor: UIColor) -> Task<Self, Never> {
+        let identifier = "mocca-assistant:\(profile.id.uuidString)"
+        let name = profile.name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
             ? L10n.lookup("助手") : profile.name
-        imageData = Self.avatar(profile: profile, accentColor: accentColor).pngData()
+        // Retain the original file image before an avatar edit can remove
+        // it. No chat or profile is captured by the rendering task.
+        let customImage = AssistantMediaStore.image(for: profile.avatar)
+        let asset = profile.assetAvatarName
+        let emoji = profile.emojiAvatar
+        let traits = UITraitCollection.current
+        // Asset lookup, drawing and PNG compression can run independently
+        // of the first visible frame.
+        return Task.detached(priority: .utility) {
+            var data: Data?
+            traits.performAsCurrent {
+                data = avatar(customImage: customImage, asset: asset, emoji: emoji, accentColor: accentColor).pngData()
+            }
+            return Self(identifier: identifier, name: name, imageData: data)
+        }
     }
 
-    @MainActor
-    private static func avatar(profile: AssistantProfile, accentColor: UIColor) -> UIImage {
+    private static func avatar(customImage: UIImage?, asset: String?, emoji: String?, accentColor: UIColor) -> UIImage {
         let size: CGFloat = 128
         let rect = CGRect(x: 0, y: 0, width: size, height: size)
         let format = UIGraphicsImageRendererFormat()
@@ -400,17 +413,17 @@ struct AssistantNotificationSender: Sendable {
             UIBezierPath(ovalIn: rect).addClip()
             UIColor.systemBackground.setFill()
             context.fill(rect)
-            if let image = AssistantMediaStore.image(for: profile.avatar)
-                ?? profile.assetAvatarName.flatMap({ UIImage(named: $0) }),
+            if let image = customImage
+                ?? asset.flatMap({ UIImage(named: $0) }),
                image.size.width > 0, image.size.height > 0 {
                 let scale = max(size / image.size.width, size / image.size.height)
                 let target = CGSize(width: image.size.width * scale, height: image.size.height * scale)
                 image.draw(in: CGRect(x: (size - target.width) / 2, y: (size - target.height) / 2,
                                       width: target.width, height: target.height))
             } else {
-                accentColor.withAlphaComponent(profile.emojiAvatar == nil ? 0.12 : 0.11).setFill()
+                accentColor.withAlphaComponent(emoji == nil ? 0.12 : 0.11).setFill()
                 context.fill(rect)
-                if let emoji = profile.emojiAvatar {
+                if let emoji {
                     let text = emoji as NSString
                     let attributes: [NSAttributedString.Key: Any] = [.font: UIFont.systemFont(ofSize: size * 0.5)]
                     let textSize = text.size(withAttributes: attributes)
@@ -481,7 +494,7 @@ final class IOSBackgroundGenerationManager {
 
     private struct Run {
         let assistantName: String
-        let notificationSender: AssistantNotificationSender?
+        let notificationSender: Task<AssistantNotificationSender, Never>?
         let conversationID: UUID
         let detail: String
         var activityID: String?
@@ -516,7 +529,7 @@ final class IOSBackgroundGenerationManager {
                 ? L10n.lookup("助手")
                 : assistant.name,
             notificationSender: settings.enabled && settings.notificationsEnabled
-                ? AssistantNotificationSender(profile: assistant, accentColor: accentColor) : nil,
+                ? AssistantNotificationSender.prepare(profile: assistant, accentColor: accentColor) : nil,
             conversationID: conversationID,
             detail: L10n.lookup("正在生成回复…"),
             activityID: nil,
@@ -703,6 +716,16 @@ final class IOSBackgroundGenerationManager {
         }
         completeContinuedProcessing(for: run, success: false)
         endBackgroundTaskIfIdle()
+    }
+
+    // Transfer the only writer to the ordered store job. cancel(runID:)
+    // can now tear down the activity immediately without touching its files.
+    func takeStoppedJournal(runID: UUID, message: ChatMessage) -> PendingGenerationCompletionJournal.Writer? {
+        guard var run = runs[runID], message.status == .cancelled,
+              run.journaledMessage == message, let writer = run.completionWriter else { return nil }
+        run.completionWriter = nil
+        runs[runID] = run
+        return writer
     }
 
     func cancel(runID: UUID) {
@@ -908,7 +931,7 @@ final class IOSBackgroundGenerationManager {
                 endBackgroundTaskIfIdle()
             }
             let content = await AssistantReplyNotification.content(
-                sender: sender, title: title, body: body,
+                sender: await sender?.value, title: title, body: body,
                 conversationID: conversationID, notificationID: notificationID
             )
             let request = UNNotificationRequest(identifier: notificationID.uuidString, content: content, trigger: nil)

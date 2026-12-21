@@ -1,12 +1,12 @@
 # Source baseline
 
-## Main branch · 1.0.14 (5507)
+## Main branch · 1.0.15 (5532)
 
-All 181 product files match iPhone build 5507 byte for byte, including the app, Live Activity extension, Xcode project, shared configuration and package lockfile.
+All 181 product files match iPhone build 5532 byte for byte, including the app, Live Activity extension, Xcode project, shared configuration and package lockfile.
 
-主分支的 181 个产品文件与 iPhone 构建 5507 逐字节一致，涵盖主应用、实时活动扩展、Xcode 工程、共享配置和依赖锁定文件。
+主分支的 181 个产品文件与 iPhone 构建 5532 逐字节一致，涵盖主应用、实时活动扩展、Xcode 工程、共享配置和依赖锁定文件。
 
-[SHA-256 / 校验清单](SOURCE_5507_SHA256.json)
+[SHA-256 / 校验清单](SOURCE_5532_SHA256.json)
 
 ## Source release 1.0.14 (5470)
 

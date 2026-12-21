@@ -1057,6 +1057,11 @@ private final class NativeTranscriptGeometryRelay {
     var geometry: NativeChatScrollGeometry?
     var codeFrames: [UUID: CGRect] = [:]
     var acceptedMessageFrames: [UUID: CGRect] = [:]
+
+    // These are checkpoints for event handlers. A scroll offset change
+    // should not ask SwiftUI to render them as part of the chat surface.
+    @ObservationIgnored var frameGeneration: UInt64 = 0
+    @ObservationIgnored var lastBottomFrame: ConversationBottomAnchorFrame?
 }
 
 /// This small leaf observes native geometry; a pan does not rebuild every
@@ -2210,7 +2215,9 @@ enum DrawerInlineActionTapGate {
             // before SwiftUI delivers its normal onEnded callback.
             isDrawerDragActive = false
         }
-        return now >= suppressActionUntil
+        // Early iOS 27.2 betas can lack Foundation's Date >= and <= symbols.
+        // Compare the same values as the SDK's back-deployed implementations.
+        return now.timeIntervalSinceReferenceDate >= suppressActionUntil.timeIntervalSinceReferenceDate
     }
 }
 
@@ -4340,12 +4347,15 @@ private struct DrawerAwareMessageNavigationPanelVisibility: ViewModifier {
 /// animation value, so a semantic drawer change does not invalidate ChatView.
 private struct DrawerAwareQuickReturnToBottom: View {
     @Environment(AppModel.self) private var model
-    let baseVisible: Bool
+    let isEligible: Bool
+    let scrollInteraction: ChatScrollInteractionState
     let composerGeometry: ComposerGeometryState
     let onReturnToBottom: () -> Void
 
     var body: some View {
-        let isVisible = baseVisible && !model.isDrawerPresented
+        let isVisible = isEligible
+            && scrollInteraction.quickReturnConversationID == model.selectedConversationID
+            && !model.isDrawerPresented
         Group {
             if isVisible {
                 QuickReturnToBottomButton(action: onReturnToBottom)
@@ -4459,7 +4469,12 @@ private struct ComposerOverlayPadding: ViewModifier {
 /// and follow-position leaves, rather than publishing a new message hierarchy.
 @MainActor @Observable
 private final class ChatScrollInteractionState {
+    // Cancellation generations are read only by gesture/keyboard handlers
+    // and their tasks. Their increments do not represent visible changes.
+    @ObservationIgnored var keyboardNativeSettleGeneration = 0
+    @ObservationIgnored var keyboardDismissalTransitionGeneration = 0
     var showTransientNavigation = false
+    var quickReturnConversationID: UUID?
     var isUserScrollActive = false
     var autoFollowEngaged = true
 }
@@ -4523,7 +4538,10 @@ private struct ChatView: View {
     }
     @State private var messageFramesAnchorID: ConversationBottomAnchorID?
     @State private var messageFramesLayoutRequestID: UUID?
-    @State private var messageFrameGeneration: UInt64 = 0
+    private var messageFrameGeneration: UInt64 {
+        get { nativeTranscriptGeometry.frameGeneration }
+        nonmutating set { nativeTranscriptGeometry.frameGeneration = newValue }
+    }
     @State private var automaticReasoningExpandedCheckpoint:
         AutomaticReasoningExpandedCheckpoint?
     @State private var automaticReasoningCollapseAuthorization:
@@ -4569,17 +4587,22 @@ private struct ChatView: View {
         get { composerGeometry.shellHeight }
         nonmutating set { composerGeometry.shellHeight = newValue }
     }
-    @State private var isQuickReturnToBottomVisible = false
     @State private var nativeBottomEdgeRearmRequest = 0
     @State private var nativeSendExactBottomHandoffRequest = 0
     @State private var nativeConversationContentReadyAnchorID: ConversationBottomAnchorID?
-    @State private var latestConversationBottomAnchorFrame: ConversationBottomAnchorFrame?
+    private var latestConversationBottomAnchorFrame: ConversationBottomAnchorFrame? {
+        get { nativeTranscriptGeometry.lastBottomFrame }
+        nonmutating set { nativeTranscriptGeometry.lastBottomFrame = newValue }
+    }
     @State private var keyboardViewportPinRequest = 0
     @State private var keyboardViewportPinTask: Task<Void, Never>?
     @State private var pendingKeyboardViewportPin: PendingKeyboardViewportPin?
     @State private var keyboardViewportPinGeneration = 0
     @State private var keyboardNativeSettleTask: Task<Void, Never>?
-    @State private var keyboardNativeSettleGeneration = 0
+    private var keyboardNativeSettleGeneration: Int {
+        get { scrollInteraction.keyboardNativeSettleGeneration }
+        nonmutating set { scrollInteraction.keyboardNativeSettleGeneration = newValue }
+    }
     @State private var keyboardViewportPinAllowsUnfocused = false
     @State private var keyboardBottomFollowIntent = false
     @State private var pendingKeyboardDismissalDeadline: Date?
@@ -4587,7 +4610,10 @@ private struct ChatView: View {
     @State private var isKeyboardDismissalGeometryRecoveryActive = false
     @State private var keyboardDismissalViewportPinRequest: Int?
     @State private var keyboardDismissalAnimationDuration: TimeInterval?
-    @State private var keyboardDismissalTransitionGeneration = 0
+    private var keyboardDismissalTransitionGeneration: Int {
+        get { scrollInteraction.keyboardDismissalTransitionGeneration }
+        nonmutating set { scrollInteraction.keyboardDismissalTransitionGeneration = newValue }
+    }
     @State private var isComposerKeyboardPresented = false
     @State private var keyboardUnifiedSendHandoff: KeyboardUnifiedSendHandoff?
     @State private var keyboardScrollActivityIgnoreUntil = Date.distantPast
@@ -4723,7 +4749,10 @@ private struct ChatView: View {
               let request = model.pendingUserBubbleSendAnimation,
               request.conversationID == model.selectedConversationID,
               request.messageID == message.id,
-              request.expiresAt > Date()
+              // The main-actor timeout already clears the live request. A slow
+              // first layout must not expire it between two row publications.
+              (request.beginsEmptyTranscript && request.style == .floatUp)
+                || request.expiresAt > Date()
         else { return nil }
         return request
     }
@@ -4963,6 +4992,14 @@ private struct ChatView: View {
                     || host.message.id == bottomAnchorID.messageIDs.last
             )
             let sendAnimation = userBubbleSendAnimationRequest(for: host.message)
+            let automaticDetail: (id: UUID, thinking: Bool)?
+            if isConversationTail, rowPreferences.autoCollapseThinking, !rowPreferences.fullyCollapseThinking,
+               let last = host.message.reasoningSegments.last, !last.expanded, !last.text.isEmpty,
+               manualStreamingReasoningCollapseSuppression?.segmentID != last.id {
+                automaticDetail = (last.id, host.message.isStreaming && last.finishedAt == nil)
+            } else {
+                automaticDetail = nil
+            }
             return NativeChatRow(
                 id: piece?.id ?? host.message.id, markdownSlice: piece,
                 revision: AnyHashable(NativeChatRowRevision(
@@ -5005,8 +5042,15 @@ private struct ChatView: View {
                     .accentColor(rowActionColor)
                     .toggleStyle(SwitchToggleStyle(tint: rowSwitchColor))
                 ),
+                historyPadding: ConversationMessageLayout.historyPadding(
+                    isUser: host.message.role == .user, isTail: isConversationTail, isLastPiece: piece?.isLast != false
+                ),
                 sendOrigin: host.index == dividerIndex ? nil
-                    : sendAnimation?.origin
+                    : sendAnimation?.origin,
+                automaticDetail: automaticDetail,
+                catchingUpReasoning: isConversationTail && host.message.isStreaming
+                    && host.message.reasoningSegments.last?.finishedAt == nil
+                    && rowModel.reasoningArrivals[host.message.id]?.isCatchingUp == true
             )
         }
         if (visibleMessageCount > 0 && dividerIndex == visibleMessageCount)
@@ -5069,10 +5113,14 @@ private struct ChatView: View {
             hasEarlier: model.hasEarlierMessages,
             hasLater: hasLaterMessages,
             initialBottom: visibleMessageCount > 0 && !isFreshConversationFirstMessage && readingRowID == nil,
-            holdsAutomaticBottomFollow: isUserMessageSendPositioning || readingRowID != nil,
+            // A conversation switch needs one measured landing before the drawer can close.
+            // Once ready, allowsConversationAutoFollow still decides whether to follow new text.
+            holdsAutomaticBottomFollow: isUserMessageSendPositioning || readingRowID != nil
+                || (holdsStreamingPosition && !isPositioningCurrentConversation),
             readingSendPlacementID: model.heldReadingTurn?.firstMessageID,
             readsRepliesFromStart: model.preferences.readsRepliesFromStart,
             allowsReadingEditFollow: model.preferences.autoScrollEnabled,
+            followsStreamingOutput: rowPreferences.followsStreamingOutput,
             readingGestureTurnID: model.readingTurn?.firstMessageID,
             committedReadingTurn: { [weak rowModel] in rowModel?.heldReadingTurn },
             onReadingTurnReachedEnd: resumeFollowingReadingTurn,
@@ -5087,6 +5135,8 @@ private struct ChatView: View {
                 guard geometry.publicationID == AnyHashable(publicationID),
                       bottomAnchorID == currentConversationBottomAnchorID,
                       publicationID.layoutRequestID == activeCodeLayoutRequestID else { return }
+                // New text can consume reading room without changing the scroll range.
+                updateQuickReturnToBottomVisibility(geometry)
                 nativeTranscriptGeometry.geometry = geometry
             },
             onCodeLayout: { frames in
@@ -5823,7 +5873,9 @@ private struct ChatView: View {
                 lastKnownNearBottom = true
                 lastMeasuredNearBottom = false
                 lastMeasuredAtBottom = false
-                isQuickReturnToBottomVisible = false
+                if scrollInteraction.quickReturnConversationID == previous.conversationID {
+                    scrollInteraction.quickReturnConversationID = nil
+                }
             }
             // A selection updates both fields in one transaction.
             // Observe their composite value so the stable chat host
@@ -5904,6 +5956,15 @@ private struct ChatView: View {
         }
 
         let followingSurface = navigableSurface
+        .onChange(of: model.preferences.followsStreamingOutput) { _, enabled in
+            guard !enabled, model.selectedConversationIsStreaming else { return }
+            streamingTailRecoveryTask?.cancel()
+            streamingTailRecoveryTask = nil
+            autoFollowEngaged = false
+            if nativeTranscriptDriver.positionIsBottomPinned && !ownsCurrentDoubleEdgeNavigation {
+                nativeTranscriptDriver.releasePosition(userOwned: true)
+            }
+        }
         .onChange(of: model.preferences.autoScrollEnabled) { _, enabled in
             if !enabled {
                 cancelAutomaticReasoningCollapseOwner(
@@ -6119,6 +6180,9 @@ private struct ChatView: View {
                 )
             }()
 
+        let canShowMessageNavigation = !visibleMessages.isEmpty && model.messageSelection == nil
+            && reactionPicker == nil && reactionMoreMenu == nil && messageSheetPresentation == nil
+
         ZStack {
             ChatBackgroundView(profile: model.selectedConversationDisplayAssistant)
 
@@ -6197,7 +6261,7 @@ private struct ChatView: View {
                         lastKnownNearBottom = true
                         lastMeasuredNearBottom = true
                         lastMeasuredAtBottom = true
-                        isQuickReturnToBottomVisible = false
+                        scrollInteraction.quickReturnConversationID = nil
                         model.finishConversationBottomReturn(for: conversationID)
                         onConversationContentReady(conversationID)
                     }
@@ -6230,9 +6294,10 @@ private struct ChatView: View {
         ))
         .overlay(alignment: .bottom) {
             DrawerAwareQuickReturnToBottom(
-                baseVisible: model.messageSelection == nil && shouldShowQuickReturnToBottomIgnoringDrawer,
+                isEligible: canShowMessageNavigation && model.preferences.mobileMessageNavButtonsMode == .simple,
+                scrollInteraction: scrollInteraction,
                 composerGeometry: composerGeometry,
-                onReturnToBottom: requestQuickReturnToBottom
+                onReturnToBottom: { requestMessageNavigation(.bottom) }
             )
         }
         // Keep these controls out of the transcript ScrollView's interaction
@@ -6252,7 +6317,7 @@ private struct ChatView: View {
             // join the same transaction, which was 4472's switch regression.
             .modifier(
                 DrawerAwareMessageNavigationPanelVisibility(
-                    baseVisibility: { model.messageSelection == nil && shouldShowNavigationPanelIgnoringDrawer },
+                    baseVisibility: { canShowMessageNavigation && shouldShowNavigationPanelIgnoringDrawer },
                     onHidden: cancelPendingMessageNavigation
                 )
             )
@@ -6462,8 +6527,10 @@ private struct ChatView: View {
             navigationHideTask?.cancel()
         }
         .onChange(of: model.selectedConversationID) { compressionSummaryItem = nil }
-        .onChange(of: model.selectedConversationIsStreaming) { _, streaming in
-            if streaming { model.messageSelection = nil }
+        // There is no selection to dismiss on a normal send. Avoid making
+        // the whole transcript observe stream activation just for this case.
+        .onChange(of: model.messageSelection != nil && model.selectedConversationIsStreaming) { _, shouldDismiss in
+            if shouldDismiss { model.messageSelection = nil }
         }
         .sheet(item: $compressionSummaryItem) { item in
             ContextSummarySheet(item: item)
@@ -6524,33 +6591,11 @@ private struct ChatView: View {
     }
 
     private var shouldShowNavigationPanelIgnoringDrawer: Bool {
-        guard !model.messages.isEmpty,
-              reactionPicker == nil,
-              reactionMoreMenu == nil,
-              messageSheetPresentation == nil else { return false }
-        return switch model.preferences.mobileMessageNavButtonsMode {
+        switch model.preferences.mobileMessageNavButtonsMode {
         case .always: true
         case .scroll: showTransientNavigation || pendingNavigationRequest != nil
-        case .simple: false
-        case .never: false
+        case .simple, .never: false
         }
-    }
-
-    private var shouldShowQuickReturnToBottomIgnoringDrawer: Bool {
-        guard model.preferences.mobileMessageNavButtonsMode == .simple,
-              !model.messages.isEmpty,
-              reactionPicker == nil,
-              reactionMoreMenu == nil,
-              messageSheetPresentation == nil else { return false }
-        return model.hasLaterMessages || isQuickReturnToBottomVisible
-    }
-
-    private func requestQuickReturnToBottom() {
-        // Keep the simple control visible while the existing navigation owner
-        // loads a later window and lands. Exact latest-bottom geometry is the
-        // only successful dismissal acknowledgement.
-        isQuickReturnToBottomVisible = true
-        requestMessageNavigation(.bottom)
     }
 
     @ViewBuilder
@@ -7254,7 +7299,7 @@ private struct ChatView: View {
               DrawerInlineActionTapGate.allowsAction else { return }
         let positionRequest = currentConversationPositionRequest
         if action == .bottom {
-            if let turn = model.heldReadingTurn,
+            if !holdsStreamingPosition, let turn = model.heldReadingTurn,
                nativeTranscriptDriver.readingReturnTarget(for: turn.firstMessageID) == nil {
                 model.followReadingTurn(turn.firstMessageID)
             }
@@ -7969,13 +8014,20 @@ private struct ChatView: View {
         return request.messageID
     }
 
+    // Keep the reading position through both manual arrival and a one-shot
+    // arrow jump. Its keyboard adjustments remain independent of new text.
+    private var holdsStreamingPosition: Bool {
+        !model.preferences.followsStreamingOutput && model.selectedConversationIsStreaming
+    }
+
     private var allowsConversationAutoFollow: Bool {
-        model.heldReadingTurn == nil && model.preferences.autoScrollEnabled
+        model.heldReadingTurn == nil && model.preferences.autoScrollEnabled && !holdsStreamingPosition
     }
 
     private func resumeFollowingReadingTurn(_ end: NativeChatReadingEnd) {
         guard model.readingTurn?.firstMessageID == end.turnID, !model.hasLaterMessages,
-              model.preferences.autoScrollEnabled, !hasConcreteNativeUserScrollOwnership else { return }
+              model.preferences.autoScrollEnabled, !holdsStreamingPosition,
+              !hasConcreteNativeUserScrollOwnership else { return }
         let openingKeyboard = end.keyboardOpened && (isComposerKeyboardPresented || model.isComposerFocused)
         guard !end.requiresKeyboard || openingKeyboard else { return }
         model.followReadingTurn(end.turnID)
@@ -8045,15 +8097,18 @@ private struct ChatView: View {
         // A body tap that dismisses the composer belongs to the keyboard
         // handoff. Do not turn its touch-down into a reading-position pause;
         // real pans still acquire ownership through the drag paths below.
-        model.selectedConversationIsStreaming
-            && allowsConversationAutoFollow
-            && autoFollowEngaged
-            && !isUserScrollActive
+        // During a first send, follow is already held. Check the existing
+        // holds before reading stream state: activating the staged reply must
+        // not invalidate the native touch observer while it cannot follow.
+        !isFreshConversationFollowSuppressed
+            && !isUserMessageSendPositioning
             && !model.isComposerFocused
             && !isComposerKeyboardPresented
             && !nativeTranscriptDriver.externalViewportMotion
-            && !isFreshConversationFollowSuppressed
-            && !isUserMessageSendPositioning
+            && allowsConversationAutoFollow
+            && autoFollowEngaged
+            && !isUserScrollActive
+            && model.selectedConversationIsStreaming
             && !isMessageTargetNavigationOwned
             && !ownsCurrentDoubleEdgeNavigation
             && !isPositioningCurrentConversation
@@ -8650,7 +8705,7 @@ private struct ChatView: View {
         automaticReasoningCollapseAuthorizationSampleCount += 1
         let sampleCount = automaticReasoningCollapseAuthorizationSampleCount
         let deadlineExpired = automaticReasoningCollapseAuthorizationDeadline
-            .map { Date() >= $0 } ?? true
+            .map { Date().timeIntervalSinceReferenceDate >= $0.timeIntervalSinceReferenceDate } ?? true
         guard sampleCount < 12, !deadlineExpired else {
             let remainsAtExactBottom = currentUIKitBottomState?.isAtBottom == true
             clearAutomaticReasoningCollapseAuthorization(
@@ -8995,10 +9050,6 @@ private struct ChatView: View {
         isNearBottom: Bool
     ) {
         guard currentConversationBottomAnchorID == anchorID else { return }
-        updateQuickReturnToBottomVisibility(
-            isAtBottom: isAtBottom,
-            isNearBottom: isNearBottom
-        )
         let positionRequest = anchorID.positionRequest
         if lastMeasuredAtBottom != isAtBottom || lastMeasuredNearBottom != isNearBottom {
             ChatBottomTrace.log(
@@ -9049,10 +9100,10 @@ private struct ChatView: View {
         isNearBottom: Bool
     ) {
         guard currentConversationBottomAnchorID == anchorID else { return }
-        updateQuickReturnToBottomVisibility(
-            isAtBottom: isAtBottom,
-            isNearBottom: isNearBottom
-        )
+        // A keyboard or send animation can end without a further geometry change.
+        if !isActive, let geometry = nativeTranscriptDriver.latestGeometry {
+            updateQuickReturnToBottomVisibility(geometry)
+        }
         isNativeScrollPhaseActive = isActive
         ChatBottomTrace.log(
             "NATIVE_PHASE_ACTIVE value=\(isActive) exact=\(isAtBottom) near=\(isNearBottom) "
@@ -9125,59 +9176,32 @@ private struct ChatView: View {
         finishConversationReturnIfConcreteTailIsAtBottom(anchorID: anchorID)
     }
 
-    private func updateQuickReturnToBottomVisibility(
-        isAtBottom: Bool,
-        isNearBottom: Bool
-    ) {
-        let wasVisible = isQuickReturnToBottomVisible
-        defer {
-            if wasVisible != isQuickReturnToBottomVisible {
-                ChatBottomTrace.log(
-                    "QUICK_BOTTOM_VISIBLE value=\(isQuickReturnToBottomVisible) "
-                        + chatBottomTraceState
-                )
-            }
-        }
-        // One geometry event reads one window state.
-        let hasLaterMessages = model.hasLaterMessages
-        if isAtBottom && !hasLaterMessages {
-            isQuickReturnToBottomVisible = false
-        } else if hasLaterMessages || !isNearBottom {
-            // Keyboard layout and streaming growth can publish new geometry
-            // before bottom-follow motion has landed. That intermediate distance
-            // is not a departure while the existing bottom owner still holds it.
-            // Native touch, history and navigation revoke this same ownership;
-            // an already visible control still waits for exact-bottom geometry.
-            if !hasLaterMessages,
-               shouldKeepNativeBottomPosition {
-                ChatBottomTrace.log(
-                    "QUICK_BOTTOM_APPEAR_DEFERRED reason=bottomFollowOwner "
-                        + chatBottomTraceState
-                )
-                return
-            }
-            // The new question or the keyboard can create temporary distance
-            // before a reading turn reaches its destination. A drag takes over
-            // immediately, and the normal idle event checks the final distance.
-            if !wasVisible, !hasLaterMessages,
-               let turn = model.heldReadingTurn,
+    // A send can grow the store before its window catches up. Decide only
+    // from a validated layout or idle callback, never during view construction.
+    private func updateQuickReturnToBottomVisibility(_ geometry: NativeChatScrollGeometry) {
+        let conversationID = model.selectedConversationID
+        let wasVisible = scrollInteraction.quickReturnConversationID == conversationID
+        let gap = geometry.contentSize.height + geometry.contentInsets.bottom - geometry.visibleRect.maxY
+
+        if wasVisible {
+            // Keep the control through inertia and navigation. Reading room
+            // and streaming slack below the actual messages are not destinations.
+            let reachedMessages = geometry.hasTemporaryBottomSpace && geometry.messageBottomDistance <= 2
+            guard (abs(gap) <= 2 || reachedMessages), !model.hasLaterMessages else { return }
+        } else if !model.hasLaterMessages {
+            // A genuine history page always has a destination, even at its local end.
+            guard gap > 56, geometry.messageBottomDistance > 56,
+                  !nativeTranscriptDriver.externalViewportMotion,
+                  !isUserMessageSendPositioning, !shouldKeepNativeBottomPosition,
+                  !(isComposerKeyboardPresented && currentUIKitBottomState?.isNearBottom == true)
+            else { return }
+            if let turn = model.heldReadingTurn,
                nativeTranscriptDriver.isPositioningReadingTurn(turn.firstMessageID) {
                 return
             }
-            // Reading mode can lift the tail with the keyboard without
-            // owning automatic follow. Ignore its intermediate distance and
-            // stale samples already overtaken by UIKit. Drag cancels the
-            // motion; the existing idle callback rechecks the final edge.
-            if !wasVisible, !hasLaterMessages,
-               nativeTranscriptDriver.externalViewportMotion ||
-                (isComposerKeyboardPresented && currentUIKitBottomState?.isNearBottom == true) {
-                return
-            }
-            // The native near-bottom band is the appearance hysteresis. Once
-            // visible, the control remains through inertia and navigation;
-            // only exact latest-bottom geometry hides it.
-            isQuickReturnToBottomVisible = true
         }
+        scrollInteraction.quickReturnConversationID = wasVisible ? nil : conversationID
+        ChatBottomTrace.log("QUICK_BOTTOM_VISIBLE value=\(!wasVisible) " + chatBottomTraceState)
     }
 
     private func beginSystemScrollToTop(
@@ -10135,7 +10159,7 @@ private struct ChatView: View {
                   navigationRequest == request,
                   currentConversationBottomAnchorID == anchorID,
                   !hasConcreteNativeUserScrollOwnership else { return }
-            if let turn = model.heldReadingTurn {
+            if !holdsStreamingPosition, let turn = model.heldReadingTurn {
                 let id = turn.firstMessageID
                 if let target = nativeTranscriptDriver.readingReturnTarget(for: id) {
                     guard await nativeTranscriptDriver.scrollAndWait(to: target, timing: .edge),
@@ -10205,8 +10229,12 @@ private struct ChatView: View {
         guard currentConversationBottomAnchorID == anchorID,
               anchorID.messageIDs.contains(messageID),
               messageFramesAnchorID == anchorID,
-              let frame = messageFrames[messageID],
-              frame.minX.isFinite,
+              let frame = messageFrames[messageID] else { return nil }
+        return Self.concreteFrame(frame)
+    }
+
+    private static func concreteFrame(_ frame: CGRect) -> CGRect? {
+        guard frame.minX.isFinite,
               frame.minY.isFinite,
               frame.maxY.isFinite,
               frame.width.isFinite,
@@ -10250,19 +10278,19 @@ private struct ChatView: View {
         return frame.maxY > 0 && frame.minY < nativeViewportHeight
     }
 
-    private var selectedStreamingDisplayLeaseCandidate:
-        OffscreenStreamingDisplayCandidate? {
+    private var selectedStreamingDisplayContext: (
+        candidate: OffscreenStreamingDisplayCandidate,
+        anchor: ConversationBottomAnchorID
+    )? {
         let conversationID = model.selectedConversationID
         guard model.selectedConversationIsStreaming,
-              let messageID = model.activeStreamingMessageID(
-                for: conversationID
-              ),
-              currentConversationBottomAnchorID.messageIDs.contains(messageID)
-        else { return nil }
-        return OffscreenStreamingDisplayCandidate(
+              let messageID = model.activeStreamingMessageID(for: conversationID) else { return nil }
+        let anchor = currentConversationBottomAnchorID
+        guard anchor.messageIDs.last == messageID || anchor.messageIDs.contains(messageID) else { return nil }
+        return (OffscreenStreamingDisplayCandidate(
             conversationID: conversationID,
             messageID: messageID
-        )
+        ), anchor)
     }
 
     private func updateOffscreenStreamingDisplayLease(
@@ -10272,7 +10300,7 @@ private struct ChatView: View {
     ) {
         guard nativeViewportHeight.isFinite,
               nativeViewportHeight > 0,
-              let candidate = selectedStreamingDisplayLeaseCandidate else {
+              let (candidate, anchorID) = selectedStreamingDisplayContext else {
             releaseOffscreenStreamingDisplayLease(reason: "inactiveStream")
             return
         }
@@ -10282,13 +10310,13 @@ private struct ChatView: View {
             releaseOffscreenStreamingDisplayLease(reason: "streamChanged")
         }
 
-        let anchorID = currentConversationBottomAnchorID
-        let tailFrame = validConcreteMessageFrame(
-            candidate.messageID,
-            anchorID: anchorID
-        )
-        let lazyTailIsBelow = messageFramesAnchorID == anchorID
-            && messageFrames[candidate.messageID] == nil
+        // The candidate was checked against this anchor in this event.
+        // Do not fetch the message projection again for the same frame.
+        let matchesAnchor = messageFramesAnchorID == anchorID
+        let rawFrame = matchesAnchor ? messageFrames[candidate.messageID] : nil
+        let tailFrame = rawFrame.flatMap { Self.concreteFrame($0) }
+        let lazyTailIsBelow = matchesAnchor && rawFrame == nil
+            && nativeTranscriptDriver.isMessageBelowViewport(candidate.messageID)
         let isCurrentlySuspended =
             offscreenStreamingDisplayState.candidate == candidate
         let isScrolling = explicitIsScrolling
@@ -10317,7 +10345,10 @@ private struct ChatView: View {
 
         switch desiredState {
         case .inactive:
-            releaseOffscreenStreamingDisplayLease(reason: "tailApproaching")
+            // An active candidate with no lease needs no release or revalidation.
+            if isCurrentlySuspended {
+                releaseOffscreenStreamingDisplayLease(reason: "tailApproaching")
+            }
 
         case .active:
             guard offscreenStreamingDisplayState.candidate != candidate else {
@@ -10343,7 +10374,7 @@ private struct ChatView: View {
 
     private func releaseOffscreenStreamingDisplayLease(reason: String) {
         guard let candidate = offscreenStreamingDisplayState.candidate else {
-            if selectedStreamingDisplayLeaseCandidate == nil {
+            if selectedStreamingDisplayContext == nil {
                 offscreenStreamingDisplayState.didUserDetachFromTail = false
             }
             return
@@ -14125,26 +14156,34 @@ private struct QuickReturnToBottomButton: View {
     }
 
     var body: some View {
-        ZStack {
-            if #available(iOS 26.0, *) {
-                arrow.glassEffect(.regular, in: Circle())
-            } else {
+        if #available(iOS 26.0, *) {
+            // The header uses the same interactive glass around a native hit target.
+            // Keep a 36-point face and a 44-point tap area without a second scale effect.
+            arrow
+                .frame(width: 44, height: 44)
+                .overlay { tapSurface }
+                .moccaInteractiveGlass(in: Circle().inset(by: 4))
+                .contentShape(.interaction, Circle())
+        } else {
+            ZStack {
                 arrow.background(Color(uiColor: .secondarySystemBackground), in: Circle())
                     .messageNavigationPress(isPressed, onFace: true)
+                tapSurface
             }
-
-            MessageNavigationTapSurface(
-                accessibilityLabel: L10n.lookup("回到最新消息"),
-                action: action,
-                onHighlightChanged: { highlighted in
-                    isPressed = highlighted
-                }
-            )
-            .frame(width: 44, height: 44)
+            .contentShape(Circle())
+            .messageNavigationPress(isPressed, onFace: false)
         }
+    }
+
+    private var tapSurface: some View {
+        MessageNavigationTapSurface(
+            accessibilityLabel: L10n.lookup("回到最新消息"),
+            action: action,
+            onHighlightChanged: { highlighted in
+                if #unavailable(iOS 26.0) { isPressed = highlighted }
+            }
+        )
         .frame(width: 44, height: 44)
-        .contentShape(Circle())
-        .messageNavigationPress(isPressed, onFace: false)
     }
 }
 
@@ -14747,7 +14786,7 @@ private struct ChatNativeBottomPositionModifier: ViewModifier {
                     return
                 }
                 guard !resumeKeyboardViewportMotionIfNeeded() else { return }
-                guard Date() >= keyboardViewportAnimationDeadline,
+                guard Date().timeIntervalSinceReferenceDate >= keyboardViewportAnimationDeadline.timeIntervalSinceReferenceDate,
                       positionIsUserOwned || !positionIsBottomPinned else {
                     // An already armed edge includes a running viewport
                     // animation. Replacing it here would cancel that motion.
@@ -15149,7 +15188,7 @@ private struct ChatNativeBottomPositionModifier: ViewModifier {
                 && contentReadyAnchorID == bottomAnchorID
                 && !hasAutomaticReasoningCollapseClaim
                 && startsFromPinnedBottom
-                && Date() >= keyboardViewportAnimationDeadline
+                && Date().timeIntervalSinceReferenceDate >= keyboardViewportAnimationDeadline.timeIntervalSinceReferenceDate
             if beginsSystemScrollToTop {
                 locallyClaimedAutomaticReasoningCollapseOwnerID = nil
                 isSystemScrollToTopAnimation = true
@@ -15423,7 +15462,9 @@ private struct ChatNativeBottomPositionModifier: ViewModifier {
         guard keyboardBottomFollowIntent else { return false }
         // Both the follow-state and request callbacks can observe this handoff.
         // A motion already started by either callback remains the sole writer.
-        guard Date() >= keyboardViewportAnimationDeadline else { return true }
+        guard Date().timeIntervalSinceReferenceDate >= keyboardViewportAnimationDeadline.timeIntervalSinceReferenceDate else {
+            return true
+        }
         guard let scrollView = scrollViewBox.scrollView else { return false }
         guard !scrollView.isTracking,
               !scrollView.isDragging,
@@ -16900,6 +16941,9 @@ private struct UserBubbleLivelySendAnimationModifier: ViewModifier {
 enum ConversationMessageLayout {
     static let assistantBubbleHorizontalInset: CGFloat = 14
     static let reactionFooterHeight: CGFloat = 32
+    static func historyPadding(isUser: Bool, isTail: Bool, isLastPiece: Bool) -> CGFloat {
+        isLastPiece && !isUser && !isTail ? reactionFooterHeight : 0
+    }
     static let reactionTopInset: CGFloat = 6
 }
 
@@ -17152,7 +17196,29 @@ private struct MessageRow: View {
                                 isStreaming: message.isStreaming
                             )
                         }
-                        if message.isPendingUserSend == true && !hasFollowingUserBatch {
+                        if model.isSessionBubble(message) {
+                            HStack(spacing: 10) {
+                                Text(L10n.lookup("未发送"))
+                                    .font(.caption)
+                                    .foregroundStyle(.red)
+                                    .accessibilityIdentifier("message.user.unsent")
+                                Button {
+                                    model.resendSessionBubble(message)
+                                } label: {
+                                    Label(L10n.lookup("重新发送"), systemImage: "arrow.clockwise")
+                                        .font(.caption.weight(.medium))
+                                        .foregroundStyle(.tint)
+                                        .padding(.horizontal, 10)
+                                        .padding(.vertical, 6)
+                                        .background(.tint.opacity(0.1), in: Capsule())
+                                        .frame(minHeight: 44)
+                                        .contentShape(Rectangle())
+                                }
+                                .buttonStyle(.plain)
+                                .disabled(!model.canResendSessionBubble(message))
+                                .accessibilityIdentifier("message.user.resendUnsent")
+                            }
+                        } else if message.isPendingUserSend == true && !hasFollowingUserBatch {
                             Text(L10n.lookup("待发送"))
                                 .font(.caption2)
                                 .foregroundStyle(.secondary)
@@ -17377,8 +17443,9 @@ private struct MessageRow: View {
             if message.role == .user { userReactionFooter }
         }
         .frame(maxWidth: .infinity)
-        .padding(.bottom, markdownViewportSlice?.isLast != false && message.role != .user && !isConversationTail
-                 ? ConversationMessageLayout.reactionFooterHeight : 0)
+        .padding(.bottom, ConversationMessageLayout.historyPadding(
+            isUser: message.role == .user, isTail: isConversationTail, isLastPiece: markdownViewportSlice?.isLast != false
+        ))
         .background {
             if message.role == .assistant,
                !message.isStreaming,
@@ -17980,14 +18047,24 @@ private struct UserMessageNativeContextMenuModifier: ViewModifier {
             .contentShape(.interaction, previewShape)
             .contentShape(.contextMenuPreview, previewShape)
             .contextMenu {
-                UserMessageNativeContextMenuItems(
-                    message: message,
-                    onSelectReaction: onSelectReaction,
-                    onRegenerate: onRegenerate,
-                    onEdit: onEdit,
-                    onMenuAction: onMenuAction,
-                    onMoreRequested: requestMoreMenu
-                )
+                if model.isSessionBubble(message) {
+                    if !message.text.isEmpty {
+                        Button {
+                            UIPasteboard.general.string = message.text
+                        } label: {
+                            Label(L10n.lookup("复制"), systemImage: "doc.on.doc")
+                        }
+                    }
+                } else {
+                    UserMessageNativeContextMenuItems(
+                        message: message,
+                        onSelectReaction: onSelectReaction,
+                        onRegenerate: onRegenerate,
+                        onEdit: onEdit,
+                        onMenuAction: onMenuAction,
+                        onMoreRequested: requestMoreMenu
+                    )
+                }
             }
             .menuOrder(.fixed)
             .background(alignment: .bottomTrailing) {
@@ -18703,14 +18780,19 @@ private struct MessageActionsMenuItems: View {
 /// as the neighbouring buttons without observing keyboard state in every row.
 @MainActor
 private final class NativeMessageMenuAnchor {
-    weak var button: UIButton?
+    weak var button: NativeSymbolMenuButton.MenuButton?
 
     func present() {
         // Keep this handoff outside SwiftUI state: rebuilding a visible context
         // menu while its action dismisses can restore the original menu.
         DispatchQueue.main.async { [weak self, weak button] in
             guard let button, self?.button === button, button.window != nil else { return }
-            if #available(iOS 17.4, *) { button.performPrimaryAction() }
+            if #available(iOS 17.4, *) {
+                // Hidden anchors only need a menu when asked to present.
+                // Resolve the current row and action availability at that point.
+                button.menu = button.makeMenu?()
+                button.performPrimaryAction()
+            }
         }
     }
 }
@@ -18786,7 +18868,10 @@ private struct NativeSymbolMenuButton: UIViewRepresentable {
         button.allowsPresentation = allowsPresentation
         button.onDismiss = onDismiss
         button.makeMenu = makeMenu
-        if button.menu == nil { button.menu = makeMenu() }
+        // Eagerly building a hidden message menu here subscribes the row to
+        // streaming status during its entrance. Visible menu buttons and
+        // long-press controls still need their menu attached up front.
+        if presentationAnchor == nil, button.menu == nil { button.menu = makeMenu() }
         presentationAnchor?.button = button
     }
 
@@ -19302,18 +19387,43 @@ private enum ChatDisclosureMotion {
 /// The answer below and the detail's clip use this same animated height.
 private struct ReasoningRevealLayout: Layout {
     var progress: CGFloat
-    var animatableData: CGFloat {
-        get { progress }
-        set { progress = newValue }
+    var handoff: CGFloat
+    let isExpanded: Bool
+    let isThinking: Bool
+
+    var animatableData: AnimatablePair<CGFloat, CGFloat> {
+        get { AnimatablePair(progress, handoff) }
+        set { progress = newValue.first; handoff = newValue.second }
     }
 
-    func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
+    // Retain the last visible measurement across a content revision. The first
+    // answer can commit a large hidden suffix in the very same transaction.
+    struct Cache {
+        var width: CGFloat?
+        var visibleHeight: CGFloat?
+    }
+    func makeCache(subviews: Subviews) -> Cache { Cache() }
+    func updateCache(_ cache: inout Cache, subviews: Subviews) {}
+
+    func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout Cache) -> CGSize {
         guard let content = subviews.first else { return CGSize(width: proposal.width ?? 0, height: 0) }
         let size = content.sizeThatFits(ProposedViewSize(width: proposal.width, height: nil))
-        return CGSize(width: proposal.width ?? size.width, height: size.height * min(1, max(0, progress)))
+        var height = size.height
+        if cache.width == proposal.width, let previous = cache.visibleHeight {
+            if !isExpanded {
+                height = previous
+            } else if !isThinking, handoff < 1, height > previous {
+                height = previous + (height - previous) * handoff
+            }
+        }
+        if isExpanded && (isThinking || handoff >= 1) {
+            cache.width = proposal.width
+            cache.visibleHeight = height
+        }
+        return CGSize(width: proposal.width ?? size.width, height: height * min(1, max(0, progress)))
     }
 
-    func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) {
+    func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout Cache) {
         subviews.first?.place(at: bounds.origin, anchor: .topLeading,
                              proposal: ProposedViewSize(width: bounds.width, height: nil))
     }
@@ -19323,18 +19433,22 @@ private struct ReasoningDetails<Content: View>: View {
     @State private var mounted: Bool
     @State private var progress: CGFloat
     @State private var transitionID = UUID()
+    @State private var handoff: CGFloat
     let isExpanded: Bool
+    let isThinking: Bool
     let content: Content
 
-    init(isExpanded: Bool, @ViewBuilder content: () -> Content) {
+    init(isExpanded: Bool, isThinking: Bool, @ViewBuilder content: () -> Content) {
         self.isExpanded = isExpanded
+        self.isThinking = isThinking
+        _handoff = State(initialValue: isThinking ? 0 : 1)
         self.content = content()
         _mounted = State(initialValue: isExpanded)
         _progress = State(initialValue: isExpanded ? 1 : 0)
     }
 
     var body: some View {
-        ReasoningRevealLayout(progress: progress) {
+        ReasoningRevealLayout(progress: progress, handoff: handoff, isExpanded: isExpanded, isThinking: isThinking) {
             if mounted { content.transition(.identity) }
         }
         .clipped()
@@ -19343,6 +19457,13 @@ private struct ReasoningDetails<Content: View>: View {
         // While the detail shrinks, the first answer and the card share one
         // measured row. A pinned viewport should follow that height directly.
         .preference(key: NativeChatStableStreamingBottomKey.self, value: mounted && !isExpanded ? .reasoningCollapse : nil)
+        .onChange(of: isThinking) { _, thinking in
+            if !thinking && isExpanded {
+                withAnimation(.easeOut(duration: 0.22)) { handoff = 1 }
+            } else {
+                handoff = thinking ? 0 : 1
+            }
+        }
         .onChange(of: isExpanded) { _, expanded in
             let request = UUID()
             transitionID = request
@@ -19509,7 +19630,7 @@ private struct ReasoningCard: View {
             .buttonStyle(.plain)
             .animation(ChatDisclosureMotion.animation, value: isExpanded)
 
-            ReasoningDetails(isExpanded: isExpanded && !segment.text.isEmpty) {
+            ReasoningDetails(isExpanded: isExpanded && !segment.text.isEmpty, isThinking: isThinking) {
                 MessageMarkdownView(
                     text: segment.text,
                     fontSize: 14,
@@ -21237,7 +21358,7 @@ private struct TintedGlassCapsule: View {
 
 private struct ConversationDrawerContent: View, @preconcurrency Equatable {
     @Environment(AppModel.self) private var model
-    @Environment(\.legibilityWeight) private var titleLegibility
+    @State private var titleCache = DrawerTitleCache()
     @Environment(\.colorScheme) private var colorScheme
     @State private var dateContext = DrawerDateContext()
     @State private var assistantsExpanded = false
@@ -21265,46 +21386,6 @@ private struct ConversationDrawerContent: View, @preconcurrency Equatable {
             && lhs.safeAreaInsets.trailing == rhs.safeAreaInsets.trailing
             && lhs.topReturnCoordinator === rhs.topReturnCoordinator
             && lhs.gestureActivity === rhs.gestureActivity
-    }
-
-    private var sourceConversations: [Conversation] {
-        if groupChatMode {
-            return model.conversations.filter { $0.groupAssistantIDs.count >= 2 }
-        }
-        return model.visibleConversations
-    }
-
-    private func conversationDateGroups(for conversations: [Conversation]) -> [ConversationDateGroup] {
-        let calendar = dateContext.calendar
-        let grouped = Dictionary(grouping: conversations) {
-            calendar.startOfDay(for: $0.updatedAt)
-        }
-        return grouped.keys.sorted(by: >).map { day in
-            ConversationDateGroup(
-                day: day,
-                conversations: (grouped[day] ?? []).sorted {
-                    if $0.updatedAt == $1.updatedAt {
-                        return $0.createdAt > $1.createdAt
-                    }
-                    return $0.updatedAt > $1.updatedAt
-                }
-            )
-        }
-    }
-
-    private func datedListRows(for conversations: [Conversation]) -> [DrawerDatedListEntry] {
-        var entries: [DrawerDatedListEntry] = []
-        // Limit how many rows the lazy stack prepares together, including when
-        // an import puts hundreds of conversations under a single day.
-        let batchSize = 4
-        for group in conversationDateGroups(for: conversations) {
-            entries.append(.day(group.day))
-            for start in stride(from: 0, to: group.conversations.count, by: batchSize) {
-                let end = min(start + batchSize, group.conversations.count)
-                entries.append(.titles(group.day, start, group.conversations[start..<end]))
-            }
-        }
-        return entries
     }
 
     var body: some View {
@@ -21439,53 +21520,18 @@ private struct ConversationDrawerContent: View, @preconcurrency Equatable {
                     assistantID: model.currentAssistantID
                 ) {
                     ScrollView {
-                        LazyVStack(alignment: .leading, spacing: 5) {
-                    let filteredConversations = sourceConversations
-                    let menuLabels = DrawerTitleMenuLabels()
-                    if filteredConversations.isEmpty {
-                        VStack(spacing: 10) {
-                            Image(systemName: groupChatMode ? "bubble.left.and.bubble.right" : "text.bubble")
-                                .font(.system(size: 26, weight: .medium))
-                                .foregroundStyle(.tertiary)
-                            Text(emptyListText)
-                                .font(.system(size: 14))
-                                .foregroundStyle(.secondary)
-                        }
-                        .frame(maxWidth: .infinity)
-                        .padding(.top, 38)
-                    } else if model.preferences.showChatListDate {
-                        ForEach(datedListRows(for: filteredConversations)) { entry in
-                            VStack(alignment: .leading, spacing: 5) {
-                                switch entry {
-                                case .day(let day):
-                                    Text(dateLabel(for: day))
-                                        .font(.system(size: 13, weight: .semibold))
-                                        .foregroundStyle(.secondary)
-                                        .padding(.horizontal, 12)
-                                        .padding(.top, 10)
-                                        .padding(.bottom, 2)
-                                case .titles(_, _, let conversations):
-                                    ForEach(conversations) { conversation in
-                                        DrawerConversationSelection(conversationID: conversation.id) { isSelected in
-                                            conversationRow(conversation, isSelected: isSelected, menuLabels: menuLabels)
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                    } else {
-                        Text(groupChatMode ? L10n.lookup("群聊") : L10n.lookup("最近"))
-                            .font(.system(size: 13, weight: .semibold))
-                            .foregroundStyle(.secondary)
-                            .padding(.horizontal, 12)
-                            .padding(.bottom, 2)
-                        ForEach(filteredConversations) { conversation in
-                            DrawerConversationSelection(conversationID: conversation.id) { isSelected in
-                                conversationRow(conversation, isSelected: isSelected, menuLabels: menuLabels)
-                            }
-                        }
-                    }
-                        }
+                        DrawerTitleStack(
+                            snapshot: titleCache.resolve(
+                                model: model,
+                                groups: groupChatMode,
+                                calendar: model.preferences.showChatListDate ? dateContext.calendar : nil
+                            ),
+                            dateContext: dateContext,
+                            select: selectConversationFromDrawer,
+                            rename: beginRename,
+                            requestDelete: { conversationToDelete = $0 }
+                        )
+                        .equatable()
                         .padding(.horizontal, 12)
                         // Start the resting section title exactly below the
                         // fixed 24 pt fade while keeping the gap minimal.
@@ -21674,10 +21720,6 @@ private struct ConversationDrawerContent: View, @preconcurrency Equatable {
         }, onSelected: onRequestClose)
     }
 
-    private var emptyListText: String {
-        return groupChatMode ? L10n.lookup("还没有群聊") : L10n.lookup("还没有聊天")
-    }
-
     private var isDrawerTapSuppressed: Bool {
         gestureActivity.active || Date() < drawerTapGate.suppressedUntil
             || (usesNativeSidebarNavigation && !DrawerInlineActionTapGate.allowsAction)
@@ -21773,17 +21815,6 @@ private struct ConversationDrawerContent: View, @preconcurrency Equatable {
         if current != dateContext { dateContext = current }
     }
 
-    private func dateLabel(for day: Date) -> String {
-        let calendar = dateContext.calendar
-        if calendar.isDate(day, inSameDayAs: dateContext.today) { return L10n.lookup("今天") }
-        if let yesterday = calendar.date(byAdding: .day, value: -1, to: dateContext.today),
-           calendar.isDate(day, inSameDayAs: yesterday) { return L10n.lookup("昨天") }
-        let format: Date.FormatStyle = calendar.component(.year, from: day) == calendar.component(.year, from: dateContext.today)
-            ? .dateTime.month().day()
-            : .dateTime.year().month().day()
-        return day.formatted(format)
-    }
-
     private func selectConversationFromDrawer(_ conversationID: UUID) {
         guard !isDrawerTapSuppressed else { return }
         model.performListItemHaptic()
@@ -21821,21 +21852,236 @@ private struct ConversationDrawerContent: View, @preconcurrency Equatable {
         }
     }
 
+    private func selectConversationWithoutAnimation(_ id: UUID, closeDrawer: Bool) {
+        var transaction = Transaction()
+        transaction.disablesAnimations = true
+        withTransaction(transaction) {
+            model.selectConversation(id, closeDrawer: closeDrawer)
+        }
+    }
+}
+
+/// Keep just the fields needed for ordering and rendering. Menu actions look
+/// up the current full conversation by ID, even when a snapshot is reused.
+private struct DrawerTitle: Identifiable {
+    let id: UUID
+    let title: String
+    let updatedAt: Date
+    let createdAt: Date
+
+    static func includes(_ chat: Conversation, assistantID: String?) -> Bool {
+        if let assistantID { return chat.belongsToSingleChatAssistant(assistantID) }
+        return chat.groupAssistantIDs.count >= 2
+    }
+
+    init(_ chat: Conversation) {
+        id = chat.id
+        title = chat.title
+        updatedAt = chat.updatedAt
+        createdAt = chat.createdAt
+    }
+
+    @MainActor var localizedDisplayTitle: String { Conversation.localizedDisplayTitle(for: title) }
+
+    static func newestFirst(_ a: Self, _ b: Self) -> Bool {
+        a.updatedAt == b.updatedAt ? a.createdAt > b.createdAt : a.updatedAt > b.updatedAt
+    }
+}
+
+private final class DrawerTitleSnapshot {
+    let titles: [DrawerTitle]
+    let datedRows: [DrawerDatedListEntry]?
+    let groups: Bool
+
+    // Compare in display order without allocating a second array on a hit.
+    // If canonical order is temporarily out of date, rebuild and sort below.
+    func matches(_ source: [Conversation], assistantID: String?, calendar: Calendar?) -> Bool {
+        var i = 0
+        var previous: DrawerTitle?
+        for chat in source where DrawerTitle.includes(chat, assistantID: assistantID) {
+            guard i < titles.count else { return false }
+            let old = titles[i]
+            guard old.id == chat.id, old.title == chat.title else { return false }
+            if let calendar {
+                let new = DrawerTitle(chat)
+                if let previous, DrawerTitle.newestFirst(new, previous) { return false }
+                if old.updatedAt != new.updatedAt,
+                   !calendar.isDate(old.updatedAt, inSameDayAs: new.updatedAt) { return false }
+                previous = new
+            }
+            i += 1
+        }
+        return i == titles.count
+    }
+
+    init(titles: [DrawerTitle], groups: Bool, calendar: Calendar?) {
+        self.titles = titles
+        self.groups = groups
+        datedRows = calendar.map { calendar in
+            var rows: [DrawerDatedListEntry] = []
+            var start = 0
+            while start < titles.count {
+                let day = calendar.startOfDay(for: titles[start].updatedAt)
+                rows.append(.day(day))
+                // The dates are descending. Use actual calendar boundaries
+                // (including short/long days), without regrouping into a dictionary.
+                var end = start + 1
+                while end < titles.count, !(titles[end].updatedAt < day) { end += 1 }
+                // Keep the same lazy row identities and four-title batches.
+                for i in stride(from: start, to: end, by: 4) {
+                    rows.append(.titles(day, i - start, titles[i..<min(i + 4, end)]))
+                }
+                start = end
+            }
+            return rows
+        }
+    }
+}
+
+/// One entry per mounted sidebar. Mutating this plain cache never publishes a
+/// view update. The model's canonical array remains the observed input.
+@MainActor private final class DrawerTitleCache {
+    private weak var owner: AppModel?
+    private var revision: UInt64?
+    private var assistantID: UUID?
+    private var calendar: Calendar?
+    private var snapshot: DrawerTitleSnapshot?
+
+    func resolve(model: AppModel, groups: Bool, calendar: Calendar?) -> DrawerTitleSnapshot {
+        let conversations = model.conversations
+        let assistantID = groups ? nil : model.currentAssistantID
+        let sameScope = owner === model && self.assistantID == assistantID && self.calendar == calendar
+        if sameScope, revision == model.drawerListRevision, let snapshot { return snapshot }
+
+        let key = assistantID?.uuidString
+        revision = model.drawerListRevision
+        // A changed timestamp on today's top chat typically changes neither
+        // order nor section. Don't make the lazy stack re-enumerate its rows.
+        if sameScope, let snapshot,
+           snapshot.matches(conversations, assistantID: key, calendar: calendar) {
+            return snapshot
+        }
+
+        var titles: [DrawerTitle] = []
+        if sameScope { titles.reserveCapacity(snapshot?.titles.count ?? 0) }
+        var needsSort = false
+        for chat in conversations where DrawerTitle.includes(chat, assistantID: key) {
+            let title = DrawerTitle(chat)
+            if calendar != nil, !needsSort, let previous = titles.last, DrawerTitle.newestFirst(title, previous) {
+                needsSort = true
+            }
+            titles.append(title)
+        }
+        // Plain mode follows the canonical order, including unsorted imports.
+        if needsSort { titles.sort(by: DrawerTitle.newestFirst) }
+        self.owner = model
+        self.assistantID = assistantID
+        self.calendar = calendar
+        let next = DrawerTitleSnapshot(titles: titles, groups: groups, calendar: calendar)
+        snapshot = next
+        return next
+    }
+}
+
+/// The callbacks use stable drawer state and resolve actions on the live model.
+/// Selection, unread state, text size, legibility and locale stay observable
+/// inside the list. Only unrelated parent updates stop at this boundary.
+private struct DrawerTitleStack: View, @preconcurrency Equatable {
+    @Environment(AppModel.self) private var model
+    @Environment(\.legibilityWeight) private var titleLegibility
+    @Environment(\.locale) private var locale
+    let snapshot: DrawerTitleSnapshot
+    let dateContext: DrawerDateContext
+    let select: (UUID) -> Void
+    let rename: (Conversation) -> Void
+    let requestDelete: (Conversation?) -> Void
+    private var groupChatMode: Bool { snapshot.groups }
+
+    static func == (lhs: Self, rhs: Self) -> Bool {
+        lhs.snapshot === rhs.snapshot && lhs.dateContext == rhs.dateContext
+    }
+
+    var body: some View {
+        let _ = locale
+        LazyVStack(alignment: .leading, spacing: 5) {
+            let filteredConversations = snapshot.titles
+            let menuLabels = DrawerTitleMenuLabels()
+            if filteredConversations.isEmpty {
+                VStack(spacing: 10) {
+                    Image(systemName: groupChatMode ? "bubble.left.and.bubble.right" : "text.bubble")
+                        .font(.system(size: 26, weight: .medium))
+                        .foregroundStyle(.tertiary)
+                    Text(emptyListText)
+                        .font(.system(size: 14))
+                        .foregroundStyle(.secondary)
+                }
+                .frame(maxWidth: .infinity)
+                .padding(.top, 38)
+            } else if let datedRows = snapshot.datedRows {
+                ForEach(datedRows) { entry in
+                    VStack(alignment: .leading, spacing: 5) {
+                        switch entry {
+                        case .day(let day):
+                            Text(dateLabel(for: day))
+                                .font(.system(size: 13, weight: .semibold))
+                                .foregroundStyle(.secondary)
+                                .padding(.horizontal, 12)
+                                .padding(.top, 10)
+                                .padding(.bottom, 2)
+                        case .titles(_, _, let conversations):
+                            ForEach(conversations) { conversation in
+                                DrawerConversationSelection(conversationID: conversation.id) { isSelected in
+                                    conversationRow(conversation, isSelected: isSelected, menuLabels: menuLabels)
+                                }
+                            }
+                        }
+                    }
+                }
+            } else {
+                Text(groupChatMode ? L10n.lookup("群聊") : L10n.lookup("最近"))
+                    .font(.system(size: 13, weight: .semibold))
+                    .foregroundStyle(.secondary)
+                    .padding(.horizontal, 12)
+                    .padding(.bottom, 2)
+                ForEach(filteredConversations) { conversation in
+                    DrawerConversationSelection(conversationID: conversation.id) { isSelected in
+                        conversationRow(conversation, isSelected: isSelected, menuLabels: menuLabels)
+                    }
+                }
+            }
+        }
+    }
+
+    private var emptyListText: String {
+        return groupChatMode ? L10n.lookup("还没有群聊") : L10n.lookup("还没有聊天")
+    }
+
+    private func dateLabel(for day: Date) -> String {
+        let calendar = dateContext.calendar
+        if calendar.isDate(day, inSameDayAs: dateContext.today) { return L10n.lookup("今天") }
+        if let yesterday = calendar.date(byAdding: .day, value: -1, to: dateContext.today),
+           calendar.isDate(day, inSameDayAs: yesterday) { return L10n.lookup("昨天") }
+        let format: Date.FormatStyle = calendar.component(.year, from: day) == calendar.component(.year, from: dateContext.today)
+            ? .dateTime.month().day()
+            : .dateTime.year().month().day()
+        return day.formatted(format)
+    }
+
     private func conversationRow(
-        _ conversation: Conversation,
+        _ conversation: DrawerTitle,
         isSelected: Bool,
         menuLabels: DrawerTitleMenuLabels
     ) -> some View {
         let id = conversation.id
         let title = conversation.title
         let displayTitle = conversation.localizedDisplayTitle
-        let isGroup = conversation.groupAssistantIDs.count >= 2
+        let isGroup = groupChatMode
         // UIKit and SwiftUI snap some enlarged glyph baselines to different
         // pixels. Other font presets keep the original SwiftUI text layout.
         let scale = model.preferences.chatFontScale
         let useCompactTitle = abs(scale - 1.0) < 0.000001 || abs(scale - 1.05) < 0.000001
         return Button {
-            selectConversationFromDrawer(id)
+            select(id)
         } label: {
             Group {
                 if UIDevice.current.userInterfaceIdiom == .phone && useCompactTitle && !isGroup &&
@@ -21900,7 +22146,7 @@ private struct ConversationDrawerContent: View, @preconcurrency Equatable {
         )
         .contextMenu {
             Button {
-                if let conversation = model.conversation(for: id) { beginRename(conversation) }
+                if let conversation = model.conversation(for: id) { rename(conversation) }
             } label: {
                 Label(menuLabels.rename, systemImage: "pencil")
             }
@@ -21912,18 +22158,10 @@ private struct ConversationDrawerContent: View, @preconcurrency Equatable {
             }
 
             Button(role: .destructive) {
-                conversationToDelete = model.conversation(for: id)
+                requestDelete(model.conversation(for: id))
             } label: {
                 Label(menuLabels.delete, systemImage: "trash")
             }
-        }
-    }
-
-    private func selectConversationWithoutAnimation(_ id: UUID, closeDrawer: Bool) {
-        var transaction = Transaction()
-        transaction.disablesAnimations = true
-        withTransaction(transaction) {
-            model.selectConversation(id, closeDrawer: closeDrawer)
         }
     }
 }
@@ -21960,7 +22198,7 @@ private enum DrawerDatedListEntry: Identifiable {
     }
 
     case day(Date)
-    case titles(Date, Int, ArraySlice<Conversation>)
+    case titles(Date, Int, ArraySlice<DrawerTitle>)
 
     var id: ID {
         switch self {
@@ -21968,12 +22206,6 @@ private enum DrawerDatedListEntry: Identifiable {
         case .titles(let day, let start, _): .titles(day, start)
         }
     }
-}
-
-private struct ConversationDateGroup: Identifiable {
-    let day: Date
-    let conversations: [Conversation]
-    var id: Date { day }
 }
 
 private struct DrawerTopScrollEdgeEffectModifier: ViewModifier {

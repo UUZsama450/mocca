@@ -152,6 +152,40 @@ private struct ComposerKeyboardGap: UIViewRepresentable {
     func updateUIView(_ view: TouchView, context: Context) {}
 }
 
+/// A short refresh-rate hint for the start of a user-initiated float-up.
+/// The display link never drives the animation or changes message delivery.
+@MainActor
+private final class ComposerSendRefresh: NSObject {
+    private weak var link: CADisplayLink?
+    private var deadline: CFTimeInterval = 0
+
+    func begin(in scene: UIWindowScene?, sentAt: CFTimeInterval) {
+        guard let scene, scene.activationState == .foregroundActive,
+              scene.traitCollection.userInterfaceIdiom == .phone,
+              scene.screen.maximumFramesPerSecond >= 120,
+              !ProcessInfo.processInfo.isLowPowerModeEnabled else { return }
+
+        // A synchronous save may have used up the whole startup window.
+        let end = sentAt + 0.150
+        guard CACurrentMediaTime() < end else { return }
+        deadline = end
+        guard link == nil else { return }
+        let link = CADisplayLink(target: self, selector: #selector(tick(_:)))
+        link.preferredFrameRateRange = CAFrameRateRange(minimum: 80, maximum: 120, preferred: 120)
+        self.link = link
+        link.add(to: .main, forMode: .common)
+    }
+
+    @objc private func tick(_ sender: CADisplayLink) {
+        if CACurrentMediaTime() >= deadline { stop() }
+    }
+
+    func stop() {
+        link?.invalidate()
+        link = nil
+    }
+}
+
 struct ComposerView: View {
     let inputHeight: ComposerInputHeightAccess
     let onEditorFocus: (ComposerInputTextView) -> Void
@@ -166,6 +200,8 @@ struct ComposerView: View {
     @State private var isGroupReplyControlExpanded = false
     @State private var inputResetID = 0
     @State private var sendSource = ComposerSendSource()
+    @State private var sendRefresh = ComposerSendRefresh()
+    @Environment(\.scenePhase) private var scenePhase
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var longPasteRequest: ComposerLongPasteRequest?
     @State private var isLongPastePresented = false
@@ -209,20 +245,11 @@ struct ComposerView: View {
             : model.preferences.chatInputBackgroundOpacityLight
     }
 
-    private var canSend: Bool {
-        if showsStopAction { return true }
-        return hasSendableDraft
-    }
-
-    private var showsStopAction: Bool {
-        model.selectedConversationIsStreaming
-            && !(model.canQueueUserMessages(for: model.selectedConversationID) && hasSendableDraft)
-    }
-
     private var hasSendableDraft: Bool {
+        let whitespace = CharacterSet.whitespacesAndNewlines
         return convertingPasteID == nil
             && !model.hasUnreadyImages(for: model.selectedConversationID) && (
-            !model.draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            model.draft.unicodeScalars.contains { !whitespace.contains($0) }
             || !model.pendingAttachments.isEmpty
         )
     }
@@ -262,24 +289,6 @@ struct ComposerView: View {
                 PendingAttachmentsStrip()
 
                 let pendingCount = model.pendingUserBatch(for: conversationID).count
-                if pendingCount > 0 {
-                    HStack(spacing: 10) {
-                        Text(L10n.format("%@ 条待发送", [String(pendingCount)]))
-                        Text(L10n.lookup(model.userBatchSendTokens[conversationID] == nil
-                            ? "已暂停" : (model.selectedConversationIsStreaming ? "等待本轮回复结束" : "等待合并发送")))
-                            .foregroundStyle(.secondary)
-                        Spacer(minLength: 0)
-                        if model.userBatchSendTokens[conversationID] != nil {
-                            Button(L10n.lookup("暂停")) { model.pauseUserBatch(for: conversationID) }
-                                .accessibilityIdentifier("batchSend.pause")
-                        }
-                        Button(L10n.lookup("立即发送")) { model.sendUserBatchNow(for: conversationID) }
-                            .disabled(model.selectedConversationIsStreaming)
-                            .accessibilityIdentifier("batchSend.now")
-                    }
-                    .font(.caption)
-                    .buttonStyle(.plain)
-                }
 
                 if model.selectedConversationIsGroupChat,
                    let conversationID = model.selectedConversation?.id {
@@ -354,7 +363,13 @@ struct ComposerView: View {
                     editor.background(focusPadding.simultaneousGesture(inputPress))
                 }
 
-                HStack(spacing: showsNamedModelEntry ? 6 : 10) {
+                // Share one draft check across the toolbar for this render.
+                let hasDraft = hasSendableDraft
+                let isStop = model.showsReplyStop(in: conversationID, hasDraft: hasDraft)
+                let canSend = isStop || (hasDraft && !model.isSavingDraft(in: conversationID))
+                let hasSeparateStop = !isStop && model.selectedConversationIsStreaming
+                let isCrowded = pendingCount > 0 && hasSeparateStop && !model.visibleQuickPhrases.isEmpty
+                HStack(spacing: isCrowded ? 4 : (showsNamedModelEntry ? 6 : 10)) {
                     HStack(spacing: 4) {
                         Button {
                             presentBottomToolsAfterDismissingKeyboard()
@@ -379,15 +394,25 @@ struct ComposerView: View {
                     }
                     .offset(x: -3, y: leadingControlsVerticalOffset)
 
-                    // The newly freed toolbar space focuses the editor. This is a
-                    // sibling of the buttons, so their hit regions stay separate.
+                    // A batch borrows the existing focus gap. Keep the overlay out
+                    // of the composer's height measurement and the editor's identity.
                     Color.clear
-                        .frame(maxWidth: .infinity)
+                        .frame(minWidth: pendingCount > 0 ? UserBatchCapsule.minimumWidth : 0, maxWidth: .infinity)
                         .frame(height: controlVisualHeight)
                         .contentShape(Rectangle())
                         .onTapGesture { requestInputFocus(inputIdentity) }
                         .simultaneousGesture(focusPress)
                         .accessibilityHidden(true)
+                        .overlay(alignment: .leading) {
+                            ZStack(alignment: .leading) {
+                                if pendingCount > 0 {
+                                    UserBatchCapsule(conversationID: conversationID, count: pendingCount)
+                                        .transition(.asymmetric(insertion: .identity, removal: .opacity))
+                                }
+                            }
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .animation(pendingCount > 0 ? nil : .easeOut(duration: 0.12), value: pendingCount > 0)
+                        }
 
                     if !model.visibleQuickPhrases.isEmpty {
                         Menu {
@@ -455,7 +480,7 @@ struct ComposerView: View {
                     .accessibilityIdentifier("composer.modelSelector")
                     .layoutPriority(1)
 
-                    if model.selectedConversationIsStreaming && !showsStopAction {
+                    if hasSeparateStop {
                         Button { model.stopStreaming() } label: {
                             Image(systemName: "stop.fill")
                                 .frame(width: controlVisualHeight, height: controlVisualHeight)
@@ -465,13 +490,14 @@ struct ComposerView: View {
                     }
 
                     Button {
-                        if showsStopAction {
+                        guard model.selectedConversationID == conversationID else { return }
+                        if isStop {
                             model.stopStreaming()
                         } else {
                             submitDraft(for: conversationID)
                         }
                     } label: {
-                        Image(systemName: showsStopAction ? "stop.fill" : "arrow.up")
+                        Image(systemName: isStop ? "stop.fill" : "arrow.up")
                             .font(.system(size: 18, weight: .bold))
                             .foregroundStyle(canSend && colorScheme == .dark ? Color.black : Color.white)
                             .contentTransition(.identity)
@@ -482,6 +508,8 @@ struct ComposerView: View {
                     }
                     .buttonStyle(.plain)
                     .disabled(!canSend)
+                    .accessibilityLabel(L10n.lookup(isStop ? "停止生成" : "发送"))
+                    .accessibilityIdentifier(isStop ? "composer.stop" : "composer.send")
                     .transaction { transaction in
                         transaction.disablesAnimations = true
                     }
@@ -542,6 +570,7 @@ struct ComposerView: View {
             model.isComposerFocused = isFocused
         }
         .onDisappear {
+            sendRefresh.stop()
             cancelLongPaste()
             if let input = sendSource.input, input.isFirstResponder { input.resignFirstResponder() }
             isFocused = false
@@ -549,7 +578,11 @@ struct ComposerView: View {
                 model.isComposerFocused = false
             }
         }
+        .onChange(of: scenePhase) { _, phase in
+            if phase != .active { sendRefresh.stop() }
+        }
         .onChange(of: model.selectedConversationID) { _, _ in
+            sendRefresh.stop()
             cancelLongPaste()
         }
         .onChange(of: isFocused) { _, focused in
@@ -643,7 +676,10 @@ struct ComposerView: View {
     }
 
     private func submitDraft(for conversationID: UUID) {
-        guard model.selectedConversationID == conversationID else { return }
+        // The next packet is editable during a write. A second Return must
+        // not even commit marked text while the first send owns this turn.
+        guard model.selectedConversationID == conversationID,
+              !model.isSavingDraft(in: conversationID) else { return }
         guard !model.selectedConversationIsStreaming || model.canQueueUserMessages(for: conversationID) else { return }
         guard convertingPasteID == nil else { return }
 
@@ -662,17 +698,19 @@ struct ComposerView: View {
             || !model.composerPendingAttachments(for: conversationID).isEmpty
         else { return }
 
-        // Keep the keyboard and composer stationary while the established
-        // synchronous send precommit runs. Once it succeeds, resign focus in
-        // the same main-thread turn that publishes the user row and its send
-        // animation request, so their visible transitions begin together. A
-        // failed precommit also leaves the draft and keyboard ready for retry.
+        // The outgoing text and attachments belong to their own transcript
+        // row. The replacement editor is free to collect the next draft.
         let origin = model.preferences.userBubbleSendAnimationEnabled
             && model.preferences.userBubbleSendAnimationStyle == .floatUp
             && !reduceMotion && model.composerPendingAttachments(for: conversationID).isEmpty
             ? sendSource.snapshot(for: ComposerInputIdentity(
                 conversationID: conversationID, resetRevision: inputResetID), readsFromStart: model.preferences.readsRepliesFromStart) : nil
-        guard model.sendDraft(for: conversationID, origin: origin) else { return }
+        let sentAt = CACurrentMediaTime()
+        guard model.sendDraft(for: conversationID, origin: origin, presentWhileSaving: true) else { return }
+        if !reduceMotion, let request = model.pendingUserBubbleSendAnimation,
+           request.conversationID == conversationID, request.style == .floatUp {
+            sendRefresh.begin(in: sendSource.input?.window?.windowScene, sentAt: sentAt)
+        }
         cancelLongPaste()
         // A retired editor no longer publishes focus changes.
         isFocused = false
@@ -784,6 +822,155 @@ private struct ComposerModelBrandIcon: View {
                         .foregroundStyle(Color.primary)
                 }
             }
+    }
+}
+
+/// Only the ring samples time. The text editor never observes animation ticks.
+private struct UserBatchRing: View {
+    let timer: AppModel.UserBatchTimer?
+    let paused: Bool
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    var body: some View {
+        ZStack {
+            Circle().stroke(lineWidth: 2).opacity(0.20)
+            if let timer, !paused, !reduceMotion {
+                // A batch can sit behind a streaming reply long after the
+                // deadline. Stop drawing the countdown when it runs out.
+                let start = Date()
+                let ticks = Int(ceil(timer.remaining / Duration.seconds(1) * 15))
+                TimelineView(.explicit((0...ticks).lazy.map { start.addingTimeInterval(Double($0) / 15) })) { _ in
+                    arc(timer.fraction)
+                }
+            } else {
+                arc(reduceMotion ? 1 : timer?.fraction ?? 1)
+            }
+            Image(systemName: paused ? "play.fill" : "pause.fill")
+                .font(.system(size: 9, weight: .bold))
+                .offset(x: paused ? 0.6 : 0)
+        }
+        .frame(width: 19, height: 19)
+        .accessibilityHidden(true)
+    }
+
+    private func arc(_ fraction: Double) -> some View {
+        Circle()
+            .trim(from: 0, to: fraction)
+            .stroke(style: StrokeStyle(lineWidth: 2, lineCap: .round))
+            .rotationEffect(.degrees(-90))
+    }
+}
+
+private struct UserBatchCapsule: View {
+    // The disabled label describes the current state. Keep it readable even
+    // when the standard button style would dim it a second time.
+    private struct SendStyle: ButtonStyle {
+        func makeBody(configuration: Configuration) -> some View {
+            configuration.label.opacity(configuration.isPressed ? 0.55 : 1)
+        }
+    }
+
+    static let minimumWidth: CGFloat = 52 + 1 + 44
+    let conversationID: UUID
+    let count: Int
+    @Environment(AppModel.self) private var model
+    @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @State private var appeared = false
+
+    private var accent: Color {
+        if model.preferences.themePaletteID != .defaultPalette {
+            return Color(uiColor: model.themeActionUIColor)
+        }
+        return colorScheme == .dark
+            ? Color(red: 0.70, green: 0.74, blue: 0.92)
+            : Color(red: 0.29, green: 0.36, blue: 0.75)
+    }
+
+    var body: some View {
+        let timer = model.userBatchTimers[conversationID]
+        let paused = timer?.token == nil
+        let waiting = model.isConversationStreaming(conversationID)
+        ViewThatFits(in: .horizontal) {
+            controls(timer: timer, paused: paused, waiting: waiting, compact: false)
+                .fixedSize(horizontal: true, vertical: false)
+            controls(timer: timer, paused: paused, waiting: waiting, compact: true)
+        }
+        .buttonStyle(.plain)
+        .background {
+            Capsule().fill(accent.opacity(0.10)).frame(height: 34)
+        }
+        // The glass host can be replaced in the same transaction as the
+        // keyboard resigns. Fade the whole control after it has been mounted.
+        .compositingGroup()
+        .scaleEffect(appeared || reduceMotion ? 1 : 0.94, anchor: .leading)
+        .opacity(appeared ? 1 : 0)
+        .task {
+            guard !appeared else { return }
+            await Task.yield()
+            guard !Task.isCancelled else { return }
+            withAnimation(.easeOut(duration: reduceMotion ? 0.12 : 0.20)) { appeared = true }
+        }
+    }
+
+    private func controls(timer: AppModel.UserBatchTimer?, paused: Bool, waiting: Bool, compact: Bool) -> some View {
+        let status = paused ? "已暂停" : (waiting ? "等待本轮回复结束" : "等待合并发送")
+        let pending = count == 1 ? L10n.lookup("1 条待发送") : L10n.format("%@ 条待发送", [String(count)])
+        let numberOnly = compact || AppLocalization.shared.languageCode == "en"
+        return HStack(spacing: 0) {
+            Button {
+                guard model.selectedConversationID == conversationID else { return }
+                if paused {
+                    model.resumeUserBatch(for: conversationID)
+                } else {
+                    model.pauseUserBatch(for: conversationID, preservingTime: true)
+                }
+            } label: {
+                HStack(spacing: compact ? 5 : 9) {
+                    UserBatchRing(timer: timer, paused: paused)
+                        .foregroundStyle(paused ? Color.secondary : accent)
+                    Text(verbatim: numberOnly ? String(count) : L10n.format("%@ 条", [String(count)]))
+                        .font(.system(size: 13, weight: .medium).monospacedDigit())
+                        .foregroundStyle(.primary)
+                        .lineLimit(1)
+                        .minimumScaleFactor(0.7)
+                }
+                .padding(.horizontal, compact ? 6 : 12)
+                .frame(width: compact ? 52 : nil)
+                .frame(minWidth: 44, minHeight: 38)
+                .contentShape(Rectangle())
+            }
+            .disabled(paused && !model.preferences.batchUserMessages)
+            .accessibilityLabel(L10n.lookup(paused ? "继续" : "暂停"))
+            .accessibilityValue(Text(verbatim: pending + ", " + L10n.lookup(status)))
+            .accessibilityIdentifier(paused ? "batchSend.resume" : "batchSend.pause")
+
+            Rectangle().fill(accent.opacity(0.26)).frame(width: 1, height: 13)
+            Button {
+                guard model.selectedConversationID == conversationID,
+                      !model.isConversationStreaming(conversationID) else { return }
+                model.sendUserBatchNow(for: conversationID)
+            } label: {
+                Group {
+                    if compact {
+                        Image(systemName: waiting ? "hourglass" : "paperplane.fill")
+                            .font(.system(size: 13, weight: .semibold))
+                    } else {
+                        Text(L10n.lookup(waiting ? "等回复" : "立即发"))
+                            .font(.system(size: 13.5, weight: .semibold))
+                            .lineLimit(1)
+                            .padding(.horizontal, 13)
+                    }
+                }
+                .foregroundStyle(waiting ? Color.primary.opacity(0.64) : accent)
+                .frame(minWidth: 44, minHeight: 38)
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(SendStyle())
+            .disabled(waiting)
+            .accessibilityLabel(L10n.lookup(waiting ? "等待本轮回复结束" : "立即发送"))
+            .accessibilityIdentifier("batchSend.now")
+        }
     }
 }
 

@@ -3,6 +3,7 @@ import Foundation
 enum StreamingTextDisplaySuspensionOwner: Hashable {
     case nonStreamingReply
     case drawer
+    case unselectedConversation
     case detachedTail
     case codeDisclosure(UUID)
 }

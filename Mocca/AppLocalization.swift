@@ -150,7 +150,9 @@ struct AppLanguagePicker: View {
 
 // The stored placeholder stays stable for auto-title detection and old backups.
 @MainActor extension Conversation {
-    var localizedDisplayTitle: String {
+    var localizedDisplayTitle: String { Self.localizedDisplayTitle(for: title) }
+
+    static func localizedDisplayTitle(for title: String) -> String {
         title == Self.defaultTitle ? L10n.lookup(Self.defaultTitle) : title
     }
 }

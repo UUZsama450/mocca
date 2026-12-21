@@ -266,7 +266,7 @@ struct RecentMemorySettings: Codable, Hashable, Sendable {
             value: -candidateRecentDayCount,
             to: now
         ) ?? fallbackCutoff
-        return updatedAt >= cutoff
+        return updatedAt.timeIntervalSinceReferenceDate >= cutoff.timeIntervalSinceReferenceDate
     }
 
     private static func clampConversationSummaryTokenLimit(_ value: Int) -> Int {

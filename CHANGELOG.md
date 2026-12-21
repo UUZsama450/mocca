@@ -1,5 +1,23 @@
 # 更新记录 / Changelog
 
+## 1.0.15 (5532) — 2026-12-22
+
+### 简体中文
+
+- 从容阅读新增「流式输出跟随」。开启后，滑到底部或轻点向下箭头，就能跟着新内容继续读。
+- 联网搜索时，可以看到搜索进度和网页来源。具体显示取决于服务商返回的信息。
+- 阅读回复中的文本文件时，可以查找关键词，也能切换查看 Markdown 原文。
+- 调整了输入框和消息发送动画，减少了近期记忆自动整理时对聊天的影响。
+- 如果无法确认回复是否完整，Mocca 会提醒你留意可能缺失的内容。
+
+### English
+
+- In Read at your pace mode, scroll to the bottom or tap the down arrow to follow a streaming reply when following is enabled.
+- See web search progress and sources when your provider and model supply them.
+- Find text in files from replies and switch to the original Markdown source.
+- Improved typing and send animations, and reduced interruptions while Mocca organizes recent memories.
+- Mocca now lets you know when it can’t verify that a reply is complete.
+
 ## 1.0.14 (5470) — 2026-12-13
 
 ### 简体中文

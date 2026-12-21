@@ -240,7 +240,7 @@ enum MoccaCalendarEngine {
         ).first { occurrence in
             let occurrenceDay = calendar.startOfDay(for: occurrence.date)
             let today = calendar.startOfDay(for: date)
-            return occurrenceDay >= today
+            return occurrenceDay.timeIntervalSinceReferenceDate >= today.timeIntervalSinceReferenceDate
         }
     }
 

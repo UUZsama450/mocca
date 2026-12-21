@@ -105,7 +105,7 @@ private struct SettingsSearchItem: Identifiable {
         .init(title: "模型入口样式", context: "偏好设置 · 输入框", keywords: "模型 名称 气泡 图标 选择", systemImage: "sparkles", destination: .preferenceSheet(.modelEntryStyle)),
         .init(title: "输入框背景透明度", context: "偏好设置", keywords: "输入 透明度 亮 暗", systemImage: "circle.lefthalf.filled", destination: .preferenceSheet(.inputOpacity)),
         .init(title: "图片压缩质量", context: "偏好设置", keywords: "JPEG 图片 质量", systemImage: "photo.on.rectangle", destination: .preferenceSheet(.imageQuality)),
-        .init(title: "聊天气泡", context: "偏好设置", keywords: "气泡样式 气泡颜色 背景色 背景颜色 气泡透明度 发送动画 上浮 回复阅读方式 经典跟随 从容阅读 从头阅读 从本轮开头读 自动滚动 reading mode read at your pace read from start classic follow bubble style bubble color background color opacity glass send animation", systemImage: "message.fill", destination: .chatBubbles),
+        .init(title: "聊天气泡", context: "偏好设置", keywords: "气泡样式 气泡颜色 背景色 背景颜色 气泡透明度 发送动画 上浮 回复阅读方式 经典跟随 从容阅读 从头阅读 从本轮开头读 自动滚动 流式输出跟随 触底跟随 follow streaming output reading mode read at your pace read from start classic follow bubble style bubble color background color opacity glass send animation", systemImage: "message.fill", destination: .chatBubbles),
         .init(title: "行为与启动", context: "偏好设置", keywords: "导航 侧栏 回车发送 自动标题", systemImage: "sparkles", destination: .behavior),
         .init(title: "震动反馈", context: "偏好设置", keywords: "触觉 haptic", systemImage: "iphone.radiowaves.left.and.right", destination: .haptics),
         .init(title: "iOS 后台生成", context: "外观与应用", keywords: "后台 生成 通知 实时活动", systemImage: "waveform.path.ecg", destination: .backgroundGeneration),
@@ -5643,6 +5643,16 @@ private struct ChatBubbleRoleSection: View {
                 }
                 .settingsMenuPickerStyle()
                 .accessibilityIdentifier("chatReplyReadingMode")
+
+                if model.preferences.readsRepliesFromStart {
+                    PreferenceToggle(
+                        title: L10n.lookup("流式输出跟随"),
+                        systemImage: "arrow.down.to.line",
+                        keyPath: \.readingStreamFollowEnabled
+                    )
+                    .accessibilityIdentifier("chatReadingStreamFollow")
+                    .accessibilityHint(L10n.lookup("滑到底部或点按向下箭头后，自动跟随新内容。"))
+                }
 
                 Toggle(
                     isOn: Binding(

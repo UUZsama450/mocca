@@ -108,7 +108,8 @@ enum UsageStatisticsCalculator {
         try Task.checkCancellation()
         let bounds = query.bounds
         func contains(_ date: Date) -> Bool {
-            (bounds.start == nil || date >= bounds.start!) && (bounds.end == nil || date < bounds.end!)
+            (bounds.start == nil || date.timeIntervalSinceReferenceDate >= bounds.start!.timeIntervalSinceReferenceDate)
+                && (bounds.end == nil || date < bounds.end!)
         }
         var calendar = query.calendar
         calendar.firstWeekday = 2
@@ -150,7 +151,8 @@ enum UsageStatisticsCalculator {
                 }
                 // Old messages do not need a calendar conversion for an
                 // 84-day heatmap, even when the selected statistics range is All.
-                if message.createdAt >= firstWeek, message.createdAt < endWeek {
+                if message.createdAt.timeIntervalSinceReferenceDate >= firstWeek.timeIntervalSinceReferenceDate,
+                   message.createdAt < endWeek {
                     days[calendar.startOfDay(for: message.createdAt), default: 0] += 1
                 }
             }

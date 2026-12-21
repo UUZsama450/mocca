@@ -393,10 +393,12 @@ struct MarkdownLiteralRanges {
     }
 
     static func hidingTrailingPrefix(in source: String, prefixes: [String]) -> String {
-        guard let start = source.lastIndex(of: "<") else { return source }
         let maximum = prefixes.map(\.count).max() ?? 0
-        let tail = source[start...].prefix(maximum + 1)
-        guard tail.count <= maximum, prefixes.contains(where: { $0.hasPrefix(tail.lowercased()) }),
+        // A marker beginning any earlier would already exceed the longest
+        // candidate. Keep Character boundaries for composed input.
+        guard let start = source.suffix(maximum).lastIndex(of: "<") else { return source }
+        let tail = source[start...]
+        guard prefixes.contains(where: { $0.hasPrefix(tail.lowercased()) }),
               MarkdownLiteralRanges(source, isStreaming: true).allowsMarker(at: start.utf16Offset(in: source)) else { return source }
         return String(source[..<start])
     }
@@ -438,9 +440,35 @@ struct MarkdownLiteralRanges {
         return String(source[start..<end])
     }
 
+    // Literal ranges only protect text from whitespace changes. If trimming,
+    // normalizing line endings and folding blank lines would all be no-ops,
+    // the original text is already the result, with or without code spans.
+    private static func hasCleanDisplayWhitespace(_ text: String) -> Bool {
+        let whitespace = CharacterSet.whitespacesAndNewlines
+        guard let first = text.unicodeScalars.first, let last = text.unicodeScalars.last else { return true }
+        guard !whitespace.contains(first), !whitespace.contains(last),
+              text.first?.isWhitespace != true, text.last?.isWhitespace != true else { return false }
+
+        var lineFeeds = 0
+        for scalar in text.unicodeScalars {
+            if scalar == "\n" {
+                lineFeeds += 1
+                if lineFeeds > 2 { return false }
+            } else {
+                // Let the full parser handle other line endings and any
+                // possibly blank indented line, including Unicode whitespace.
+                if scalar.value <= 0x2029, isNewline(UInt16(scalar.value)) { return false }
+                if lineFeeds > 0, whitespace.contains(scalar) { return false }
+                lineFeeds = 0
+            }
+        }
+        return true
+    }
+
     /// Preserve code indentation, blank lines and line endings byte-for-byte.
     /// Keep the established prose whitespace cleanup outside literal regions.
     static func cleaningDisplayWhitespace(_ source: String) -> String {
+        if hasCleanDisplayWhitespace(source) { return source }
         let literals = MarkdownLiteralRanges(source, isStreaming: true)
         let original = source as NSString
         var output = ""

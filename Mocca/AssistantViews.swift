@@ -2557,7 +2557,7 @@ private struct AssistantRecentMemorySettingsView: View {
                     .padding(.vertical, 3)
                 }
             } footer: {
-                Text(L10n.lookup("关闭只会停止自动整理与聊天注入；已经生成的近期记忆和已有长期记忆都会保留。"))
+                Text(L10n.lookup("在后台整理近期记忆时，聊天可能会短暂卡顿。关闭后，近期记忆将停止自动更新，也不会用于聊天。已有的近期和长期记忆都会保留。"))
             }
 
             Section {

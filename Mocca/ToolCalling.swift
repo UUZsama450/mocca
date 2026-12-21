@@ -1211,10 +1211,12 @@ enum DeviceReminderService {
                 if !searchable.contains(normalizedQuery) { return false }
             }
             if let lowerBound {
-                guard let dueDate = reminder.dueDate, dueDate >= lowerBound else { return false }
+                guard let dueDate = reminder.dueDate,
+                      dueDate.timeIntervalSinceReferenceDate >= lowerBound.timeIntervalSinceReferenceDate else { return false }
             }
             if let upperBound {
-                guard let dueDate = reminder.dueDate, dueDate <= upperBound else { return false }
+                guard let dueDate = reminder.dueDate,
+                      dueDate.timeIntervalSinceReferenceDate <= upperBound.timeIntervalSinceReferenceDate else { return false }
             }
             return true
         }
